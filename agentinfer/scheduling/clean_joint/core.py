@@ -117,10 +117,12 @@ class CleanJointState:
     cohort_first_seen: dict[str, float] = field(default_factory=dict)
     cohort_deferred_since: dict[str, float] = field(default_factory=dict)
     cohort_turns: dict[str, int] = field(default_factory=dict)
+    cohort_grace: dict[str, int] = field(default_factory=dict)
     cohort_live_programs: dict[str, set[ProgramRef]] = field(default_factory=dict)
     cohort_admissions: int = 0
     cohort_suspensions: int = 0
     cohort_escapes: int = 0
+    cohort_deadlines: int = 0
     future_oracle_reads: ClassVar[int] = 0
 
     @property
@@ -280,6 +282,7 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
                 state.cohort_deferred_since.pop(session, None)
                 state.cohort_first_seen.pop(session, None)
                 state.cohort_turns.pop(session, None)
+                state.cohort_grace.pop(session, None)
 
     def handle_admission(
         self,
@@ -369,8 +372,20 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
                 state.cohort_active,
                 key=lambda s: (-state.cohort_turns.get(s, 0), state.cohort_first_seen.get(s, 0.0), s),
             )
-            protected = reasoning_roots | set(ranked[: self.config.cohort_min_protected])
-            victims = sorted(state.cohort_active - protected, key=lambda s: (-state.cohort_first_seen.get(s, 0.0), s))
+            grace_protected = {
+                s for s, turn in state.cohort_grace.items() if s in ready_roots and turn == state.cohort_turns.get(s, 0)
+            }
+            protected = reasoning_roots | grace_protected | set(ranked[: self.config.cohort_min_protected])
+            bucket = self.config.cohort_wave_bucket_s
+            victims = sorted(
+                state.cohort_active - protected,
+                key=lambda s: (
+                    -int(state.cohort_first_seen.get(s, 0.0) // bucket) if bucket > 0 else 0,
+                    state.cohort_turns.get(s, 0),
+                    -state.cohort_first_seen.get(s, 0.0),
+                    s,
+                ),
+            )
             for session in victims:
                 if working <= admit_limit:
                     break
@@ -379,23 +394,35 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
                     continue
                 state.cohort_active.remove(session)
                 state.cohort_deferred_since[session] = now
+                state.cohort_grace.pop(session, None)
                 suspended.add(session)
                 state.cohort_suspensions += 1
                 working -= footprint
+
+        ready_wait_by_root: dict[str, float] = {}
+        for ref in state.ready:
+            session = root_session(ref)
+            wait_s = max(0.0, now - factors.for_program(ref).queued_since)
+            if wait_s > ready_wait_by_root.get(session, -1.0):
+                ready_wait_by_root[session] = wait_s
 
         deferred = sorted(ready_roots - state.cohort_active, key=lambda s: (state.cohort_deferred_since.get(s, now), s))
         for session in deferred:
             escape = len(reasoning_roots & state.cohort_active) < self.config.cohort_escape_concurrency and not (
                 state.cohort_active & ready_roots
             )
-            if session in suspended and not escape:
+            expired = ready_wait_by_root.get(session, 0.0) >= self.config.cohort_max_defer_s
+            if session in suspended and not escape and not expired:
                 continue
-            if working > admit_limit and not escape and state.cohort_active:
+            if working > admit_limit and not escape and not expired and state.cohort_active:
                 continue
             state.cohort_active.add(session)
             state.cohort_deferred_since.pop(session, None)
             state.cohort_admissions += 1
-            if escape and working > admit_limit:
+            if expired:
+                state.cohort_grace[session] = state.cohort_turns.get(session, 0)
+                state.cohort_deadlines += 1
+            elif escape and working > admit_limit:
                 state.cohort_escapes += 1
             working += footprints.get(session, 0)
 

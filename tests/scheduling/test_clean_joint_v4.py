@@ -532,14 +532,23 @@ def test_v7_active_root_admits_child_while_new_root_is_gated(session):
     assert run.state.cohort_active == {"parked", "sessA", "running"}
     assert run.state.cohort_admissions == 3
 
-    # The deferred root fits HBM and reaches both tail thresholds.
-    run.clock.advance(280)
+    # Before the 65s anti-starvation deadline, the deferred root stays gated
+    # even though it fits HBM and exceeds the 60s direct-fit wait.
+    run.clock.advance(64.75)
     run.host.tick()
     assert deferred not in [request.request_id for request in run.native]
     assert run.ref("deferred") in run.state.ready
-    assert run.state.tail_direct_fits == run.state.tail_swaps == 0
+    assert run.state.cohort_deadlines == 0
+
+    # At 65s, the anti-starvation deadline admits the deferred root with grace.
+    run.clock.advance(0.25)
+    run.host.tick()
+    assert deferred in [request.request_id for request in run.native]
+    assert run.state.cohort_deadlines == 1
+    assert "deferred" in run.state.cohort_active
     assert run.host.release("deferred")
     assert "deferred" not in run.state.cohort_deferred_since
+    assert "deferred" not in run.state.cohort_grace
 
 
 def test_v7_suspends_youngest_unprotected_root_after_working_set_growth(session):

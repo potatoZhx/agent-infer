@@ -15,3 +15,5 @@ class CleanJointConfig:
     cohort_suspend_fraction: float = 1.05
     cohort_min_protected: int = 6
     cohort_escape_concurrency: int = 2
+    cohort_max_defer_s: float = 65.0
+    cohort_wave_bucket_s: float = 30.0
