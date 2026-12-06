@@ -2,14 +2,25 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AgentInfer project
 """EngineCore-local Program cache operations on the scheduler's two HiRadix tiers."""
 
+from vllm.utils.math_utils import round_up
+
 from agentinfer.agentcache.mori.admission import BackendObservation, ProgramOperation
 from agentinfer.agentcache.mori.hiradix import HiRadix
+from agentinfer.agentcache.mori.scheduler import prefill_output_reserve
 from agentinfer.scheduling.domain import ProgramRef
 
 
 class HiRadixProgramCache:
     def __init__(self, tree: HiRadix):
         self.tree = tree
+
+    def admission_tokens(self, request) -> tuple[int, int]:
+        """Page-rounded prefix and first-step demand used by the native scheduler."""
+        page = self.tree.page_size
+        prompt = request.num_prompt_tokens
+        # Native MORI tests remaining + output with a strict inequality.
+        demand = round_up(prompt + prefill_output_reserve(request) + 1, page)
+        return round_up(prompt, page), demand
 
     def observe_backend(self) -> BackendObservation:
         tree = self.tree
@@ -27,6 +38,15 @@ class HiRadixProgramCache:
                 placement.release(operation.program)
             else:
                 placement.mark(operation.program, operation.placement.value)
+            self.tree.forced_cold_programs.discard(operation.program)
+
+    def apply_program_ops_atomic(self, operations: tuple[ProgramOperation, ...]) -> None:
+        self.tree.placement.mark_atomic(tuple((op.program, op.placement.value) for op in operations))
+        for operation in operations:
+            if operation.force_cold:
+                self.tree.forced_cold_programs.add(operation.program)
+            else:
+                self.tree.forced_cold_programs.discard(operation.program)
 
     def snapshot(self) -> dict:
         """Inspect physical page ownership on demand, outside the scheduling hot path."""

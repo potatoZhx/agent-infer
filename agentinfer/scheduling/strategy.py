@@ -34,6 +34,7 @@ class SchedulingStrategy(Generic[StrategyGlobalFactorsT, StrategyProgramFactorsT
     observes_request_arrivals = False
     host_driven_checks = False
     resolve_marked_pause = False
+    uses_capacity_only_snapshot = False
 
     _EVENT_CALLBACKS: ClassVar[dict[SchedulingEventKind, str]] = {
         SchedulingEventKind.REQUEST_ARRIVED: "on_request_arrived",
@@ -41,6 +42,7 @@ class SchedulingStrategy(Generic[StrategyGlobalFactorsT, StrategyProgramFactorsT
         SchedulingEventKind.REQUEST_PENDING: "on_request_pending",
         SchedulingEventKind.REQUEST_ADMITTED: "on_program_admitted",
         SchedulingEventKind.REQUEST_FINISHED: "on_request_finished",
+        SchedulingEventKind.REQUEST_CANCELLED: "on_request_cancelled",
         SchedulingEventKind.PROGRAM_STATUS_CHANGED: "on_program_status_changed",
         SchedulingEventKind.PROGRAM_PAUSED: "on_program_paused",
         SchedulingEventKind.PROGRAM_MARKED_FOR_PAUSE: "on_program_marked_for_pause",
@@ -255,6 +257,9 @@ class SchedulingStrategy(Generic[StrategyGlobalFactorsT, StrategyProgramFactorsT
         event: SchedulingEvent,
     ) -> None:
         """Update policy accounting from trustworthy final request usage."""
+
+    def on_request_cancelled(self, strategy_factors, event: SchedulingEvent) -> None:
+        """Retire accounting for an individual attempt after cancellation."""
 
     def on_program_status_changed(
         self,

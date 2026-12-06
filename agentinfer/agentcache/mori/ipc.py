@@ -16,8 +16,19 @@ CONTEXT_CHARS_ARG = "agentinfer_mori_context_chars"
 PREFIX_ARG = "agentinfer_mori_prefix_key"
 CHILD_COUNT_ARG = "agentinfer_mori_child_count"
 PREPARATION_NS_ARG = "agentinfer_mori_preparation_ns"
+TRACE_CLIENT_ARG = "agentinfer_mori_trace_client"
+TRACE_INGRESS_ARG = "agentinfer_mori_trace_ingress_ns"
 RESERVED_ARGS = frozenset(
-    (ATTEMPT_ARG, PROGRAM_ARG, CONTEXT_CHARS_ARG, PREFIX_ARG, CHILD_COUNT_ARG, PREPARATION_NS_ARG)
+    (
+        ATTEMPT_ARG,
+        PROGRAM_ARG,
+        CONTEXT_CHARS_ARG,
+        PREFIX_ARG,
+        CHILD_COUNT_ARG,
+        PREPARATION_NS_ARG,
+        TRACE_CLIENT_ARG,
+        TRACE_INGRESS_ARG,
+    )
 )
 UTILITY_METHOD = "agentinfer_program_scheduling"
 
@@ -117,6 +128,9 @@ def install_core_utility() -> None:
             return {"backends": {admission.backend_id: {"cache_config": cache_config}}}
         if action == "cache":
             return admission.cache.snapshot()
+        if action == "policy":
+            trace = admission.policy_trace
+            return trace.summary(admission) if trace is not None else {"enabled": False}
         raise ValueError(f"Unknown MORI diagnostics request {action!r}")
 
     setattr(EngineCore, UTILITY_METHOD, handle)

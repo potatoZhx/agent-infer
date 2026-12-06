@@ -8,7 +8,7 @@ from vllm.v1.request import RequestStatus
 
 from agentinfer.agentcache.core.scheduler import add_to_native_waiting, admission_settings
 from agentinfer.agentcache.core.vllm_logging import attach_agentinfer_to_vllm_logging
-from agentinfer.agentcache.mori.admission import MoriProgramAdmissionController
+from agentinfer.agentcache.mori.admission import PROGRAM_STRATEGIES, MoriProgramAdmissionController
 from agentinfer.agentcache.mori.ipc import install_core_utility, native_finished_requests
 from agentinfer.agentcache.mori.program_cache import HiRadixProgramCache
 from agentinfer.agentcache.mori.scheduler import MoriAsyncScheduler, MoriScheduler
@@ -18,8 +18,8 @@ from agentinfer.agentcache.mori.timer import install_mori_timer
 class _MoriProgramAdmissionMixin:
     def __init__(self, vllm_config, kv_cache_config, *args, **kwargs):
         settings, backend_id, _, _ = admission_settings(vllm_config)
-        if settings.get("strategy") != "mori":
-            raise ValueError("The MORI scheduler bridge requires the MORI Program strategy")
+        if settings.get("strategy") not in PROGRAM_STRATEGIES:
+            raise ValueError("The MORI scheduler bridge requires the MORI Program strategy or clean_joint")
         super().__init__(vllm_config, kv_cache_config, *args, **kwargs)
         self.program_admission = None
         try:
@@ -29,6 +29,17 @@ class _MoriProgramAdmissionMixin:
                 HiRadixProgramCache(tree), settings, backend_id
             )
             tree.placement.current_ref = self.program_admission.runtime.registry.current_ref
+            if (trace := self.program_admission.policy_trace) is not None:
+                self.policy_trace = trace
+                trace.owner = self
+                tree.policy_trace = trace
+                if tree.cache_controller is not None:
+                    tree.cache_controller.policy_trace = trace
+                    payload = sum(tensor.size for tensor in kv_cache_config.kv_cache_tensors)
+                    blocks = kv_cache_config.num_blocks
+                    if payload and payload % blocks == 0:
+                        trace.page_bytes = payload // blocks
+                self.program_admission._observe_policy("initial")
             install_core_utility()
             install_mori_timer()
         except BaseException:
@@ -46,11 +57,23 @@ class _MoriProgramAdmissionMixin:
         return native_finished_requests(retained) + super().finish_requests(ids, finished_status)
 
     def shutdown(self):
+        admission = self.program_admission
         try:
-            if self.program_admission is not None:
-                self.program_admission.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+            if admission is not None:
+                try:
+                    admission.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+                finally:
+                    if (trace := admission.policy_trace) is not None:
+                        try:
+                            trace.summary(admission)
+                        finally:
+                            trace.close()
+                            self.policy_trace = None
+                            self.tree_cache.policy_trace = None
+                            if self.tree_cache.cache_controller is not None:
+                                self.tree_cache.cache_controller.policy_trace = None
         finally:
-            if self.program_admission is not None:
+            if admission is not None:
                 self.tree_cache.placement.current_ref = None
                 self.program_admission = None
             super().shutdown()

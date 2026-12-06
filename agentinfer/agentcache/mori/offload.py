@@ -74,6 +74,7 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
     local_load_completed: Callable[[int], bool] | None = None
     _tree: _TransferTree | None = None
     mori_batch_loads = False
+    policy_trace = None
     publish_batch_load: Callable[[Request, list[int], list[int], set[int]], None] | None = None
 
     def __init__(self, *args, **kwargs):
@@ -146,7 +147,12 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
             writeback = self.inline_retired_writeback
         stores = self._pending_finished_stores[first_store:]
         cpu_ids = [block_id for store in stores for block_id in store.cpu_block_ids]
+        trace = self.policy_trace
+        if trace is not None:
+            trace.issue_store(gpu_ids)
         writeback(gpu_ids, cpu_ids)
+        if trace is not None:
+            trace.ack_store(gpu_ids)
         del self._pending_finished_stores[first_store:]
         for store in stores:
             self._in_flight_store_gpu_blocks.difference_update(store.gpu_block_ids)
@@ -215,6 +221,18 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         if tree is not None:
             tree.drain_exclusive_loads()
         metadata = super().build_connector_meta(scheduler_output)
+        if (trace := self.policy_trace) is not None:
+            if metadata.load_gpu_blocks:
+                trace.issue_load(
+                    metadata.load_event,
+                    len(metadata.load_gpu_blocks),
+                    {
+                        ref: len(self._reqs_to_load[ref].transfer_meta.gpu_block_ids)
+                        for ref in metadata.load_event_to_reqs[metadata.load_event]
+                    },
+                )
+            if metadata.store_gpu_blocks:
+                trace.issue_store(metadata.store_gpu_blocks)
         if tree is not None:
             tree.submit_batch_loads(metadata.load_gpu_blocks)
             if metadata.load_gpu_blocks and self._prefetch_pins:
@@ -236,6 +254,11 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         tree = self._tree
+        if (trace := self.policy_trace) is not None:
+            trace.counters["invalid_transfer_pages"] += len(connector_output.invalid_block_ids or ())
+            for ref in connector_output.finished_recving or ():
+                if (state := self._reqs_to_load.get(ref)) is not None:
+                    trace.ack_load(state.load_event, ref)
         if tree is None:
             super().update_connector_output(connector_output)
             return
@@ -266,6 +289,16 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
             # Native promotion applies only to requests parked for a transfer.
             connector_output.finished_recving = None
         tree.release_restored_host(loaded, published=publish is not None)
+
+    def _process_store_event(self, event_idx: int) -> None:
+        trace = self.policy_trace
+        if trace is None:
+            super()._process_store_event(event_idx)
+            return
+        transfer = self._store_event_to_blocks.get(event_idx) or self._abandoned_store_event_to_blocks.get(event_idx)
+        super()._process_store_event(event_idx)
+        if transfer is not None:
+            trace.ack_store(transfer.gpu_block_ids)
 
     def _process_store_completion(
         self,

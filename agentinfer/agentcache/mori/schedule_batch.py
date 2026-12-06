@@ -118,6 +118,8 @@ class ScheduleBatch:
             if not request.skip_reading_prefix_cache:
                 external, asynchronously = connector.get_num_new_matched_tokens(request, local)
                 if external is None:
+                    if (trace := getattr(owner, "policy_trace", None)) is not None:
+                        trace.blocked(request, "inflight_copy")
                     return 0
         computed = local + external if cache_lookup else request.num_computed_tokens
         if asynchronously:
@@ -126,6 +128,8 @@ class ScheduleBatch:
         else:
             remaining = request.num_tokens - computed
             if remaining <= 0 or not owner.scheduler_config.enable_chunked_prefill and remaining > limit:
+                if (trace := getattr(owner, "policy_trace", None)) is not None:
+                    trace.blocked(request, "scheduler_budget")
                 return None
             scheduled = min(remaining, limit)
 
@@ -143,6 +147,8 @@ class ScheduleBatch:
             has_scheduled_reqs=bool(owner.running),
         )
         if blocks is None:
+            if (trace := getattr(owner, "policy_trace", None)) is not None:
+                trace.blocked(request, "allocator")
             return None
         full_blocks = manager.get_blocks(request_id)
         connector.update_state_after_alloc(request, full_blocks, external)
@@ -163,7 +169,12 @@ class ScheduleBatch:
 
         queue.remove_request(request)
         request.num_computed_tokens = computed
+        trace = getattr(owner, "policy_trace", None)
+        if trace is not None and cache_lookup:
+            request._mori_trace_hits = (local, external)
         if asynchronously:
+            if trace is not None:
+                trace.blocked(request, "inflight_copy")
             request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
             owner._inflight_prefills.add(request)
             owner._enqueue_waiting_request(request)
@@ -186,6 +197,12 @@ class ScheduleBatch:
         request.status = RequestStatus.RUNNING
         if computed + scheduled < request.num_tokens:
             owner._inflight_prefills.add(request)
+        if scheduled:
+            if (admission := getattr(owner, "program_admission", None)) is not None:
+                admission.native_first_step(request)
+            if trace is not None:
+                request._mori_trace_blocker = None
+                trace.first_step(request, scheduled, *getattr(request, "_mori_trace_hits", (local, external)))
         return scheduled
 
     def finish(self) -> SchedulerOutput:

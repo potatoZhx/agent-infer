@@ -17,8 +17,12 @@ from agentinfer.agentcache.mori.ipc import (
     PREFIX_ARG,
     PREPARATION_NS_ARG,
     PROGRAM_ARG,
+    TRACE_CLIENT_ARG,
+    TRACE_INGRESS_ARG,
 )
+from agentinfer.agentcache.mori.policy_trace import PolicyTrace
 from agentinfer.scheduling.backend import BackendInfo, BackendPoolInfo, DpRankInfo
+from agentinfer.scheduling.clean_joint import CleanJointConfig, build_clean_joint_strategy
 from agentinfer.scheduling.domain import ProgramRef
 from agentinfer.scheduling.identity import AgentIdentity, JsonMapping
 from agentinfer.scheduling.mori import MoriConfig, build_mori_strategy
@@ -29,6 +33,11 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request, RequestStatus
 
 logger = logging.getLogger(__name__)
+
+PROGRAM_STRATEGIES = {
+    "mori": (MoriConfig, build_mori_strategy),
+    "clean_joint": (CleanJointConfig, build_clean_joint_strategy),
+}
 
 
 class InvalidMoriAdmission(ValueError):
@@ -50,6 +59,7 @@ class ProgramOperation:
 
     program: ProgramRef
     placement: ProgramPlacement | None
+    force_cold: bool = False
 
 
 class ProgramCacheAdapter(Protocol):
@@ -62,6 +72,10 @@ class ProgramCacheAdapter(Protocol):
     def observe_backend(self) -> BackendObservation: ...
 
     def apply_program_ops(self, operations: tuple[ProgramOperation, ...]) -> None: ...
+
+    def admission_tokens(self, request: Request) -> tuple[int, int]: ...
+
+    def apply_program_ops_atomic(self, operations: tuple[ProgramOperation, ...]) -> None: ...
 
 
 @dataclass
@@ -82,7 +96,9 @@ class _Admission:
 class MoriProgramAdmissionController:
     """Hand native children to vLLM after their Program placement is acknowledged."""
 
-    def __init__(self, cache: ProgramCacheAdapter, config: MoriConfig, backend_id: str = "vllm-local") -> None:
+    def __init__(
+        self, cache: ProgramCacheAdapter, config: MoriConfig | CleanJointConfig, backend_id: str = "vllm-local"
+    ) -> None:
         self.cache = cache
         self.config = config
         self.backend_id = backend_id
@@ -93,15 +109,33 @@ class MoriProgramAdmissionController:
         self._admitted: dict[str, None] = {}
         self.observation = cache.observe_backend()
         self._backend = self._backend_pool()
-        components = build_mori_strategy(config)
+        self.clean_joint = isinstance(config, CleanJointConfig)
+        strategy = "clean_joint" if self.clean_joint else "mori"
+        self.policy_trace = PolicyTrace.from_environment(strategy)
+        _, builder = PROGRAM_STRATEGIES[strategy]
+        components = builder(config)
         self.runtime = ProgramScheduler(
-            components.strategy, components.initial_factors, self._backend, on_transition=self._on_transition
+            components.strategy,
+            components.initial_factors,
+            self._backend,
+            on_transition=self._on_transition,
+            on_atomic_transition=self._on_atomic_transition if self.clean_joint else None,
+            schedule_interval_seconds=config.interval_seconds,
+            observe_policy=self._observe_policy if self.policy_trace is not None else None,
         )
 
     @classmethod
     def from_settings(
         cls, cache: ProgramCacheAdapter, settings: JsonMapping, backend_id: str
     ) -> MoriProgramAdmissionController:
+        strategy = settings.get("strategy", "mori")
+        if strategy == "clean_joint":
+            options = settings.get(strategy, {})
+            if options != {}:
+                raise ValueError("agentcache.clean_joint expects an empty JSON object")
+            return cls(cache, CleanJointConfig(), backend_id)
+        if strategy != "mori":
+            raise ValueError(f"Unknown MORI bridge Program strategy {strategy!r}")
         options = settings.get("mori", {})
         if not isinstance(options, dict) or set(options) - {"interval_seconds"}:
             raise ValueError("agentcache.mori accepts only interval_seconds")
@@ -171,7 +205,13 @@ class MoriProgramAdmissionController:
 
         group = self._attempts.get(attempt)
         if group is None:
+            if self.policy_trace is not None:
+                self.policy_trace.arrival(attempt, request, extra.get(TRACE_CLIENT_ARG), extra.get(TRACE_INGRESS_ARG))
             waiting: dict[str, tuple[Request, Callable[[Request], None]]] = {}
+            estimates = ()
+            if self.clean_joint:
+                prefix_tokens, demand_tokens = self.cache.admission_tokens(request)
+                estimates = (("clean_joint_prefix_tokens", prefix_tokens), ("clean_joint_demand_tokens", demand_tokens))
             admitted = self.runtime.on_request_arrival(
                 attempt,
                 AgentIdentity(program_id),
@@ -181,6 +221,7 @@ class MoriProgramAdmissionController:
                 context_chars=context_chars,
                 prefix_group=prefix_group,
                 frontend_preparation_ns=preparation_ns,
+                admission_fields=estimates,
             )
             ref = self.runtime.registry.current_ref(program_id)
             assert ref is not None
@@ -188,6 +229,10 @@ class MoriProgramAdmissionController:
                 ref, context_chars, prefix_group, child_count, preparation_ns, waiting
             )
             if admitted:
+                if self.clean_joint:
+                    # A pressure plan may have promoted earlier, higher-ranked attempts.
+                    for entry, _ in self.runtime.consume_admitted_requests():
+                        self._admitted[entry.request_id] = None
                 self._admitted[attempt] = None
         elif (
             group.program.program_id != program_id
@@ -201,14 +246,17 @@ class MoriProgramAdmissionController:
             raise InvalidMoriAdmission("Inconsistent or duplicate MORI sampling child")
 
         group.seen.add(request.request_id)
+        if self.policy_trace is not None:
+            request._mori_trace_attempt = attempt
         if group.cancelled:
             raise InvalidMoriAdmission("MORI sampling group was cancelled before admission")
         if group.admitted:
-            request._mori_program_ref = group.program
-            native_add(request)
+            self._publish_child(group.program, request, native_add)
             return
         group.waiting[request.request_id] = (request, native_add)
         self._flush_and_publish()
+        if self.policy_trace is not None:
+            self._observe_policy("admission_after")
 
     def progress(self, attempt: str, delta: int) -> None:
         if delta <= 0:
@@ -225,6 +273,9 @@ class MoriProgramAdmissionController:
         del self._attempts[attempt]
         self.runtime.on_reported_completion(attempt, total, prompt, cached)
         self._flush_and_publish()
+        if self.policy_trace is not None:
+            self.policy_trace.end_attempt(attempt, "completed" if total is not None else "incomplete")
+            self._observe_policy("completion_after")
 
     def _cancel_waiting(self, attempt: str, group: _Admission) -> None:
         self._admitted.pop(attempt, None)
@@ -238,6 +289,9 @@ class MoriProgramAdmissionController:
             self._cancel_waiting(attempt, group)
             self.runtime.cancel_request(attempt)
             self._flush_and_publish()
+            if self.policy_trace is not None:
+                self.policy_trace.end_attempt(attempt, "cancelled")
+                self._observe_policy("cancel")
 
     def take_aborted_requests(self) -> list[Request]:
         """Transfer utility-triggered cancellations to the native Core output channel."""
@@ -258,6 +312,8 @@ class MoriProgramAdmissionController:
                 group.cancelled = True
                 self._admitted.pop(attempt, None)
                 self.runtime.cancel_request(attempt)
+                if self.policy_trace is not None:
+                    self.policy_trace.end_attempt(attempt, "cancelled")
         self._flush_and_publish()
         return finished
 
@@ -267,6 +323,8 @@ class MoriProgramAdmissionController:
             return False
         self.runtime.run_host_check(self._backend)
         applied = self._flush_and_publish()
+        if self.policy_trace is not None:
+            self._observe_policy("tick_after")
         return bool(prior or applied)
 
     def release(self, program_id: str) -> bool:
@@ -293,16 +351,62 @@ class MoriProgramAdmissionController:
         for attempt, group in self._attempts.items():
             if group.program == ref and not group.admitted:
                 self._cancel_waiting(attempt, group)
-        self._flush_and_publish()
+                if self.policy_trace is not None:
+                    self.policy_trace.end_attempt(attempt, "released")
+        if self.clean_joint:
+            self.tick()
+        else:
+            self._flush_and_publish()
+        if self.policy_trace is not None:
+            self._observe_policy("release")
         return True
 
+    def _observe_policy(self, boundary, snapshot=None):
+        self.policy_trace.observe(self, boundary, snapshot)
+
+    def _on_atomic_transition(self, requests: tuple[TransitionRequest, ...]) -> bool:
+        trace = self.policy_trace
+        if self._flush_operations() is None:
+            if trace is not None:
+                trace.atomic(requests, "pending_prior_operations")
+            return False
+
+        tree = getattr(self.cache, "tree", None) if trace is not None else None
+        before = (tree.placement.placements(), set(tree.forced_cold_programs)) if tree is not None else None
+        operations = tuple(
+            ProgramOperation(
+                request.program, request.placement, force_cold=request.placement is ProgramPlacement.INACTIVE
+            )
+            for request in requests
+        )
+        try:
+            self.cache.apply_program_ops_atomic(operations)
+        except Exception:
+            logger.warning("Program cache placement transaction rejected", exc_info=True)
+            if trace is not None:
+                residue = before is not None and before != (tree.placement.placements(), tree.forced_cold_programs)
+                trace.atomic(requests, "rollback", residue)
+            return False
+        for operation in operations:
+            self._track_placement(operation.program, operation.placement)
+        if trace is not None:
+            trace.atomic(requests, "committed")
+            for request in requests:
+                trace.transition(request, atomic=True)
+        return True
+
+    def _track_placement(self, program, placement):
+        if placement is ProgramPlacement.INACTIVE:
+            self._inactive.add(program)
+        else:
+            self._inactive.discard(program)
+
     def _on_transition(self, transition: TransitionRequest) -> None:
+        if self.policy_trace is not None:
+            self.policy_trace.transition(transition)
         if transition.placement is not None:
             self._operations.append(ProgramOperation(transition.program, transition.placement))
-            if transition.placement is ProgramPlacement.INACTIVE:
-                self._inactive.add(transition.program)
-            else:
-                self._inactive.discard(transition.program)
+            self._track_placement(transition.program, transition.placement)
         elif transition.kind is TransitionKind.RELEASE and transition.program in self._inactive:
             # Cancellation of the last pending attempt can retire an inactive Program.
             self._inactive.remove(transition.program)
@@ -318,11 +422,23 @@ class MoriProgramAdmissionController:
             group = self._attempts[attempt]
             group.admitted = True
             for request, native_add in group.waiting.values():
-                request._mori_program_ref = group.program
-                native_add(request)
+                self._publish_child(group.program, request, native_add)
             group.waiting.clear()
         self._admitted.clear()
         return applied
+
+    def _publish_child(self, ref, request, native_add):
+        request._mori_program_ref = ref
+        if self.policy_trace is not None:
+            attempt = request._mori_trace_attempt
+            arrived, _ = self.policy_trace.requests.get(attempt, (None, None))
+            self.policy_trace.emit("native_enqueue", attempt=attempt, request=request.request_id, queued_ns=arrived)
+        native_add(request)
+
+    def native_first_step(self, request: Request) -> None:
+        if self.clean_joint and (ref := getattr(request, "_mori_program_ref", None)) is not None:
+            runtime = self.runtime
+            runtime.strategy.on_native_first_step(runtime.strategy_factors, ref, time.monotonic())
 
     def _flush_operations(self) -> int | None:
         if not self._operations:

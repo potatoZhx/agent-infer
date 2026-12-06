@@ -11,8 +11,9 @@ import math
 import os
 from contextvars import ContextVar
 from functools import partial, wraps
+from os import environ
 from time import monotonic_ns
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from pydantic import TypeAdapter
 from starlette._utils import get_route_path
@@ -34,10 +35,13 @@ from agentinfer.agentcache.mori.ipc import (
     PREPARATION_NS_ARG,
     PROGRAM_ARG,
     RESERVED_ARGS,
+    TRACE_CLIENT_ARG,
+    TRACE_INGRESS_ARG,
     UTILITY_METHOD,
     Event,
     chat_facts,
 )
+from agentinfer.agentcache.mori.policy_trace import TRACE_ENV, TRACE_HEADER
 from agentinfer.agentcache.mori.sse_framing import sse_framing_send
 
 logger = logging.getLogger(__name__)
@@ -47,6 +51,7 @@ _DIAGNOSTICS = {
     "/programs": "programs",
     "/agentinfer/mori/metrics": "metrics",
     "/agentinfer/mori/cache": "cache",
+    "/agentinfer/mori/policy": "policy",
 }
 _LEGACY_CONTROL = frozenset(("/mark_program_type", "/release_program", "/batch_program_ops"))
 
@@ -203,6 +208,7 @@ class MoriSchedulingMiddleware:
 
     def __init__(self, app) -> None:
         self.app = app
+        self._trace_enabled = bool(environ.get(TRACE_ENV))
         self._delivery: set[asyncio.Task] = set()
         self._bound_core = None
         self._auth_initialized = False
@@ -318,6 +324,20 @@ class MoriSchedulingMiddleware:
             return
 
         chat = _ChatAdd(pid, chars, prefix, native_count)
+        if self._trace_enabled:
+            chat.facts[TRACE_INGRESS_ARG] = chat.arrived_ns
+            correlation = Headers(scope=scope).get(TRACE_HEADER)
+            if correlation is not None:
+                logical_id, separator, retry = correlation.partition(":")
+                valid_retry = not separator or (
+                    1 <= len(retry) <= 6 and retry.isascii() and retry.isdecimal() and int(retry) >= 2
+                )
+                if len(logical_id) == 36 and valid_retry:
+                    try:
+                        request_id = str(UUID(logical_id))
+                        chat.facts[TRACE_CLIENT_ARG] = f"{request_id}:{int(retry)}" if separator else request_id
+                    except ValueError:
+                        pass
         observer = MoriResponseObserver(send, emit, chat, streaming)
         token = _current_chat.set(chat)
         try:

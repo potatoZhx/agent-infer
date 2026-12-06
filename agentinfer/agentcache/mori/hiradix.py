@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field
 from heapq import heapify, heappop, heappush
 from itertools import chain, count, islice
@@ -81,6 +81,9 @@ class HiRadix:
         self.issued_load_destinations: set[int] = set()
         self.prefill_host_sources: frozenset[int] = frozenset()
         self.native_schedule_active = False
+        self.policy_trace = None
+        self.forced_cold_programs: set[ProgramRef] = set()
+        self.prefer_backed_hbm_eviction = False
         self._prepared_hbm_matches: dict[str, list[KVCacheBlock]] = {}
         # Canonical HBM hits already pinned in the native request block table.
         self.attached_hbm_prefixes: dict[str, int] = {}
@@ -155,8 +158,50 @@ class HiRadix:
         retired = controller.inline_retired_writeback is not None
         loading = {block.block_id for block in self._loading.values()} if retired else set()
 
+        trace = self.policy_trace
+        extended = trace is not None and trace.extended
+        alternatives = defaultdict(deque) if extended else None
+        credit = defaultdict(deque) if extended else None
+        used_alternatives = {} if extended else None
+        selected_pages = set() if extended else None
+        legacy_surveyed = False
+
+        def observe_leaf(leaf: RadixNode) -> None:
+            if leaf.host and not leaf.shared:
+                cache_class = self.placement.type_for_id(leaf.program)
+                alternatives[cache_class].append(leaf)
+                credit[cache_class].append(leaf)
+
+        def available_alternative(candidates):
+            while candidates and (
+                candidates[0] in selected_pages or not self.backed_cold_leaf(candidates[0], protected, audit=True)
+            ):
+                candidates.popleft()
+            return candidates[0] if candidates else None
+
         def demote(group: list[int]) -> int:
-            nonlocal retired
+            nonlocal retired, legacy_surveyed
+            if extended:
+                selected = self.device.by_id[group[0]]
+                cache_class = self.placement.type_for_id(selected.program)
+                cold = not selected.shared and cache_class is not CacheClass.BUSY
+                complete = cold and selected.device.keys() <= set(group)
+                selected_has_host = bool(selected.host)
+                already_backed = complete and self.backed_cold_leaf(selected, protected, audit=True)
+                selected_ids = tuple(selected.device) if complete else ()
+                selected_nodes = [self.device.by_id[block_id] for block_id in group]
+                selected_pages.update(selected_nodes)
+                alternative = complete and not selected_has_host and available_alternative(alternatives[cache_class])
+            elif trace is not None and not legacy_surveyed:
+                legacy_surveyed = True
+                selected = self.device.by_id[group[0]]
+                selected_class = self.placement.type_for_id(selected.program)
+                if not self.backed_cold_leaf(selected, protected, audit=True) and any(
+                    self.placement.type_for_id(leaf.program) is selected_class
+                    and self.backed_cold_leaf(leaf, protected, audit=True)
+                    for leaf in self.device.leaves
+                ):
+                    trace.counters["backed_alternative_selections"] += 1
             # Check native readiness before staging takes its own pin.
             if retired and any(
                 block_id in loading
@@ -167,10 +212,28 @@ class HiRadix:
             ):
                 retired = False
             staged, skipped = self._demote_device_edge(group, protected_host)
+            if extended and complete and not skipped.intersection(selected_ids):
+                trace.counters["evicted_hbm_cold_leaves"] += 1
+                if already_backed:
+                    trace.counters["evicted_already_backed"] += 1
+                if alternative:
+                    trace.counters["unbacked_with_same_class_backed_alt"] += 1
+                    staged_ids = set(staged)
+                    avoidable = sum(
+                        block_id in staged_ids and self.placement.type_for_id(node.program) is cache_class
+                        for block_id, node in zip(group, selected_nodes, strict=True)
+                    )
+                    if avoidable and (substitute := available_alternative(credit[cache_class])) is not None:
+                        credit[cache_class].popleft()
+                        used_alternatives[substitute] = min(len(substitute.device), avoidable)
             pending.extend(staged)
             return len(group) - len(skipped)
 
-        self.device.visit_eviction_edges(count, protected, demote)
+        self.device.visit_eviction_edges(count, protected, demote, observe_leaf if extended else None)
+        if extended:
+            trace.counters["avoidable_d2h_pages"] += sum(
+                pages for leaf, pages in used_alternatives.items() if leaf not in selected_pages
+            )
         if pending and controller.flush_inline_writeback(first_store, pending, retired=retired):
             pending.clear()
         return tuple(pending) if pending or self.device.free_uncached() >= count + reserved_hbm else None
@@ -187,6 +250,7 @@ class HiRadix:
             key = pool.blocks[block_id].block_hash
             if (
                 not page.host
+                and not self._cold_page(page)
                 and page.device.keys() <= victims
                 and key is not None
                 and not controller.writeback_inflight(block_id)
@@ -213,13 +277,85 @@ class HiRadix:
             if block_id in staged_ids:
                 continue
             page = self.device.by_id[block_id]
+            if not skip and page.children and not page.host and len(page.device) == 1 and self._cold_page(page):
+                self._discard_cold_host_descendants(page, protected_host)
             if not skip and (page.host or len(page.device) > 1 or not page.children):
+                if self.policy_trace is not None and page.host:
+                    self.policy_trace.counters["backed_hbm_evictions"] += 1
                 pool.evict_blocks({block_id})
             else:
                 skip.add(block_id)
         if skip and by_page and not destinations:
             logger.info_once("MORI keeps an HBM edge because its writeback could not reserve enough Host pages")
         return staged, skip
+
+    def backed_cold_leaf(self, page: RadixNode, protected: frozenset[int], *, audit: bool = False) -> bool:
+        """A whole leaf can give up its device copy without another store."""
+        if (
+            not (self.prefer_backed_hbm_eviction or audit)
+            or page.shared
+            or not page.host
+            or not page.device
+            or page in self._loading
+            or self.placement.type_for_id(page.program) is CacheClass.BUSY
+        ):
+            return False
+        controller = self.cache_controller
+        if any(
+            block_id in protected
+            or not self.device.pool.is_idle_cached_block(block_id)
+            or (controller is not None and controller.writeback_inflight(block_id))
+            for block_id in page.device
+        ):
+            return False
+        # Look upwards from a host leaf. After the first device-only
+        # ancestor, every shallower ancestor must have a device copy.
+        # Explicit native invalidation may leave an orphaned radix suffix.
+        ancestor = page.parent
+        device_only = False
+        while ancestor is not None and ancestor.parent is not None:
+            if device_only or not ancestor.host:
+                if not ancestor.device:
+                    return False
+                device_only = True
+            ancestor = ancestor.parent
+        hashes = {copy.block_hash for copy in page.device.values()}
+        return all(
+            any(
+                copy.block_hash == key
+                and copy.ref_cnt == 0
+                and copy.block_id in self.host.ready
+                and copy.block_id not in self.prefill_host_sources
+                and self.host.by_id.get(copy.block_id) is page
+                for copy in page.host.values()
+            )
+            for key in hashes
+        )
+
+    def _cold_page(self, page: RadixNode) -> bool:
+        return (
+            page.program in self.forced_cold_programs
+            and not page.shared
+            and page.program is not None
+            and self.placement.type_for_id(page.program) is CacheClass.INACTIVE
+        )
+
+    def _discard_cold_host_descendants(self, ancestor: RadixNode, protected: frozenset[int]) -> None:
+        """Drop a cold suffix only if every descendant can be safely retired."""
+        stack = list(ancestor.children.values())
+        victims = []
+        while stack:
+            page = stack.pop()
+            if (
+                not self._cold_page(page)
+                or page.device
+                or page in self._loading
+                or any(block not in self.host.ready or block in protected for block in page.host)
+            ):
+                return
+            victims.extend(page.host)
+            stack.extend(page.children.values())
+        self.host.pool.evict_blocks(set(victims))
 
     def _reserve_host_pages(self, count: int, protected: frozenset[int]) -> list[KVCacheBlock]:
         if count == 0:
@@ -738,7 +874,7 @@ class _TierIndex:
         for block_id in tuple(self.by_id):
             self.on_block_removed(block_id)
 
-    def _priority(self, page: RadixNode) -> tuple[int, float, int, int]:
+    def _priority(self, page: RadixNode, protected: frozenset[int] = frozenset()) -> tuple[int, float, int, int, int]:
         program = page.program
         placement = self.tree.placement
         if page.shared:
@@ -752,6 +888,7 @@ class _TierIndex:
             int(typed_host_pass and page.load_epoch == self.tree.epoch),
             priority,
             int(typed_host_pass and page.write_epoch == self.tree.epoch),
+            -int(not self.host and self.tree.backed_cold_leaf(page, protected)),
             page.accessed,
         )
 
@@ -779,9 +916,21 @@ class _TierIndex:
         self.visit_eviction_edges(remaining, protected, collect)
         return groups
 
-    def visit_eviction_edges(self, count: int, protected: frozenset[int], visit: Callable[[list[int]], int]) -> None:
+    def visit_eviction_edges(
+        self,
+        count: int,
+        protected: frozenset[int],
+        visit: Callable[[list[int]], int],
+        observe_leaf: Callable[[RadixNode], None] | None = None,
+    ) -> None:
         """Promote a parent only after all its children are removed or queued for writeback."""
-        heap = [(self._priority(page), page.key, page) for page in self.leaves]
+        if observe_leaf is None:
+            heap = [(self._priority(page, protected), page.key, page) for page in self.leaves]
+        else:
+            heap = []
+            for leaf in self.leaves:
+                observe_leaf(leaf)
+                heap.append((self._priority(leaf, protected), leaf.key, leaf))
         heapify(heap)
         children_left: dict[RadixNode, int] = {}
         while heap and count > 0:
@@ -805,7 +954,13 @@ class _TierIndex:
                 child_count = len(parent.children) if self.host else parent.device_children
                 if not self.replicas(parent) or (self.host and parent.device):
                     break
-                if parent.boundary or child_count > 1 or parent in children_left:
+                if (
+                    parent.boundary
+                    or child_count > 1
+                    or parent in children_left
+                    or not self.host
+                    and self.tree.backed_cold_leaf(page, protected)
+                ):
                     children_left.setdefault(parent, child_count)
                     promote = parent
                     break
@@ -817,7 +972,9 @@ class _TierIndex:
             if promote is not None and removed == len(edge):
                 children_left[promote] -= 1
                 if children_left[promote] == 0:
-                    heappush(heap, (self._priority(promote), promote.key, promote))
+                    heappush(heap, (self._priority(promote, protected), promote.key, promote))
+                    if observe_leaf is not None:
+                        observe_leaf(promote)
 
     def free_uncached(self) -> int:
         return len(self.unused)

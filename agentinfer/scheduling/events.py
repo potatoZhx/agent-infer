@@ -30,6 +30,7 @@ class SchedulingEventKind(str, Enum):
     REQUEST_PENDING = "request_pending"
     REQUEST_ADMITTED = "request_admitted"
     REQUEST_FINISHED = "request_finished"
+    REQUEST_CANCELLED = "request_cancelled"
     PROGRAM_STATUS_CHANGED = "program_status_changed"
     PROGRAM_PAUSED = "program_paused"
     PROGRAM_MARKED_FOR_PAUSE = "program_marked_for_pause"
@@ -46,6 +47,7 @@ PROGRAM_SCOPED_EVENT_KINDS = frozenset(
         SchedulingEventKind.REQUEST_PENDING,
         SchedulingEventKind.REQUEST_ADMITTED,
         SchedulingEventKind.REQUEST_FINISHED,
+        SchedulingEventKind.REQUEST_CANCELLED,
         SchedulingEventKind.PROGRAM_STATUS_CHANGED,
         SchedulingEventKind.PROGRAM_PAUSED,
         SchedulingEventKind.PROGRAM_MARKED_FOR_PAUSE,

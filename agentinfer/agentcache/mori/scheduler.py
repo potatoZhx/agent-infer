@@ -42,6 +42,10 @@ _RETRACT_DECODE_STEPS = 20
 _WAITING_READY = (RequestStatus.WAITING, RequestStatus.PREEMPTED)
 
 
+def prefill_output_reserve(request: Request) -> int:
+    return min(max(request.max_tokens - request.num_output_tokens, 0), _MAX_NEW_TOKENS)
+
+
 @dataclass
 class PrefillBatch:
     tokens: int = 0
@@ -67,6 +71,7 @@ class MoriScheduler(Scheduler):
     _previous_step_had_forward = False
     _rebind_confirmed_pages = False
     decision_trace = None
+    policy_trace = None
 
     def __init__(self, vllm_config, kv_cache_config, *args, **kwargs):
         async_enabled = isinstance(self, AsyncScheduler)
@@ -151,6 +156,8 @@ class MoriScheduler(Scheduler):
             share_issued_loads=share_issued_loads,
             release_replaced=self._free_cow_retained_blocks,
         )
+        if settings.get("strategy") == "clean_joint":
+            self.tree_cache.prefer_backed_hbm_eviction = True
         self._rebind_confirmed_pages = self.kv_cache_manager.release_replaced_hiradix_blocks is not None
         self.decision_trace = DecisionTrace.from_environment()
 
@@ -254,6 +261,8 @@ class MoriScheduler(Scheduler):
                 else tree.request_match(request, mark_load=True, include_loading=True, plan_load=True)
             )
             if tree.waits_for_load(device, host):
+                if self.policy_trace is not None:
+                    self.policy_trace.blocked(request, "inflight_copy")
                 continue
             borrowed = 0
             for block in host:
@@ -269,8 +278,10 @@ class MoriScheduler(Scheduler):
                 tree.stamp_prefill(request.block_hashes[prefix_pages - 1] if prefix_pages else None, program_id)
             remaining = request.num_tokens - prefix_tokens
             host_hit = len(host) * page
-            output = min(max(request.max_tokens - request.num_output_tokens, 0), _MAX_NEW_TOKENS)
+            output = prefill_output_reserve(request)
             if remaining + output >= available:
+                if self.policy_trace is not None:
+                    self.policy_trace.blocked(request, "prefill_capacity")
                 batch.full = bool(decode or batch.tokens)
                 break
             has_prefill = bool(batch.tokens)
@@ -281,6 +292,8 @@ class MoriScheduler(Scheduler):
             }
             pinned = len(new_pins) * page
             if remaining + output >= available - pinned:
+                if self.policy_trace is not None:
+                    self.policy_trace.blocked(request, "prefill_repins")
                 batch.full = bool(decode or batch.tokens)
                 break
             if host_hit and not self._can_plan_host_restore(batch, device, host, new_pins):
@@ -471,6 +484,11 @@ class MoriScheduler(Scheduler):
                 return []
         return decode if self._reserve_device_pages(len(eligible)) else []
 
+    def _preempt_request(self, request: Request, timestamp: float, drop_stale_output: bool = False) -> None:
+        if (trace := self.policy_trace) is not None:
+            trace.preemption(request)
+        super()._preempt_request(request, timestamp, drop_stale_output=drop_stale_output)
+
     def _finish_failed_decodes(self, outputs) -> None:
         if not self.failed_decodes:
             return
@@ -616,6 +634,9 @@ class MoriScheduler(Scheduler):
             # SGLang's overlap loop also considers the prior forward batch.
             self._reset_idle_ratio()
         self._previous_step_had_forward = has_forward
+        if self.policy_trace is not None:
+            self.policy_trace.scheduled(output, decode)
+            self.policy_trace.check_native_capacity()
         if trace is not None:
             trace.emit(
                 "schedule",
@@ -656,6 +677,8 @@ class MoriScheduler(Scheduler):
             if (request := self.requests.get(request_id)) is not None
         }
         outputs = super().update_from_output(scheduler_output, model_runner_output)
+        if self.policy_trace is not None:
+            self.policy_trace.completed(scheduler_output)
         self._finish_failed_decodes(outputs)
         for request_id, previous_output_tokens in previous_outputs.items():
             request = self.requests.get(request_id)

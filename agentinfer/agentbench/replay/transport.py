@@ -48,6 +48,7 @@ class ReplayTransport:
         observer: ReplayObserver | None = None,
     ) -> None:
         self.observer = observer
+        self._trace_request_ids = os.environ.get("AGENTINFER_REPLAY_TRACE_REQUEST_IDS") == "1"
         self.config = config
         self.run_id = run_id
         self.writer = writer
@@ -297,6 +298,8 @@ class ReplayTransport:
             "content-type": "application/json",
             "x-claude-code-session-id": task.runtime_session_id,
         }
+        if self._trace_request_ids:
+            headers["x-agentinfer-trace-request-id"] = node.runtime_request_id
         if node.actor_role == "subagent":
             headers["x-claude-code-agent-id"] = node.actor_id
         if node.parent_actor_id:

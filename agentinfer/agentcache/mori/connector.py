@@ -106,6 +106,7 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
     early_layerwise_loads = False
     _prepared_layer_load: _PreparedLayerLoad | None = None
     _worker_settings: ExitStack | None = None
+    _policy_copy_times: dict | None = None
 
     def __init__(self, vllm_config, role, kv_cache_config):
         # Start at the connector protocol constructor. The SimpleCPU constructor
@@ -215,6 +216,27 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
         # last request. Keep sending empty steps until the worker returns ACK.
         return bool(getattr(self.scheduler_manager, "_prefetch_pins", None)) or super().has_pending_push_work()
 
+    def enable_policy_copy_timing(self):
+        self._policy_copy_times = {}
+        return self.policy_copy_elapsed
+
+    def policy_copy_elapsed(self, direction, key):
+        timing = self._policy_copy_times.pop((direction, key), None)
+        if timing is None:
+            return None
+        start, end = timing
+        return start.elapsed_time(end) if end.query() else None
+
+    def _start_policy_copy(self, stream):
+        event = torch.Event(enable_timing=True)
+        event.record(stream)
+        return event
+
+    def _end_policy_copy(self, direction, key, start, stream):
+        end = torch.Event(enable_timing=True)
+        end.record(stream)
+        self._policy_copy_times[direction, key] = start, end
+
     def _submit_layer_load(self, metadata: SimpleCPUOffloadMetadata) -> _PreparedLayerLoad:
         worker = self.worker_handler
         assert worker is not None and self._layer_load_params
@@ -231,6 +253,7 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
             sizes = lengths * strides
             logger.info_once("MORI H2D merges contiguous ranges in the native per-layer DMA")
         events = {}
+        timing = self._start_policy_copy(worker.load_stream) if self._policy_copy_times is not None else None
         try:
             for index, (layer, params) in enumerate(self._layer_load_params.items()):
                 if runs is None:
@@ -248,6 +271,8 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
                             num_layers=len(lengths),
                         ),
                     )
+                if timing is not None and index + 1 == len(self._layer_load_params):
+                    self._end_policy_copy("h2d", metadata.load_event, timing, worker.load_stream)
                 done = torch.Event()
                 done.record(worker.load_stream)
                 events[layer] = done
@@ -332,7 +357,10 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
                     "attn_metadata" in kwargs,
                 )
             if prepared is None:
+                timing = self._start_policy_copy(worker.load_stream) if self._policy_copy_times is not None else None
                 copy_blocks(meta.load_cpu_blocks, meta.load_gpu_blocks, backend._load_params)
+                if timing is not None:
+                    self._end_policy_copy("h2d", meta.load_event, timing, worker.load_stream)
                 done = torch.Event()
                 done.record(worker.load_stream)
             else:
@@ -397,6 +425,7 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
         if fence_compute_stream:
             stream.wait_stream(torch.cuda.current_stream())
         params = backend._store_params
+        timing = self._start_policy_copy(stream) if self._policy_copy_times is not None else None
         if self._triton_writeback and len(gpu_blocks) * params.num_layers >= MIN_N and np.all(params.bpb % 8 == 0):
             # The native kernel writes pinned DRAM through CUDA unified
             # addressing on the same stream as the DMA fallback.
@@ -416,6 +445,8 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
                 )
         else:
             copy_blocks(gpu_blocks, cpu_blocks, params)
+        if timing is not None:
+            self._end_policy_copy("d2h", tuple(gpu_blocks), timing, stream)
         done = torch.Event()
         done.record(stream)
         done.synchronize()
