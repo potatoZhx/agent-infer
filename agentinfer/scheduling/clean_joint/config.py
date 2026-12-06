@@ -11,3 +11,7 @@ class CleanJointConfig:
     large_fraction: float = 0.38
     direct_fit_wait_s: float = 60.0
     swap_wait_s: float = 280.0
+    cohort_admit_fraction: float = 0.90
+    cohort_suspend_fraction: float = 1.05
+    cohort_min_protected: int = 6
+    cohort_escape_concurrency: int = 2

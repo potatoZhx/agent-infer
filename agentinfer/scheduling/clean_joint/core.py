@@ -23,6 +23,10 @@ _DEFAULT_GAP_S = 3.5
 _REFERENCE_PREFIX_TOKENS = 32_768
 
 
+def root_session(ref: ProgramRef) -> str:
+    return ref.program_id.split(":", 1)[0]
+
+
 class EmpiricalHazard:
     """Return events divided by at-risk person-seconds in an elapsed-time bin."""
 
@@ -109,6 +113,14 @@ class CleanJointState:
     atomic_rejections: int = 0
     tail_direct_fits: int = 0
     tail_swaps: int = 0
+    cohort_active: set[str] = field(default_factory=set)
+    cohort_first_seen: dict[str, float] = field(default_factory=dict)
+    cohort_deferred_since: dict[str, float] = field(default_factory=dict)
+    cohort_turns: dict[str, int] = field(default_factory=dict)
+    cohort_live_programs: dict[str, set[ProgramRef]] = field(default_factory=dict)
+    cohort_admissions: int = 0
+    cohort_suspensions: int = 0
+    cohort_escapes: int = 0
     future_oracle_reads: ClassVar[int] = 0
 
     @property
@@ -149,6 +161,11 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
             factors.set_program_factors(ref, program)
 
         now = event.occurred_at_monotonic_s
+        session = root_session(ref)
+        state.cohort_live_programs.setdefault(session, set()).add(ref)
+        state.cohort_first_seen.setdefault(session, now)
+        if session not in state.cohort_active:
+            state.cohort_deferred_since.setdefault(session, now)
         if program.open_tool_gap:
             elapsed = program.elapsed(now)
             program.hazard.observe(elapsed)
@@ -193,6 +210,9 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
         if reported is not None:
             program.tokens = reported
             program.turns_observed += 1
+            turns = factors.global_factors.cohort_turns
+            session = root_session(ref)
+            turns[session] = turns.get(session, 0) + 1
         if event.current_status is ProgramStatus.ACTING:
             self._start_acting(factors, ref, program, event.occurred_at_monotonic_s, completed=reported is not None)
         elif ref in factors.global_factors.active:
@@ -250,6 +270,16 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
         state.hbm_tokens -= state.active.pop(ref, 0)
         state.dram_tokens -= state.warm.pop(ref, 0)
         factors.remove_program_factors(ref)
+        session = root_session(ref)
+        live = state.cohort_live_programs.get(session)
+        if live is not None:
+            live.discard(ref)
+            if not live:
+                del state.cohort_live_programs[session]
+                state.cohort_active.discard(session)
+                state.cohort_deferred_since.pop(session, None)
+                state.cohort_first_seen.pop(session, None)
+                state.cohort_turns.pop(session, None)
 
     def handle_admission(
         self,
@@ -267,11 +297,7 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
 
         demand = program.demand_tokens
         room = state.hbm_room(snapshot)
-        if snapshot.backend_healthy:
-            if len(state.ready) == 1 and demand <= room:
-                self._commit(transitions, state, (self._promotion(snapshot, candidate),))
-            else:
-                self.schedule_resume(snapshot, factors, transitions)
+        self.schedule_resume(snapshot, factors, transitions)
         if candidate in state.active:
             return AdmissionOutcome(AdmissionDisposition.ADMITTED, "clean_joint_promote", demand)
         return AdmissionOutcome(
@@ -313,6 +339,68 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
         state.atomic_rejections += 1
         return False
 
+    def _select_cohort_ready(
+        self, snapshot: SchedulingSnapshot, factors: CleanJointFactors, now: float
+    ) -> set[ProgramRef]:
+        state = factors.global_factors
+        hbm_cap = snapshot.total_kv_tokens
+        dram_cap = snapshot.total_dram_kv_tokens
+        if hbm_cap is None or dram_cap is None or hbm_cap <= 0 or dram_cap <= 0:
+            return set(state.ready)
+
+        tier_capacity = hbm_cap + dram_cap
+        admit_limit = self.config.cohort_admit_fraction * tier_capacity
+        suspend_limit = self.config.cohort_suspend_fraction * tier_capacity
+        # Live programs retain their observed footprint even after eviction.
+        footprints = {
+            session: sum(
+                max(program.tokens, program.prompt_tokens)
+                for ref in refs
+                if (program := factors.for_program(ref)) is not None
+            )
+            for session, refs in state.cohort_live_programs.items()
+        }
+        reasoning_roots = {root_session(ref) for ref in state.active if ref not in state.acting}
+        ready_roots = {root_session(ref) for ref in state.ready}
+        working = sum(footprints.get(session, 0) for session in state.cohort_active)
+        suspended: set[str] = set()
+        if working > suspend_limit:
+            ranked = sorted(
+                state.cohort_active,
+                key=lambda s: (-state.cohort_turns.get(s, 0), state.cohort_first_seen.get(s, 0.0), s),
+            )
+            protected = reasoning_roots | set(ranked[: self.config.cohort_min_protected])
+            victims = sorted(state.cohort_active - protected, key=lambda s: (-state.cohort_first_seen.get(s, 0.0), s))
+            for session in victims:
+                if working <= admit_limit:
+                    break
+                footprint = footprints.get(session, 0)
+                if footprint == 0 and session not in ready_roots:
+                    continue
+                state.cohort_active.remove(session)
+                state.cohort_deferred_since[session] = now
+                suspended.add(session)
+                state.cohort_suspensions += 1
+                working -= footprint
+
+        deferred = sorted(ready_roots - state.cohort_active, key=lambda s: (state.cohort_deferred_since.get(s, now), s))
+        for session in deferred:
+            escape = len(reasoning_roots & state.cohort_active) < self.config.cohort_escape_concurrency and not (
+                state.cohort_active & ready_roots
+            )
+            if session in suspended and not escape:
+                continue
+            if working > admit_limit and not escape and state.cohort_active:
+                continue
+            state.cohort_active.add(session)
+            state.cohort_deferred_since.pop(session, None)
+            state.cohort_admissions += 1
+            if escape and working > admit_limit:
+                state.cohort_escapes += 1
+            working += footprints.get(session, 0)
+
+        return {ref for ref in state.ready if root_session(ref) in state.cohort_active}
+
     def schedule_resume(
         self, snapshot: SchedulingSnapshot, factors: CleanJointFactors, transitions: TransitionController
     ) -> None:
@@ -324,9 +412,10 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
         capacity = snapshot.total_kv_tokens if snapshot.total_kv_tokens is not None else math.inf
         if not state.ready:
             return
-        self._try_tail_opportunity(snapshot, factors, transitions, capacity, now)
+        eligible_ready = self._select_cohort_ready(snapshot, factors, now)
+        self._try_tail_opportunity(snapshot, factors, transitions, capacity, now, eligible_ready)
 
-        for ref in self._rank_ready(factors, now):
+        for ref in self._rank_ready(factors, now, eligible_ready):
             program = factors.for_program(ref)
             if program.demand_tokens > capacity:
                 continue
@@ -343,10 +432,10 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
                 if not self._commit(transitions, state, (*plan, promotion)):
                     return
 
-    def _rank_ready(self, factors: CleanJointFactors, now: float) -> list[ProgramRef]:
+    def _rank_ready(self, factors: CleanJointFactors, now: float, eligible_ready: set[ProgramRef]) -> list[ProgramRef]:
         state = factors.global_factors
         return sorted(
-            state.ready,
+            eligible_ready.intersection(state.ready),
             key=lambda ref: (-self._promote_score(factors.for_program(ref), ref in state.warm, now), ref),
         )
 
@@ -357,13 +446,14 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
         transitions: TransitionController,
         capacity: float,
         now: float,
+        eligible_ready: set[ProgramRef],
     ) -> None:
         state = factors.global_factors
         hbm_room = state.hbm_room(snapshot)
         minimum_demand = self.config.large_fraction * capacity
         direct_fit = None
         swap = None
-        for ref in state.ready:
+        for ref in eligible_ready:
             if ref in state.warm:
                 continue
             program = factors.for_program(ref)

@@ -499,8 +499,8 @@ def test_failed_tail_swap_leaves_free_hbm_for_normal_scheduling(session, monkeyp
         assert not run.host.runtime.registry.get(run.ref(name)).marked_for_pause
 
 
-def test_agentx_like_low_pressure_never_uses_tail_protection(session):
-    run = session(122 * K)
+def test_agentx_like_low_pressure_never_uses_tail_protection_or_suspends_cohorts(session):
+    run = session(122 * K, 349 * K)
     for turn in range(4):
         for start in (0, 32):
             attempts = [run.request(f"session-{index}", (2 + turn // 2) * K) for index in range(start, start + 32)]
@@ -511,7 +511,97 @@ def test_agentx_like_low_pressure_never_uses_tail_protection(session):
             for attempt in attempts:
                 run.finish(attempt)
     assert run.state.tail_direct_fits == run.state.tail_swaps == 0
+    assert run.state.cohort_admissions == 64
+    assert run.state.cohort_suspensions == run.state.cohort_escapes == 0
     assert run.state.future_oracle_reads == 0
+
+
+def test_v7_active_root_admits_child_while_new_root_is_gated(session):
+    run = session(100 * K, 8 * K)
+    run.train("parked", 60 * K, turns=1)
+    run.request("sessA:lead", 20 * K)
+    run.clock.advance(10)
+    run.request("running", 22 * K)
+    assert run.placements()["parked"] == CacheClass.INACTIVE
+    assert run.state.active_reasoning == 2
+
+    deferred = run.request("deferred", 40 * K)
+    child = run.request("sessA:sub1", 16 * K)
+    assert run.native[-1].request_id == child
+    assert run.state.cohort_live_programs["sessA"] == {run.ref("sessA:lead"), run.ref("sessA:sub1")}
+    assert run.state.cohort_active == {"parked", "sessA", "running"}
+    assert run.state.cohort_admissions == 3
+
+    # The deferred root fits HBM and reaches both tail thresholds.
+    run.clock.advance(280)
+    run.host.tick()
+    assert deferred not in [request.request_id for request in run.native]
+    assert run.ref("deferred") in run.state.ready
+    assert run.state.tail_direct_fits == run.state.tail_swaps == 0
+    assert run.host.release("deferred")
+    assert "deferred" not in run.state.cohort_deferred_since
+
+
+def test_v7_suspends_youngest_unprotected_root_after_working_set_growth(session):
+    run = session(64 * K, 16 * K)
+    run.train("older", 4 * K, turns=1)
+    run.clock.advance(1)
+    run.train("younger", 14 * K, turns=1)
+    protected = {f"progress-{index}" for index in range(6)}
+    for root in sorted(protected):
+        run.clock.advance(1)
+        run.train(root, 6 * K, turns=2)
+    run.clock.advance(1)
+    run.request("reasoning", 10 * K)
+    assert run.state.cohort_active == protected | {"older", "younger", "reasoning"}
+
+    # The child grows the working set from 64K to 85K. Suspending the
+    # younger 14K root brings it down to 71K, below the 72K admit limit.
+    run.clock.advance(10)
+    child = run.request("progress-0:sub1", 21 * K)
+    assert run.native[-1].request_id == child
+    assert run.state.cohort_suspensions == 1
+    assert run.state.cohort_active == protected | {"older", "reasoning"}
+    assert run.state.cohort_deferred_since == {"younger": run.clock()}
+
+
+def test_v7_escape_admits_ready_root_above_working_set_limit(session):
+    run = session(64 * K, 16 * K)
+    run.train("evicted", 32 * K, turns=1)
+    run.request("running", 48 * K)
+    assert run.placements()["evicted"] == CacheClass.INACTIVE
+    assert run.state.active_reasoning == 1
+    assert not run.state.ready
+
+    # The evicted program still contributes 32K to the 80K working set.
+    attempt = run.request("escape", 8 * K)
+    assert run.native[-1].request_id == attempt
+    assert run.state.cohort_active == {"evicted", "running", "escape"}
+    assert run.state.cohort_admissions == 3
+    assert run.state.cohort_escapes == 1
+    assert run.state.cohort_suspensions == 0
+
+
+def test_v7_release_cleans_cohort_only_after_final_live_program(session):
+    run = session()
+    run.train("sessA:lead", 8 * K, turns=1)
+    first_seen = run.clock()
+    run.clock.advance(1)
+    run.train("sessA:sub1", 8 * K, turns=1)
+    assert run.state.cohort_turns == {"sessA": 2}
+
+    assert run.host.release("sessA:lead")
+    assert run.state.cohort_live_programs == {"sessA": {run.ref("sessA:sub1")}}
+    assert run.state.cohort_active == {"sessA"}
+    assert run.state.cohort_first_seen == {"sessA": first_seen}
+    assert run.state.cohort_turns == {"sessA": 2}
+
+    assert run.host.release("sessA:sub1")
+    assert not run.state.cohort_live_programs
+    assert not run.state.cohort_active
+    assert not run.state.cohort_deferred_since
+    assert not run.state.cohort_first_seen
+    assert not run.state.cohort_turns
 
 
 def test_v4_promotion_score_charges_linear_restore_and_incremental_prefill():
