@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from time import monotonic
+from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
@@ -29,6 +30,9 @@ from agentinfer.agentcache.mori.vllm_compat import (
     mori_gpu_constructors,
 )
 
+if TYPE_CHECKING:
+    from agentinfer.agentcache.mori.admission import MoriProgramAdmissionController
+
 logger = init_logger("vllm.agentinfer.mori.scheduler")
 
 _MAX_NEW_TOKENS = 4096
@@ -42,8 +46,10 @@ _RETRACT_DECODE_STEPS = 20
 _WAITING_READY = (RequestStatus.WAITING, RequestStatus.PREEMPTED)
 
 
-def prefill_output_reserve(request: Request) -> int:
-    return min(max(request.max_tokens - request.num_output_tokens, 0), _MAX_NEW_TOKENS)
+def prefill_output_reserve(request: Request, max_new_tokens: int | None = None) -> int:
+    if max_new_tokens is None:
+        max_new_tokens = _MAX_NEW_TOKENS
+    return min(max(request.max_tokens - request.num_output_tokens, 0), max_new_tokens)
 
 
 @dataclass
@@ -72,6 +78,7 @@ class MoriScheduler(Scheduler):
     _rebind_confirmed_pages = False
     decision_trace = None
     policy_trace = None
+    program_admission: MoriProgramAdmissionController | None = None
 
     def __init__(self, vllm_config, kv_cache_config, *args, **kwargs):
         async_enabled = isinstance(self, AsyncScheduler)
@@ -214,10 +221,13 @@ class MoriScheduler(Scheduler):
         if not chunked and (not waiting and not holding or len(decode) >= self.max_num_active_reqs):
             return batch
 
-        reserve = sum(
-            min(max(request.max_tokens - request.num_output_tokens, 0), _MAX_NEW_TOKENS) * self.new_token_ratio
-            for request in decode
+        admission = self.program_admission
+        output_cap = (
+            admission.clean_joint_output_reserve()
+            if admission is not None and admission.clean_joint
+            else _MAX_NEW_TOKENS
         )
+        reserve = sum(prefill_output_reserve(request, output_cap) * self.new_token_ratio for request in decode)
         current = self.kv_cache_manager.block_pool.get_num_free_blocks() * page
         available = current - reserve
         budget = self._prefill_step_budget()
@@ -235,7 +245,7 @@ class MoriScheduler(Scheduler):
                 current -= padded + page
                 available -= padded + page
                 if step == remaining:
-                    available -= min(request.max_tokens, _MAX_NEW_TOKENS)
+                    available -= min(request.max_tokens, output_cap)
 
         if ranked is None:
             ranked = self._order_waiting([request for request in waiting if self._ready(request)])
@@ -278,7 +288,7 @@ class MoriScheduler(Scheduler):
                 tree.stamp_prefill(request.block_hashes[prefix_pages - 1] if prefix_pages else None, program_id)
             remaining = request.num_tokens - prefix_tokens
             host_hit = len(host) * page
-            output = prefill_output_reserve(request)
+            output = prefill_output_reserve(request, output_cap)
             if remaining + output >= available:
                 if self.policy_trace is not None:
                     self.policy_trace.blocked(request, "prefill_capacity")
@@ -336,7 +346,7 @@ class MoriScheduler(Scheduler):
             current -= charge
             available -= charge
             if extend <= allocated:
-                available -= min(request.max_tokens, _MAX_NEW_TOKENS)
+                available -= min(request.max_tokens, output_cap)
             if current <= 0 or available <= 0:
                 batch.full = True
                 break

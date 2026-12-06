@@ -73,7 +73,28 @@ def acting_hold_ttl(tokens: int, turns_observed: int, hazard: float) -> float:
     return_scale = (hazard * _DEFAULT_GAP_S) ** 0.2
     if turns_observed <= 1:
         return min(1.5, max(0.75, prefix_scale * return_scale))
-    return min(6.0, max(2.0, _DEFAULT_GAP_S * prefix_scale * return_scale))
+    return min(8.0, max(3.0, 4.0 * prefix_scale * return_scale))
+
+
+class EmpiricalOutputReserve:
+    """Estimate decode headroom from the last 128 reported completions."""
+
+    def __init__(self) -> None:
+        self._window: deque[int] = deque(maxlen=128)
+
+    def observe(self, output_tokens: int) -> None:
+        self._window.append(output_tokens)
+
+    def reserve_tokens(self, page_size: int = 16) -> int:
+        if len(self._window) < 16:
+            return math.ceil(1024 / page_size) * page_size
+
+        # Nearest-rank empirical percentile, including zero-token completions.
+        rank = math.ceil(0.95 * len(self._window))
+        p95 = sorted(self._window)[rank - 1]
+        headroom = min(4096, max(512, 1.25 * p95))
+        alignment = max(64, page_size)
+        return math.ceil(headroom / alignment) * alignment
 
 
 @dataclass
@@ -100,6 +121,7 @@ class CleanJointProgram:
 @dataclass
 class CleanJointState:
     hazard: EmpiricalHazard = field(default_factory=EmpiricalHazard)
+    output_reserve: EmpiricalOutputReserve = field(default_factory=EmpiricalOutputReserve)
     active: dict[ProgramRef, int] = field(default_factory=dict)
     acting: set[ProgramRef] = field(default_factory=set)
     warm: dict[ProgramRef, int] = field(default_factory=dict)
@@ -143,6 +165,9 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
     def __init__(self, config: CleanJointConfig | None = None) -> None:
         self.config = config if config is not None else CleanJointConfig()
 
+    def output_reserve_tokens(self, factors: CleanJointFactors, page_size: int = 16) -> int:
+        return factors.global_factors.output_reserve.reserve_tokens(page_size)
+
     def on_request_arrived(self, factors: CleanJointFactors, event: SchedulingEvent) -> None:
         ref = event.program
         assert ref is not None
@@ -180,6 +205,10 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
 
     def on_request_finished(self, factors: CleanJointFactors, event: SchedulingEvent) -> None:
         reported = event.field("reported_total_tokens")
+        if reported is not None:
+            prompt = event.field("prompt_tokens")
+            assert isinstance(prompt, int)
+            factors.global_factors.output_reserve.observe(max(0, reported - prompt))
         self._retire_attempt(factors, event, reported if reported is not None else event.field("total_tokens"))
 
     def on_request_cancelled(self, factors: CleanJointFactors, event: SchedulingEvent) -> None:
@@ -404,7 +433,11 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
 
         completed = sorted(state.drain_marked & state.acting)
         needed = required - state.hbm_room(snapshot) - sum(state.active[ref] for ref in completed)
-        selected = self._acting_plan(factors, now, needed, force=True) if needed > 0 else []
+        selected = []
+        if needed > 0:
+            selected = self._acting_plan(factors, now, needed, force=False)
+            if not selected:
+                selected = self._acting_plan(factors, now, needed, force=True)
         if needed <= 0 or selected:
             plan = self._demotions(snapshot, factors, holder, completed + selected, now)
             if self._commit(transitions, state, (*plan, self._promotion(snapshot, holder, reason="clean_joint_drain"))):

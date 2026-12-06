@@ -8,7 +8,7 @@ from typing import ClassVar
 @dataclass(frozen=True)
 class CleanJointConfig:
     interval_seconds: ClassVar[float] = 0.25
-    large_fraction: float = 0.38
-    large_wait_s: float = 45.0
-    starvation_wait_s: float = 90.0
-    cooldown_s: float = 15.0
+    large_fraction: float = 0.40
+    large_wait_s: float = 120.0
+    starvation_wait_s: float = 240.0
+    cooldown_s: float = 45.0

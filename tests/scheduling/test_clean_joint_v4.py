@@ -6,6 +6,7 @@ import math
 import time
 from dataclasses import dataclass
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -25,6 +26,7 @@ from agentinfer.scheduling.clean_joint.core import (
     CleanJointProgram,
     CleanJointStrategy,
     EmpiricalHazard,
+    EmpiricalOutputReserve,
     acting_hold_ttl,
     quadratic_prefill_cost,
 )
@@ -51,6 +53,8 @@ class Clock:
 class Cache:
     """CPU host with the production exact-generation placement transaction."""
 
+    page_size = 16
+
     def __init__(self, hbm, dram):
         self.observation = BackendObservation(True, hbm, dram)
         self.tree = SimpleNamespace(placement=MoriProgramRegistry(), forced_cold_programs=set())
@@ -59,7 +63,7 @@ class Cache:
     def observe_backend(self):
         return self.observation
 
-    def admission_tokens(self, request):
+    def admission_tokens(self, request, *, output_cap=None):
         return request.num_prompt_tokens, request.num_prompt_tokens
 
     def apply_program_ops_atomic(self, operations):
@@ -99,14 +103,14 @@ class Session:
     def program(self, name):
         return self.host.runtime.strategy_factors.for_program(self.ref(name))
 
-    def request(self, name, tokens):
+    def request(self, name, tokens, *, max_tokens=1):
         attempt = f"{name}-{len(self.attempts)}"
         self.attempts[attempt] = tokens
         request = SimpleNamespace(
             request_id=attempt,
             num_prompt_tokens=tokens,
             num_output_tokens=0,
-            max_tokens=1,
+            max_tokens=max_tokens,
             sampling_params=SimpleNamespace(
                 extra_args={
                     ATTEMPT_ARG: attempt,
@@ -125,10 +129,10 @@ class Session:
         request = next(request for request in self.native if request.request_id == attempt)
         self.host.native_first_step(request)
 
-    def finish(self, attempt):
+    def finish(self, attempt, output_tokens=0):
         self.first_step(attempt)
         tokens = self.attempts[attempt]
-        self.host.finish(attempt, tokens, tokens, 0)
+        self.host.finish(attempt, None if output_tokens is None else tokens + output_tokens, tokens, 0)
 
     def train(self, name, tokens, *, turns=3, gap_s=1.0):
         for turn in range(turns):
@@ -155,6 +159,13 @@ def session(monkeypatch):
     return create
 
 
+@pytest.fixture
+def mori_native_abi():
+    output = pytest.importorskip("vllm.v1.core.sched.output")
+    if not hasattr(output, "KVConnectorBlockState"):
+        pytest.skip("MORI engine tests require the native KVConnectorBlockState ABI")
+
+
 def test_online_hazard_distinguishes_seconds_and_censored_exposure():
     short, long = EmpiricalHazard(), EmpiricalHazard()
     for _ in range(2):
@@ -170,13 +181,108 @@ def test_online_hazard_distinguishes_seconds_and_censored_exposure():
 
 
 def test_ttl_default_bounds_and_scale_awareness():
-    assert acting_hold_ttl(32 * K, 2, 1 / 3.5) == pytest.approx(3.5)
+    assert acting_hold_ttl(32 * K, 2, 1 / 3.5) == pytest.approx(4)
     assert acting_hold_ttl(32 * K, 3, 1) > acting_hold_ttl(32 * K, 3, 0.01)
     assert acting_hold_ttl(64 * K, 3, 0.5) > acting_hold_ttl(8 * K, 3, 0.5)
-    assert acting_hold_ttl(1, 2, 0) == 2
-    assert acting_hold_ttl(128 * K, 2, 10) == 6
+    assert acting_hold_ttl(1, 2, 0) == 3
+    assert acting_hold_ttl(128 * K, 2, 10) == 8
     assert acting_hold_ttl(1, 1, 0) == 0.75
     assert acting_hold_ttl(128 * K, 1, 10) == 1.5
+
+
+def test_empirical_output_reserve_uses_bounded_history_and_page_alignment():
+    reserve = EmpiricalOutputReserve()
+    assert reserve.reserve_tokens() == 1024
+    assert reserve.reserve_tokens(page_size=48) == 1056
+    for tokens in [110] * 12 + [472] * 2 + [670]:
+        reserve.observe(tokens)
+    assert reserve.reserve_tokens() == 1024
+    reserve.observe(1022)
+    assert reserve.reserve_tokens() == 1280
+
+    for tokens in [110] * 112 + [472] * 8 + [670] * 7 + [1022]:
+        reserve.observe(tokens)
+    assert reserve.reserve_tokens() == 896
+    assert reserve.reserve_tokens(page_size=256) == 1024
+
+    for _ in range(128):
+        reserve.observe(4000)
+    assert reserve.reserve_tokens() == 4096
+    for _ in range(128):
+        reserve.observe(0)
+    assert reserve.reserve_tokens() == 512
+
+
+@pytest.mark.usefixtures("mori_native_abi")
+def test_reported_completions_train_reserve_before_the_next_cache_admission(session, monkeypatch):
+    from agentinfer.agentcache.mori.program_cache import HiRadixProgramCache
+
+    run = session()
+    cache = HiRadixProgramCache(SimpleNamespace(page_size=16))
+    monkeypatch.setattr(run.cache, "admission_tokens", cache.admission_tokens)
+    assert run.host.clean_joint_output_reserve() == 1024
+    cancelled = run.request("cancelled", 2 * K, max_tokens=8192)
+    run.host.cancel(cancelled)
+    run.finish(run.request("incomplete", 2 * K), output_tokens=None)
+    for _ in range(15):
+        run.finish(run.request("train", 2 * K, max_tokens=8192), output_tokens=670)
+
+    pending = run.request("pending", 2 * K, max_tokens=8192)
+    assert run.host.clean_joint_output_reserve() == 1024
+    assert run.program("pending").requests[pending] == (2 * K, 2 * K + 1024 + 16)
+    run.finish(pending, output_tokens=670)
+    assert run.host.clean_joint_output_reserve() == 896
+
+    next_attempt = run.request("next", 2 * K, max_tokens=8192)
+    assert run.program("next").requests[next_attempt] == (2 * K, 2 * K + 896 + 16)
+    assert cache.admission_tokens(run.native[-1]) == (2 * K, 2 * K + 4096 + 16)
+    assert run.state.future_oracle_reads == 0
+
+
+@pytest.mark.parametrize("mode", ["clean_joint", "mori", "native"])
+@pytest.mark.usefixtures("mori_native_abi")
+def test_native_scheduler_reserve_covers_all_prefill_capacity_charges(session, mode):
+    from agentinfer.agentcache.mori.scheduler import _MAX_NEW_TOKENS, MoriScheduler, prefill_output_reserve
+
+    run = session()
+    for _ in range(16):
+        run.finish(run.request("train", 2 * K), output_tokens=670)
+    scheduler = MoriScheduler.__new__(MoriScheduler)
+    if mode == "clean_joint":
+        scheduler.program_admission = run.host
+    elif mode == "mori":
+        scheduler.program_admission = MoriProgramAdmissionController.from_settings(
+            run.cache, {"strategy": "mori"}, "cpu"
+        )
+    tree = SimpleNamespace(page_size=16, waits_for_load=lambda device, host: False)
+    scheduler.kv_cache_manager = SimpleNamespace(
+        hiradix=tree, block_pool=SimpleNamespace(get_num_free_blocks=lambda: 96)
+    )
+    scheduler.max_num_active_reqs = 8
+    scheduler.max_num_scheduled_tokens = 4096
+    scheduler.scheduler_config = SimpleNamespace(enable_chunked_prefill=True, max_num_batched_tokens=4096)
+    scheduler.lora_config = None
+    scheduler.new_token_ratio = 1
+
+    def request(request_id, max_tokens):
+        return SimpleNamespace(
+            request_id=request_id,
+            num_tokens=32,
+            num_computed_tokens=16,
+            num_output_tokens=0,
+            max_tokens=max_tokens,
+            block_hashes=[],
+            sampling_params=None,
+        )
+
+    big, small = request("big", 8192), request("small", 1)
+    assert prefill_output_reserve(big) == _MAX_NEW_TOKENS == 4096
+    adaptive = mode == "clean_joint"
+    for chunked, decode in [([big], []), ([], [big])]:
+        batch = scheduler._prefer_prefill(chunked, decode, [small], [], ranked=[small])
+        assert batch.waiting == ([small] if adaptive else [])
+    batch = scheduler._prefer_prefill([], [], [big, small], [], ranked=[big, small])
+    assert batch.waiting == ([big, small] if adaptive else [])
 
 
 def test_actual_host_timer_checks_first_quarter_second_after_expiry(session, monkeypatch):
@@ -316,7 +422,7 @@ def test_large_holder_marks_young_turn_and_protects_backfill(session):
     run.request("a-mature", 48 * K)
     victim = run.request("z-young", 48 * K)
     holder = run.request("holder", 60 * K)
-    run.clock.advance(44.75)
+    run.clock.advance(119.75)
     run.host.tick()
     assert run.state.drain_holders == 0
 
@@ -354,7 +460,7 @@ def test_mature_holder_native_first_step_starts_a_full_cooldown(session):
     run.clock.advance(4)
     holder = run.request("mature", 64 * K)
 
-    run.clock.advance(45)
+    run.clock.advance(120)
     run.host.tick()
     assert run.state.drain_holder == run.ref("mature")
     run.clock.advance(2)
@@ -369,10 +475,10 @@ def test_mature_holder_native_first_step_starts_a_full_cooldown(session):
     run.first_step(holder)
     assert run.state.drain_holder is None
     assert not run.state.holder_dispatched
-    assert run.state.cooldown_until == run.clock() + 15
+    assert run.state.cooldown_until == run.clock() + 45
     assert run.state.drain_holders == 1
 
-    run.clock.advance(14.75)
+    run.clock.advance(44.75)
     run.host.tick()
     assert run.state.drain_holders == 1
     assert not run.state.drain_marked
@@ -384,29 +490,65 @@ def test_mature_holder_native_first_step_starts_a_full_cooldown(session):
     assert run.state.future_oracle_reads == 0
 
 
-def test_starvation_backstop_resumes_small_holder_by_forcing_acting_demotion(session):
+@pytest.mark.parametrize("holder_k", [32, 47])
+def test_starvation_backstop_resumes_holder_by_forcing_acting_demotion(session, monkeypatch, holder_k):
     run = session(120 * K)
     victim = run.request("victim", 60 * K)
     run.request("running", 60 * K)
-    holder = run.request("holder", 20 * K)
-    run.clock.advance(89.75)
+    holder = run.request("holder", holder_k * K)
+    run.clock.advance(120)
+    run.host.tick()
+    assert run.state.drain_holders == 0
+    run.clock.advance(119.75)
     run.finish(victim)
     assert run.native[-1].request_id != holder
     assert run.state.drain_holders == 0
 
+    strategy = run.host.runtime.strategy
+    acting_plan = Mock(wraps=strategy._acting_plan)
+    monkeypatch.setattr(strategy, "_acting_plan", acting_plan)
     run.clock.advance(0.25)
     run.host.tick()
+    assert [call.kwargs["force"] for call in acting_plan.call_args_list] == [False, True]
     assert run.native[-1].request_id == holder
     assert run.last_plan() == [("victim", ProgramPlacement.ASYNC), ("holder", ProgramPlacement.INTERACTIVE)]
     assert run.state.drain_holders == 1
     assert not run.state.drain_marked
 
 
+def test_large_drain_uses_expired_acting_victim_and_preserves_fresh_hold(session, monkeypatch):
+    run = session(120 * K)
+    run.request("running-first", 20 * K)
+    run.request("running-second", 20 * K)
+    expired = run.request("expired", 48 * K)
+    fresh = run.request("fresh", 32 * K)
+    holder = run.request("holder", 48 * K)
+
+    run.clock.advance(118.5)
+    run.finish(expired)
+    run.clock.advance(0.75)
+    run.finish(fresh)
+    run.clock.advance(0.75)
+    assert run.program("expired").hold_s < 1.5
+    assert run.program("fresh").hold_s > 0.75
+
+    strategy = run.host.runtime.strategy
+    acting_plan = Mock(wraps=strategy._acting_plan)
+    monkeypatch.setattr(strategy, "_acting_plan", acting_plan)
+    run.host.tick()
+
+    assert [call.kwargs["force"] for call in acting_plan.call_args_list] == [False]
+    assert run.native[-1].request_id == holder
+    assert run.state.drain_holders == 1
+    assert run.ref("fresh") in run.state.acting
+    assert run.last_plan() == [("expired", ProgramPlacement.ASYNC), ("holder", ProgramPlacement.INTERACTIVE)]
+
+
 def test_cancelled_holder_clears_outstanding_victim_marks(session):
     run = session(120 * K)
     victim = run.request("victim", 100 * K)
     holder = run.request("holder", 60 * K)
-    run.clock.advance(45)
+    run.clock.advance(120)
     run.host.tick()
     assert run.state.drain_marked == {run.ref("victim")}
 

@@ -14,12 +14,16 @@ class HiRadixProgramCache:
     def __init__(self, tree: HiRadix):
         self.tree = tree
 
-    def admission_tokens(self, request) -> tuple[int, int]:
+    @property
+    def page_size(self) -> int:
+        return self.tree.page_size
+
+    def admission_tokens(self, request, *, output_cap: int | None = None) -> tuple[int, int]:
         """Page-rounded prefix and first-step demand used by the native scheduler."""
-        page = self.tree.page_size
+        page = self.page_size
         prompt = request.num_prompt_tokens
         # Native MORI tests remaining + output with a strict inequality.
-        demand = round_up(prompt + prefill_output_reserve(request) + 1, page)
+        demand = round_up(prompt + prefill_output_reserve(request, max_new_tokens=output_cap) + 1, page)
         return round_up(prompt, page), demand
 
     def observe_backend(self) -> BackendObservation:

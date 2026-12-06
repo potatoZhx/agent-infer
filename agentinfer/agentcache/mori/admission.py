@@ -22,7 +22,7 @@ from agentinfer.agentcache.mori.ipc import (
 )
 from agentinfer.agentcache.mori.policy_trace import PolicyTrace
 from agentinfer.scheduling.backend import BackendInfo, BackendPoolInfo, DpRankInfo
-from agentinfer.scheduling.clean_joint import CleanJointConfig, build_clean_joint_strategy
+from agentinfer.scheduling.clean_joint import CleanJointConfig, CleanJointStrategy, build_clean_joint_strategy
 from agentinfer.scheduling.domain import ProgramRef
 from agentinfer.scheduling.identity import AgentIdentity, JsonMapping
 from agentinfer.scheduling.mori import MoriConfig, build_mori_strategy
@@ -73,7 +73,10 @@ class ProgramCacheAdapter(Protocol):
 
     def apply_program_ops(self, operations: tuple[ProgramOperation, ...]) -> None: ...
 
-    def admission_tokens(self, request: Request) -> tuple[int, int]: ...
+    @property
+    def page_size(self) -> int: ...
+
+    def admission_tokens(self, request: Request, *, output_cap: int | None = None) -> tuple[int, int]: ...
 
     def apply_program_ops_atomic(self, operations: tuple[ProgramOperation, ...]) -> None: ...
 
@@ -176,6 +179,11 @@ class MoriProgramAdmissionController:
         self.observation = self.cache.observe_backend()
         self._backend = self._backend_pool()
 
+    def clean_joint_output_reserve(self) -> int:
+        strategy = self.runtime.strategy
+        assert isinstance(strategy, CleanJointStrategy)
+        return strategy.output_reserve_tokens(self.runtime.strategy_factors, self.cache.page_size)
+
     def add_request(self, request: Request, native_add: Callable[[Request], None]) -> None:
         params = request.sampling_params
         extra = (params.extra_args or {}) if params is not None else {}
@@ -210,7 +218,9 @@ class MoriProgramAdmissionController:
             waiting: dict[str, tuple[Request, Callable[[Request], None]]] = {}
             estimates = ()
             if self.clean_joint:
-                prefix_tokens, demand_tokens = self.cache.admission_tokens(request)
+                prefix_tokens, demand_tokens = self.cache.admission_tokens(
+                    request, output_cap=self.clean_joint_output_reserve()
+                )
                 estimates = (("clean_joint_prefix_tokens", prefix_tokens), ("clean_joint_demand_tokens", demand_tokens))
             admitted = self.runtime.on_request_arrival(
                 attempt,
