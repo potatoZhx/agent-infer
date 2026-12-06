@@ -72,8 +72,8 @@ def acting_hold_ttl(tokens: int, turns_observed: int, hazard: float) -> float:
     prefix_scale = math.sqrt(_restore_cost(max(1, tokens)) / _restore_cost(_REFERENCE_PREFIX_TOKENS))
     return_scale = (hazard * _DEFAULT_GAP_S) ** 0.2
     if turns_observed <= 1:
-        return min(1.5, max(0.75, prefix_scale * return_scale))
-    return min(8.0, max(3.0, 4.0 * prefix_scale * return_scale))
+        return min(1.5, max(0.5, prefix_scale * return_scale))
+    return min(5.0, max(1.5, 3.0 * prefix_scale * return_scale))
 
 
 class EmpiricalOutputReserve:
@@ -509,11 +509,15 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
         reasoning = state.active_reasoning
         if force or reasoning == 0:
             return list(state.acting)
-        fraction = 0.5 if reasoning == 1 else 1.0
         victims = []
         for ref in state.acting:
             program = factors.for_program(ref)
-            if now >= program.acting_since + fraction * program.hold_s:
+            hold_s = program.hold_s
+            if reasoning == 1:
+                hold_s = min(0.25, 0.1 * hold_s)
+            elif reasoning == 2:
+                hold_s = min(0.75, 0.25 * hold_s)
+            if now >= program.acting_since + hold_s:
                 victims.append(ref)
         return victims
 
@@ -521,10 +525,14 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
     def _victim_key(factors: CleanJointFactors, ref: ProgramRef, now: float, *, dram: bool) -> tuple:
         program = factors.for_program(ref)
         elapsed = program.elapsed(now)
+        if dram:
+            density = quadratic_prefill_cost(program.tokens) / max(1, program.tokens)
+            recency = 0.5 + 0.5 / (1.0 + elapsed / 60.0)
+            return program.maturity * density * recency, -elapsed, ref
+
         hazard = program.hazard if program.turns_observed >= 2 else factors.global_factors.hazard
         rate = hazard.rate(elapsed, live_exposure_s=elapsed if program.open_tool_gap else 0.0)
-        cost = quadratic_prefill_cost(program.tokens) if dram else _restore_cost(program.tokens)
-        return program.maturity * rate * cost / max(1, program.tokens), -elapsed, ref
+        return program.maturity * rate * _restore_cost(program.tokens) / max(1, program.tokens), -elapsed, ref
 
     @staticmethod
     def _promote_score(program: CleanJointProgram, in_dram: bool, now: float) -> float:
