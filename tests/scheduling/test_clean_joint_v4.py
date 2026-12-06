@@ -26,9 +26,11 @@ from agentinfer.scheduling.clean_joint.core import (
     CleanJointStrategy,
     EmpiricalHazard,
     acting_hold_ttl,
+    build_clean_joint_strategy,
     quadratic_prefill_cost,
 )
-from agentinfer.scheduling.domain import ProgramState
+from agentinfer.scheduling.domain import ProgramRef, ProgramState
+from agentinfer.scheduling.snapshot import SchedulingSnapshot
 from agentinfer.scheduling.strategy import SchedulingStrategy
 from agentinfer.scheduling.transitions import ProgramPlacement
 from tests.helpers.marks import test_marks
@@ -234,26 +236,26 @@ def test_hbm_evicts_immature_program_before_mature_one(session):
     assert run.placements()["lead"] == CacheClass.BUSY
 
 
-def test_dram_quadratic_eviction_protects_64k_chain_from_8k_subagent(session):
-    run = session(96 * K, 72 * K)
+def test_dram_quadratic_eviction_protects_64k_chain_from_16k_subagent(session):
+    run = session(96 * K, 80 * K)
     run.train("lead", 64 * K)
     run.request("place-lead", 64 * K)
     assert run.host.release("place-lead")
-    run.train("subagent", 8 * K, turns=1)
+    run.train("subagent", 16 * K, turns=1)
     run.request("place-subagent", 92 * K)
     assert run.host.release("place-subagent")
-    assert run.state.warm == {run.ref("lead"): 64 * K, run.ref("subagent"): 8 * K}
+    assert run.state.warm == {run.ref("lead"): 64 * K, run.ref("subagent"): 16 * K}
 
-    run.train("hbm-victim", 8 * K, turns=1)
+    run.clock.advance(60)
+    run.train("hbm-victim", 16 * K, turns=1)
     run.request("ready", 92 * K)
-    assert quadratic_prefill_cost(64 * K) / (64 * K) > 4 * quadratic_prefill_cost(8 * K) / (8 * K)
     assert run.last_plan() == [
         ("subagent", ProgramPlacement.INACTIVE),
         ("hbm-victim", ProgramPlacement.ASYNC),
         ("ready", ProgramPlacement.INTERACTIVE),
     ]
     assert run.placements()["lead"] == CacheClass.IDLE
-    assert run.state.dram_tokens == 72 * K
+    assert run.state.dram_tokens == 80 * K
 
 
 @pytest.mark.parametrize("reasoning", [0, 1, 2])
@@ -310,116 +312,194 @@ def test_work_density_ranks_ready_warm_return_before_cold_and_ages_mildly(sessio
     ) == pytest.approx(0.05)
 
 
-def test_large_holder_marks_young_turn_and_protects_backfill(session):
-    run = session(120 * K)
-    run.train("a-mature", 48 * K)
-    run.request("a-mature", 48 * K)
-    victim = run.request("z-young", 48 * K)
-    holder = run.request("holder", 60 * K)
-    run.clock.advance(44.75)
-    run.host.tick()
-    assert run.state.drain_holders == 0
+@pytest.mark.parametrize("extra_victims", [0, 10])
+def test_acting_plan_prefers_a_whole_set_that_fits_dram(extra_victims, monkeypatch):
+    components = build_clean_joint_strategy()
+    strategy, factors = components.strategy, components.initial_factors
+    state = factors.global_factors
+    oversized = ProgramRef("oversized", 0)
+    fitting = [ProgramRef("first", 0), ProgramRef("second", 0)]
+    sizes = {oversized: 70, fitting[0]: 26, fitting[1]: 24}
+    losses = {oversized: 1.0, fitting[0]: 2.0, fitting[1]: 2.0}
+    for index in range(extra_victims):
+        ref = ProgramRef(f"extra-{index}", 0)
+        sizes[ref] = 2
+        losses[ref] = 100.0
+    for ref, size in sizes.items():
+        factors.set_program_factors(ref, CleanJointProgram(tokens=size, acting_since=0))
+        state.charge_hbm(ref, size)
+        state.acting.add(ref)
+    monkeypatch.setattr(strategy, "_hbm_offload_loss", lambda factors, ref, now: losses[ref])
 
-    run.clock.advance(0.25)
-    run.host.tick()
-    assert run.state.drain_holder == run.ref("holder")
-    assert run.state.drain_marked == {run.ref("z-young")}
-    assert run.host.runtime.registry.get(run.ref("z-young")).marked_for_pause
-
-    # 24K is free, but only 12K is left after accounting for the holder.
-    boundary = run.request("boundary", 12 * K)
-    backfill = run.request("backfill", 8 * K)
-    assert run.native[-1].request_id == backfill
-    assert {boundary, holder}.isdisjoint(request.request_id for request in run.native)
-    assert run.state.drain_marked == {run.ref("z-young")}
-
-    run.finish(victim)
-    assert run.native[-1].request_id == holder
-    assert run.last_plan() == [("z-young", ProgramPlacement.ASYNC), ("holder", ProgramPlacement.INTERACTIVE)]
-    assert run.state.drain_holder == run.ref("holder")
-    assert run.state.holder_dispatched
-    assert not run.state.drain_marked
-    run.first_step(holder)
-    assert run.state.drain_holder is None
-    assert run.state.drain_holders == 1
-    assert run.state.future_oracle_reads == 0
+    assert strategy._acting_plan(factors, 0, 50, dram_room=50) == fitting
+    assert strategy._acting_plan(factors, 0, 50, dram_room=49) == [oversized]
+    assert strategy._acting_plan(factors, 0, sum(sizes.values()) + 1, dram_room=50) == []
 
 
-def test_mature_holder_native_first_step_starts_a_full_cooldown(session):
-    run = session(120 * K, 192 * K)
-    run.train("mature", 64 * K)
-    blocking = run.request("blocking", 96 * K)
-    run.request("infeasible", 121 * K)
-    run.request("older", 60 * K)
-    run.clock.advance(4)
-    holder = run.request("mature", 64 * K)
+def test_warm_promotion_counts_its_released_dram_in_acting_plan(session, monkeypatch):
+    run = session(96 * K, 32 * K)
+    run.train("warm", 32 * K)
+    run.request("fill", 96 * K)
+    assert run.host.release("fill")
+    run.train("oversized", 48 * K, turns=1)
+    run.train("fitting", 32 * K, turns=1)
+    assert run.state.dram_tokens == 32 * K
 
-    run.clock.advance(45)
-    run.host.tick()
-    assert run.state.drain_holder == run.ref("mature")
-    run.clock.advance(2)
-    run.finish(blocking)
-    assert run.native[-1].request_id == holder
-    assert run.state.drain_holder == run.ref("mature")
-    assert run.state.holder_dispatched
-    run.clock.advance(16)
-    run.host.tick()
-    assert run.state.drain_holders == 1
-    assert not run.state.drain_marked
-    run.first_step(holder)
-    assert run.state.drain_holder is None
-    assert not run.state.holder_dispatched
-    assert run.state.cooldown_until == run.clock() + 15
-    assert run.state.drain_holders == 1
-
-    run.clock.advance(14.75)
-    run.host.tick()
-    assert run.state.drain_holders == 1
-    assert not run.state.drain_marked
-    run.clock.advance(0.25)
-    run.host.tick()
-    assert run.state.drain_holders == 2
-    assert run.state.drain_holder == run.ref("older")
-    assert run.state.drain_marked == {run.ref("mature")}
-    assert run.state.future_oracle_reads == 0
+    monkeypatch.setattr(
+        run.host.runtime.strategy, "_hbm_offload_loss", lambda factors, ref, now: float(ref == run.ref("fitting"))
+    )
+    warm = run.request("warm", 48 * K)
+    assert run.native[-1].request_id == warm
+    assert run.last_plan() == [("fitting", ProgramPlacement.ASYNC), ("warm", ProgramPlacement.INTERACTIVE)]
+    assert run.state.dram_tokens == 32 * K
+    assert run.ref("oversized") in run.state.acting
 
 
-def test_starvation_backstop_resumes_small_holder_by_forcing_acting_demotion(session):
+def test_exact_acting_plan_minimizes_total_loss_and_breaks_ties_by_size_then_ref(monkeypatch):
+    components = build_clean_joint_strategy()
+    strategy, factors = components.strategy, components.initial_factors
+    state = factors.global_factors
+    first, second, greedy, exact, tied = (ProgramRef(name, 0) for name in ("a", "b", "c", "d", "e"))
+    losses = {first: 2.0, second: 2.0, greedy: 2.0, exact: 3.0, tied: 3.0}
+    for ref, size in {first: 6, second: 6, greedy: 7, exact: 10, tied: 10}.items():
+        factors.set_program_factors(ref, CleanJointProgram(tokens=size, acting_since=0))
+        state.charge_hbm(ref, size)
+        state.acting.add(ref)
+    monkeypatch.setattr(strategy, "_hbm_offload_loss", lambda factors, ref, now: losses[ref])
+
+    assert strategy._acting_plan(factors, 0, 10, dram_room=13) == [exact]
+    assert strategy._acting_plan(factors, 0, 10, dram_room=9) == [exact]
+    losses[exact] = losses[tied] = 4.0
+    assert strategy._acting_plan(factors, 0, 10, dram_room=13) == [exact]
+    losses[exact] = losses[tied] = 5.0
+    assert strategy._acting_plan(factors, 0, 10, dram_room=13) == [first, second]
+
+
+@pytest.mark.parametrize("warm_elapsed, evicts", [(0.0, False), (60.0, True)])
+def test_dram_eviction_compares_the_whole_batch_with_discarding_victim(warm_elapsed, evicts):
+    components = build_clean_joint_strategy()
+    strategy, factors = components.strategy, components.initial_factors
+    state = factors.global_factors
+    now = 60.0
+    warm = [ProgramRef(name, 0) for name in ("a", "b")]
+    victim = ProgramRef("victim", 0)
+    candidate = ProgramRef("ready", 0)
+    snapshot = SchedulingSnapshot(now, "cpu", 64 * K, (), (), total_dram_kv_tokens=32 * K)
+
+    for ref in [*warm, victim]:
+        is_victim = ref == victim
+        elapsed = (0.0 if evicts else 6.0) if is_victim else warm_elapsed
+        program = CleanJointProgram(
+            turns_observed=3, tokens=(32 if is_victim else 16) * K, acting_since=now - elapsed, open_tool_gap=True
+        )
+        for _ in range(2):
+            program.hazard.observe(1)
+        factors.set_program_factors(ref, program)
+    # Either entry alone is too small to fit the victim in DRAM.
+    state.warm.update(dict.fromkeys(warm, 16 * K))
+    state.dram_tokens = 32 * K
+    state.charge_hbm(victim, 32 * K)
+    state.acting.add(victim)
+
+    losses = [strategy._dram_evict_loss(factors, ref, now) for ref in warm]
+    victim_loss = strategy._dram_evict_loss(factors, victim, now)
+    assert (sum(losses) < victim_loss) == evicts
+    if not evicts:
+        assert max(losses) < victim_loss < sum(losses)
+    plan = strategy._demotions(snapshot, factors, candidate, [victim], now)
+    assert [(request.program, request.placement) for request in plan] == (
+        [(warm[0], ProgramPlacement.INACTIVE), (warm[1], ProgramPlacement.INACTIVE), (victim, ProgramPlacement.ASYNC)]
+        if evicts
+        else [(victim, ProgramPlacement.INACTIVE)]
+    )
+
+
+@pytest.mark.parametrize("wait_s, tail_wins", [(59.75, False), (60.0, True)])
+def test_tail_direct_fit_at_60_seconds_runs_before_smaller_ready_work(session, wait_s, tail_wins):
+    run = session(100_000)
+    run.request("running", 62_000)
+    run.request("release", 38_000)
+    large = run.request("large", 38_000)
+    small = run.request("small", 12_000)
+    run.clock.advance(wait_s)
+    assert run.host.release("release")
+
+    assert run.native[-1].request_id == (large if tail_wins else small)
+    assert run.state.tail_direct_fits == int(tail_wins)
+    assert run.state.tail_swaps == 0
+    assert not run.host.runtime.registry.get(run.ref("running")).marked_for_pause
+    assert run.last_plan() == [(("large" if tail_wins else "small"), ProgramPlacement.INTERACTIVE)]
+
+
+def test_tail_direct_fit_selects_only_the_oldest_then_runs_normal_order(session):
+    run = session(100_000)
+    run.request("release", 100_000)
+    oldest = run.request("oldest", 40_000)
+    run.clock.advance(1)
+    newer = run.request("newer", 38_000)
+    small = run.request("small", 12_000)
+    run.clock.advance(60)
+    assert run.host.release("release")
+
+    assert [request.request_id for request in run.native[-3:]] == [oldest, small, newer]
+    assert run.state.tail_direct_fits == 1
+    assert run.state.tail_swaps == 0
+
+
+def test_tail_swap_at_280_seconds_forces_only_acting_victim(session):
     run = session(120 * K)
     victim = run.request("victim", 60 * K)
     run.request("running", 60 * K)
-    holder = run.request("holder", 20 * K)
-    run.clock.advance(89.75)
+    large = run.request("large", 60 * K)
+    run.clock.advance(279.75)
     run.finish(victim)
-    assert run.native[-1].request_id != holder
-    assert run.state.drain_holders == 0
+    assert run.state.tail_swaps == 0
+    assert run.ref("victim") in run.state.active
 
     run.clock.advance(0.25)
     run.host.tick()
-    assert run.native[-1].request_id == holder
-    assert run.last_plan() == [("victim", ProgramPlacement.ASYNC), ("holder", ProgramPlacement.INTERACTIVE)]
-    assert run.state.drain_holders == 1
-    assert not run.state.drain_marked
+    assert run.native[-1].request_id == large
+    assert run.last_plan() == [("victim", ProgramPlacement.ASYNC), ("large", ProgramPlacement.INTERACTIVE)]
+    assert run.state.tail_direct_fits == 0
+    assert run.state.tail_swaps == 1
+    assert not run.host.runtime.registry.get(run.ref("running")).marked_for_pause
 
 
-def test_cancelled_holder_clears_outstanding_victim_marks(session):
+@pytest.mark.parametrize("reject_swap", [False, True])
+def test_failed_tail_swap_leaves_free_hbm_for_normal_scheduling(session, monkeypatch, reject_swap):
     run = session(120 * K)
-    victim = run.request("victim", 100 * K)
-    holder = run.request("holder", 60 * K)
-    run.clock.advance(45)
-    run.host.tick()
-    assert run.state.drain_marked == {run.ref("victim")}
+    run.request("running", 50 * K)
+    victim = run.request("victim", 40 * K)
+    run.request("release", 30 * K)
+    large = run.request("large", 60 * K)
+    small = run.request("small", 20 * K)
 
-    run.host.cancel(holder)
-    run.host.tick()
-    assert run.state.drain_holder is None
-    assert not run.state.drain_marked
-    assert not run.host.runtime.registry.get(run.ref("victim")).marked_for_pause
-    run.finish(victim)
-    assert run.placements()["victim"] == CacheClass.BUSY
+    def reject(operations):
+        if any(op.program == run.ref("large") for op in operations):
+            raise RuntimeError("injected tail swap rejection")
+        apply(operations)
+
+    if reject_swap:
+        apply = run.cache.apply_program_ops_atomic
+        monkeypatch.setattr(run.cache, "apply_program_ops_atomic", reject)
+        run.clock.advance(279.75)
+        run.finish(victim)
+        run.clock.advance(0.25)
+    else:
+        run.clock.advance(280.0)
+    assert run.host.release("release")
+
+    assert run.native[-1].request_id == small
+    assert large not in [request.request_id for request in run.native]
+    assert run.last_plan() == [("small", ProgramPlacement.INTERACTIVE)]
+    assert run.state.tail_direct_fits == run.state.tail_swaps == 0
+    assert run.state.atomic_rejections == int(reject_swap)
+    for name in ("running", "victim"):
+        assert run.ref(name) in run.state.active
+        assert not run.host.runtime.registry.get(run.ref(name)).marked_for_pause
 
 
-def test_agentx_like_low_pressure_never_starts_a_drain(session):
+def test_agentx_like_low_pressure_never_uses_tail_protection(session):
     run = session(122 * K)
     for turn in range(4):
         for start in (0, 32):
@@ -430,17 +510,21 @@ def test_agentx_like_low_pressure_never_starts_a_drain(session):
             assert {request.request_id for request in run.native[-32:]} == set(attempts)
             for attempt in attempts:
                 run.finish(attempt)
-    assert run.state.drain_holders == 0
+    assert run.state.tail_direct_fits == run.state.tail_swaps == 0
     assert run.state.future_oracle_reads == 0
 
 
-def test_dram_warm_promotion_charges_linear_restore_and_suffix_prefill():
+def test_v4_promotion_score_charges_linear_restore_and_incremental_prefill():
     warm = CleanJointProgram(turns_observed=2, tokens=50 * K, prompt_tokens=85 * K)
     small = CleanJointProgram(prompt_tokens=2 * K)
     score = CleanJointStrategy._promote_score
-    expected = warm.maturity * 1.6 / (0.25 + 2e-6 * 50 * K + quadratic_prefill_cost(35 * K))
-    assert score(warm, True, 0) == pytest.approx(expected)
-    assert score(warm, True, 0) > score(small, False, 0) > score(warm, False, 0)
+    incremental_cost = quadratic_prefill_cost(85 * K) - quadratic_prefill_cost(50 * K)
+    assert score(warm, True, 190) == pytest.approx(
+        warm.maturity * 1.6 / (0.25 + 2e-6 * 50 * K + incremental_cost) + 0.05
+    )
+    assert score(small, False, 0) > score(warm, True, 0) > score(warm, False, 0)
+    warm.prompt_tokens = 8 * K
+    assert score(warm, True, 0) == pytest.approx(warm.maturity * 1.6 / (0.25 + 2e-6 * 8 * K))
 
 
 def test_unplaceable_host_victim_cannot_stall_feasible_gpu_admission(session):
@@ -468,14 +552,15 @@ def test_cancelled_overlapping_attempt_does_not_keep_an_infeasible_queue_charge(
 
 
 def test_atomic_rollback_keeps_eviction_victim_and_native_queue_unchanged(session, monkeypatch, tmp_path):
-    trace = tmp_path / "v4-policy.jsonl"
+    trace = tmp_path / "v6-policy.jsonl"
     monkeypatch.setenv(TRACE_ENV, str(trace))
     monkeypatch.setenv(TRACE_VERSION_ENV, "2")
-    run = session(64 * K, 8 * K)
-    run.train("warm", 8 * K, turns=1)
+    run = session(64 * K, 16 * K)
+    run.train("warm", 16 * K, turns=1)
     run.request("fill", 60 * K)
     assert run.host.release("fill")
-    run.train("hbm", 8 * K, turns=1)
+    run.clock.advance(60)
+    run.train("hbm", 16 * K, turns=1)
     before = run.placements()
     mark = run.cache.tree.placement.mark
 
@@ -487,7 +572,7 @@ def test_atomic_rollback_keeps_eviction_victim_and_native_queue_unchanged(sessio
     monkeypatch.setattr(run.cache.tree.placement, "mark", reject_promotion)
     ready = run.request("ready", 60 * K)
     assert run.placements() == before
-    assert run.state.hbm_tokens == 8 * K and run.state.dram_tokens == 8 * K
+    assert run.state.hbm_tokens == 16 * K and run.state.dram_tokens == 16 * K
     assert run.cache.tree.forced_cold_programs == set()
     assert run.host.runtime.request_pool.waiting_count == 1
     assert run.host.runtime.registry.get(run.ref("ready")).state is ProgramState.PAUSED
@@ -510,7 +595,7 @@ def test_atomic_rollback_keeps_eviction_victim_and_native_queue_unchanged(sessio
     assert rows[-2]["future_oracle_reads"] == 0
 
 
-def test_native_hiradix_consumes_v4_placement_on_cpu_pools(session):
+def test_native_hiradix_preserves_dram_when_discard_cost_is_equal(session):
     output = pytest.importorskip("vllm.v1.core.sched.output")
     if not hasattr(output, "KVConnectorBlockState"):
         pytest.skip("requires the native MORI connector ABI")
@@ -543,9 +628,7 @@ def test_native_hiradix_consumes_v4_placement_on_cpu_pools(session):
     run.finish(second)
     final = run.request("final", 128)
     assert run.native[-1].request_id == final
-    assert tree.placement.type_for_id(run.ref("first")) is CacheClass.INACTIVE
-    assert tree.placement.type_for_id(run.ref("second")) is CacheClass.IDLE
-    assert run.ref("first") in tree.forced_cold_programs
-    assert {block_id for group in tree.host.plan(1, include_uncached=False) for block_id in group} == {
-        block.block_id for block in host_copies
-    }
+    assert tree.placement.type_for_id(run.ref("first")) is CacheClass.IDLE
+    assert tree.placement.type_for_id(run.ref("second")) is CacheClass.INACTIVE
+    assert run.ref("second") in tree.forced_cold_programs
+    assert tree.match([key(1), key(2)], touch=False) == ([], host_copies)

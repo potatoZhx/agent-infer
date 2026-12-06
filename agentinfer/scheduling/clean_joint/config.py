@@ -9,6 +9,5 @@ from typing import ClassVar
 class CleanJointConfig:
     interval_seconds: ClassVar[float] = 0.25
     large_fraction: float = 0.38
-    large_wait_s: float = 45.0
-    starvation_wait_s: float = 90.0
-    cooldown_s: float = 15.0
+    direct_fit_wait_s: float = 60.0
+    swap_wait_s: float = 280.0

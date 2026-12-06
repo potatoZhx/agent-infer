@@ -107,11 +107,8 @@ class CleanJointState:
     hbm_tokens: int = 0
     dram_tokens: int = 0
     atomic_rejections: int = 0
-    drain_holder: ProgramRef | None = None
-    holder_dispatched: bool = False
-    drain_marked: set[ProgramRef] = field(default_factory=set)
-    cooldown_until: float = 0.0
-    drain_holders: int = 0
+    tail_direct_fits: int = 0
+    tail_swaps: int = 0
     future_oracle_reads: ClassVar[int] = 0
 
     @property
@@ -138,7 +135,6 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
     observes_request_arrivals = True
     host_driven_checks = True
     uses_capacity_only_snapshot = True
-    resolve_marked_pause = True
 
     def __init__(self, config: CleanJointConfig | None = None) -> None:
         self.config = config if config is not None else CleanJointConfig()
@@ -199,7 +195,6 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
             program.turns_observed += 1
         if event.current_status is ProgramStatus.ACTING:
             self._start_acting(factors, ref, program, event.occurred_at_monotonic_s, completed=reported is not None)
-            self.on_native_first_step(factors, ref, event.occurred_at_monotonic_s)
         elif ref in factors.global_factors.active:
             factors.global_factors.charge_hbm(ref, max(program.tokens, program.demand_tokens))
 
@@ -225,15 +220,10 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
         state.ready.pop(ref, None)
         state.dram_tokens -= state.warm.pop(ref, 0)
         state.charge_hbm(ref, program.demand_tokens)
-        if ref == state.drain_holder:
-            state.holder_dispatched = True
 
     def on_native_first_step(self, factors: CleanJointFactors, ref: ProgramRef, now: float) -> None:
-        state = factors.global_factors
-        if ref == state.drain_holder and state.holder_dispatched:
-            state.drain_holder = None
-            state.holder_dispatched = False
-            state.cooldown_until = now + self.config.cooldown_s
+        """Compatibility hook for native admission."""
+        pass
 
     def on_program_paused(self, factors: CleanJointFactors, event: SchedulingEvent) -> None:
         ref = event.program
@@ -241,7 +231,6 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
         assert ref is not None and program is not None
         state = factors.global_factors
         state.acting.discard(ref)
-        state.drain_marked.discard(ref)
         state.hbm_tokens -= state.active.pop(ref, 0)
         state.dram_tokens -= state.warm.pop(ref, 0)
         if event.field("placement") == ProgramPlacement.ASYNC.value:
@@ -258,10 +247,8 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
             state.hazard.observe(program.elapsed(event.occurred_at_monotonic_s), returned=False)
         state.ready.pop(ref, None)
         state.acting.discard(ref)
-        state.drain_marked.discard(ref)
         state.hbm_tokens -= state.active.pop(ref, 0)
         state.dram_tokens -= state.warm.pop(ref, 0)
-        self.on_native_first_step(factors, ref, event.occurred_at_monotonic_s)
         factors.remove_program_factors(ref)
 
     def handle_admission(
@@ -281,7 +268,7 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
         demand = program.demand_tokens
         room = state.hbm_room(snapshot)
         if snapshot.backend_healthy:
-            if state.drain_holder is None and len(state.ready) == 1 and demand <= room:
+            if len(state.ready) == 1 and demand <= room:
                 self._commit(transitions, state, (self._promotion(snapshot, candidate),))
             else:
                 self.schedule_resume(snapshot, factors, transitions)
@@ -335,23 +322,9 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
 
         now = snapshot.observed_at_monotonic_s
         capacity = snapshot.total_kv_tokens if snapshot.total_kv_tokens is not None else math.inf
-        holder = state.drain_holder
-        if (
-            holder is not None
-            and not state.holder_dispatched
-            and (holder not in state.ready or factors.for_program(holder).demand_tokens > capacity)
-        ):
-            state.drain_holder = None
-            self._clear_drain_marks(transitions, state)
-        if state.drain_holder is None and now >= state.cooldown_until and snapshot.total_kv_tokens:
-            state.drain_holder = self._select_drain_holder(factors, snapshot.total_kv_tokens, now)
-            if state.drain_holder is not None:
-                state.drain_holders += 1
-        if state.drain_holder is not None and not state.holder_dispatched:
-            if not self._drain(snapshot, factors, transitions):
-                return
         if not state.ready:
             return
+        self._try_tail_opportunity(snapshot, factors, transitions, capacity, now)
 
         for ref in self._rank_ready(factors, now):
             program = factors.for_program(ref)
@@ -363,7 +336,8 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
                 if not self._commit(transitions, state, (promotion,)):
                     return
                 continue
-            selected = self._acting_plan(factors, now, program.demand_tokens - room)
+            dram_room = state.dram_room(snapshot) + state.warm.get(ref, 0)
+            selected = self._acting_plan(factors, now, program.demand_tokens - room, dram_room=dram_room)
             if selected:
                 plan = self._demotions(snapshot, factors, ref, selected, now)
                 if not self._commit(transitions, state, (*plan, promotion)):
@@ -376,78 +350,53 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
             key=lambda ref: (-self._promote_score(factors.for_program(ref), ref in state.warm, now), ref),
         )
 
-    def _select_drain_holder(self, factors: CleanJointFactors, capacity: int, now: float) -> ProgramRef | None:
-        selected = None
-        best = (False, -1.0)
-        for ref in factors.global_factors.ready:
-            program = factors.for_program(ref)
-            if program.demand_tokens > capacity:
-                continue
-            wait_s = now - program.queued_since
-            if wait_s < self.config.starvation_wait_s and (
-                wait_s < self.config.large_wait_s or program.demand_tokens < self.config.large_fraction * capacity
-            ):
-                continue
-            priority = (program.turns_observed >= 2, wait_s)
-            if priority > best:
-                selected, best = ref, priority
-        return selected
-
-    def _drain(
-        self, snapshot: SchedulingSnapshot, factors: CleanJointFactors, transitions: TransitionController
-    ) -> bool:
+    def _try_tail_opportunity(
+        self,
+        snapshot: SchedulingSnapshot,
+        factors: CleanJointFactors,
+        transitions: TransitionController,
+        capacity: float,
+        now: float,
+    ) -> None:
         state = factors.global_factors
-        holder = state.drain_holder
-        assert holder is not None
-        now = snapshot.observed_at_monotonic_s
-        required = factors.for_program(holder).demand_tokens
+        hbm_room = state.hbm_room(snapshot)
+        minimum_demand = self.config.large_fraction * capacity
+        direct_fit = None
+        swap = None
+        for ref in state.ready:
+            if ref in state.warm:
+                continue
+            program = factors.for_program(ref)
+            demand = program.demand_tokens
+            if not minimum_demand <= demand <= capacity:
+                continue
+            wait_s = max(0.0, now - program.queued_since)
+            priority = (wait_s, -demand, ref)
+            if wait_s >= self.config.direct_fit_wait_s and demand <= hbm_room:
+                if direct_fit is None or priority > direct_fit:
+                    direct_fit = priority
+            if wait_s >= self.config.swap_wait_s and (swap is None or priority > swap):
+                swap = priority
 
-        completed = sorted(state.drain_marked & state.acting)
-        needed = required - state.hbm_room(snapshot) - sum(state.active[ref] for ref in completed)
-        selected = self._acting_plan(factors, now, needed, force=True) if needed > 0 else []
-        if needed <= 0 or selected:
-            plan = self._demotions(snapshot, factors, holder, completed + selected, now)
-            if self._commit(transitions, state, (*plan, self._promotion(snapshot, holder, reason="clean_joint_drain"))):
-                self._clear_drain_marks(transitions, state)
-                return True
-            return False
+        if direct_fit is None and swap is None:
+            return
+        _, negated_demand, ref = direct_fit if direct_fit is not None else swap
+        needed = -negated_demand - hbm_room
+        if needed <= 0:
+            if self._commit(transitions, state, (self._promotion(snapshot, ref, reason="clean_joint_tail_fit"),)):
+                state.tail_direct_fits += 1
+            return
 
-        if completed:
-            plan = self._demotions(snapshot, factors, None, completed, now)
-            if not self._commit(transitions, state, tuple(plan)):
-                return False
-
-        future_release = sum(state.active[ref] for ref in state.drain_marked)
-        if future_release < needed:
-            reasoning = state.active.keys() - state.acting - state.drain_marked
-            for ref in sorted(reasoning, key=lambda ref: (factors.for_program(ref).turns_observed, ref)):
-                if transitions.mark_for_pause(ref, reason="clean_joint_drain").applied:
-                    state.drain_marked.add(ref)
-                    future_release += state.active[ref]
-                    if future_release >= needed:
-                        break
-
-        # A backfill must fit now and leave the holder enough room after
-        # the already marked turns finish, even if the backfill keeps running.
-        room = state.hbm_room(snapshot)
-        backfill_room = min(room, room + future_release - required)
-        if backfill_room <= 0:
-            return False
-        for ref in self._rank_ready(factors, now):
-            demand = factors.for_program(ref).demand_tokens
-            if ref != holder and demand < backfill_room:
-                if not self._commit(
-                    transitions, state, (self._promotion(snapshot, ref, reason="clean_joint_backfill"),)
-                ):
-                    break
-                backfill_room -= demand
-        return False
-
-    @staticmethod
-    def _clear_drain_marks(transitions: TransitionController, state: CleanJointState) -> None:
-        for ref in sorted(state.drain_marked):
-            transitions.apply(TransitionRequest(TransitionKind.CLEAR_PAUSE_MARK, ref, "clean_joint_drain_end"))
-        state.drain_marked.clear()
+        dram_room = state.dram_room(snapshot)
+        selected = self._acting_plan(factors, now, needed, dram_room=dram_room, force=False)
+        if not selected:
+            selected = self._acting_plan(factors, now, needed, dram_room=dram_room, force=True)
+        if selected:
+            plan = self._demotions(snapshot, factors, ref, selected, now)
+            if self._commit(
+                transitions, state, (*plan, self._promotion(snapshot, ref, reason="clean_joint_tail_swap"))
+            ):
+                state.tail_swaps += 1
 
     def _acting_plan(
         self,
@@ -455,20 +404,63 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
         now: float,
         needed: float,
         *,
+        dram_room: float = math.inf,
         force: bool = False,
     ) -> list[ProgramRef]:
         state = factors.global_factors
-        selected = []
-        victims = self.eligible_acting(factors, now, force=force)
-        for victim in sorted(
-            (ref for ref in victims if ref not in state.drain_marked),
-            key=lambda ref: self._victim_key(factors, ref, now, dram=False),
-        ):
-            selected.append(victim)
-            needed -= state.active[victim]
-            if needed <= 0:
-                return selected
-        return []
+        victims = [
+            (ref, state.active[ref], self._hbm_offload_loss(factors, ref, now))
+            for ref in self.eligible_acting(factors, now, force=force)
+        ]
+        total_size = sum(size for _, size, _ in victims)
+        if needed <= 0 or total_size < needed:
+            return []
+
+        if len(victims) > 12:
+            victims.sort(key=lambda v: (v[2] / max(1, v[1]), -factors.for_program(v[0]).elapsed(now), v[0]))
+
+            def greedy(room: float) -> list[ProgramRef]:
+                selected = []
+                covered = 0
+                for ref, size, _ in victims:
+                    if covered + size <= room:
+                        selected.append(ref)
+                        covered += size
+                        if covered >= needed:
+                            return selected
+                return []
+
+            return (greedy(dram_room) if dram_room >= needed else []) or greedy(math.inf)
+
+        # Visiting refs in order keeps each subset in canonical tie-break order.
+        victims.sort()
+
+        def exact(room: float, *, minimal: bool = False) -> list[ProgramRef]:
+            best = None
+            selected = []
+
+            def search(index: int, size: int, loss: float, remaining: int, smallest: float) -> None:
+                nonlocal best
+                if size > room or size + remaining < needed or (best is not None and loss > best[0]):
+                    return
+                if size >= needed:
+                    # The fallback only needs subsets with no removable victim.
+                    if not minimal or size - smallest < needed:
+                        key = (loss, size, tuple(selected))
+                        if best is None or key < best:
+                            best = key
+                    return
+                ref, victim_size, victim_loss = victims[index]
+                remaining -= victim_size
+                selected.append(ref)
+                search(index + 1, size + victim_size, loss + victim_loss, remaining, min(smallest, victim_size))
+                selected.pop()
+                search(index + 1, size, loss, remaining, smallest)
+
+            search(0, 0, 0.0, total_size, math.inf)
+            return list(best[2]) if best is not None else []
+
+        return (exact(dram_room) if dram_room >= needed else []) or exact(math.inf, minimal=True)
 
     @staticmethod
     def eligible_acting(factors: CleanJointFactors, now: float, *, force: bool = False) -> list[ProgramRef]:
@@ -485,18 +477,29 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
         return victims
 
     @staticmethod
-    def _victim_key(factors: CleanJointFactors, ref: ProgramRef, now: float, *, dram: bool) -> tuple:
+    def _hbm_offload_loss(factors: CleanJointFactors, ref: ProgramRef, now: float) -> float:
         program = factors.for_program(ref)
         elapsed = program.elapsed(now)
         hazard = program.hazard if program.turns_observed >= 2 else factors.global_factors.hazard
         rate = hazard.rate(elapsed, live_exposure_s=elapsed if program.open_tool_gap else 0.0)
-        cost = quadratic_prefill_cost(program.tokens) if dram else _restore_cost(program.tokens)
-        return program.maturity * rate * cost / max(1, program.tokens), -elapsed, ref
+        return program.maturity * rate * _restore_cost(program.tokens)
+
+    @staticmethod
+    def _dram_evict_loss(factors: CleanJointFactors, ref: ProgramRef, now: float) -> float:
+        program = factors.for_program(ref)
+        elapsed = program.elapsed(now)
+        hazard = program.hazard if program.turns_observed >= 2 else factors.global_factors.hazard
+        rate = hazard.rate(elapsed, live_exposure_s=elapsed if program.open_tool_gap else 0.0)
+        p5 = 1.0 - math.exp(-5.0 * rate)
+        recompute_delta = max(0.0, quadratic_prefill_cost(program.tokens) - _restore_cost(program.tokens))
+        return p5 * recompute_delta
 
     @staticmethod
     def _promote_score(program: CleanJointProgram, in_dram: bool, now: float) -> float:
         prefix = min(program.tokens, program.prompt_tokens) if in_dram else 0
-        exposed_cost = _restore_cost(prefix) + quadratic_prefill_cost(program.prompt_tokens - prefix)
+        exposed_cost = (
+            _restore_cost(prefix) + quadratic_prefill_cost(program.prompt_tokens) - quadratic_prefill_cost(prefix)
+        )
         wait_s = max(0.0, now - program.queued_since)
         return program.maturity / (0.25 + exposed_cost) * (1.0 + 0.6 * in_dram) + 0.005 * max(0.0, wait_s - 180.0)
 
@@ -504,41 +507,49 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
         self,
         snapshot: SchedulingSnapshot,
         factors: CleanJointFactors,
-        candidate: ProgramRef | None,
+        candidate: ProgramRef,
         victims: list[ProgramRef],
         now: float,
     ) -> list[TransitionRequest]:
         state = factors.global_factors
-        room = state.dram_room(snapshot)
-        if candidate is not None:
-            room += state.warm.get(candidate, 0)
+        room = state.dram_room(snapshot) + state.warm.get(candidate, 0)
         evictable = None
-        reclaimable = 0
+        evicted_set = set()
         plan = []
         for victim in victims:
             tokens = state.active[victim]
-            if tokens > room and evictable is None:
-                warm = (ref for ref in state.warm if ref not in state.ready)
-                # Pop the lowest retention entry first.
-                evictable = sorted(warm, key=lambda ref: self._victim_key(factors, ref, now, dram=True), reverse=True)
-                reclaimable = sum(state.warm[ref] for ref in evictable)
-            if tokens <= room + reclaimable:
-                while tokens > room:
-                    evicted = evictable.pop()
-                    reclaimed = state.warm[evicted]
-                    room += reclaimed
-                    reclaimable -= reclaimed
-                    plan.append(
-                        TransitionRequest(
-                            TransitionKind.PAUSE, evicted, "clean_joint_dram_evict", placement=ProgramPlacement.INACTIVE
+            if tokens > room:
+                if evictable is None:
+                    evictable = [
+                        (ref, size, self._dram_evict_loss(factors, ref, now))
+                        for ref, size in state.warm.items()
+                        if ref not in state.ready and ref != candidate
+                    ]
+                    evictable.sort(key=lambda v: (v[2] / max(1, v[1]), -factors.for_program(v[0]).elapsed(now), v[0]))
+                evict_batch = []
+                reclaimed = 0
+                evict_loss = 0.0
+                for ref, size, loss in evictable:
+                    if ref in evicted_set:
+                        continue
+                    evict_batch.append(ref)
+                    reclaimed += size
+                    evict_loss += loss
+                    if tokens <= room + reclaimed:
+                        break
+                if tokens <= room + reclaimed and evict_loss < self._dram_evict_loss(factors, victim, now):
+                    for ref in evict_batch:
+                        plan.append(
+                            TransitionRequest(
+                                TransitionKind.PAUSE, ref, "clean_joint_dram_evict", placement=ProgramPlacement.INACTIVE
+                            )
                         )
-                    )
+                    evicted_set.update(evict_batch)
+                    room += reclaimed
+            placement = ProgramPlacement.INACTIVE
+            if tokens <= room:
                 placement = ProgramPlacement.ASYNC
                 room -= tokens
-            else:
-                # A victim larger than the available Host budget must give
-                # up its prefix so a feasible ready Program can still run.
-                placement = ProgramPlacement.INACTIVE
             plan.append(TransitionRequest(TransitionKind.PAUSE, victim, "clean_joint_hbm_demote", placement=placement))
         return plan
 
