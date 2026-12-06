@@ -414,8 +414,8 @@ def test_dram_eviction_compares_the_whole_batch_with_discarding_victim(warm_elap
     )
 
 
-@pytest.mark.parametrize("wait_s, tail_wins", [(59.75, False), (60.0, True)])
-def test_tail_direct_fit_at_60_seconds_runs_before_smaller_ready_work(session, wait_s, tail_wins):
+@pytest.mark.parametrize("wait_s, tail_wins", [(44.75, False), (45.0, True)])
+def test_tail_direct_fit_at_45_seconds_runs_before_smaller_ready_work(session, wait_s, tail_wins):
     run = session(100_000)
     run.request("running", 62_000)
     run.request("release", 38_000)
@@ -438,7 +438,7 @@ def test_tail_direct_fit_selects_only_the_oldest_then_runs_normal_order(session)
     run.clock.advance(1)
     newer = run.request("newer", 38_000)
     small = run.request("small", 12_000)
-    run.clock.advance(60)
+    run.clock.advance(45)
     assert run.host.release("release")
 
     assert [request.request_id for request in run.native[-3:]] == [oldest, small, newer]
@@ -446,12 +446,35 @@ def test_tail_direct_fit_selects_only_the_oldest_then_runs_normal_order(session)
     assert run.state.tail_swaps == 0
 
 
-def test_tail_swap_at_280_seconds_forces_only_acting_victim(session):
+def test_tail_swap_at_90_seconds_uses_expired_acting_and_180_forces_fresh(session):
     run = session(120 * K)
     victim = run.request("victim", 60 * K)
     run.request("running", 60 * K)
     large = run.request("large", 60 * K)
-    run.clock.advance(279.75)
+    run.clock.advance(89.75)
+    run.finish(victim)
+    run.clock.advance(0.25)
+    run.host.tick()
+    # At 90s, victim is still within hold_s so non-forced swap does not evict it.
+    assert run.state.tail_swaps == 0
+    assert run.ref("victim") in run.state.active
+
+    # Once hold_s expires, 90s+ expired-only tail swap admits large without marking running.
+    run.clock.advance(run.program("victim").hold_s)
+    run.host.tick()
+    assert run.native[-1].request_id == large
+    assert run.last_plan() == [("victim", ProgramPlacement.ASYNC), ("large", ProgramPlacement.INTERACTIVE)]
+    assert run.state.tail_direct_fits == 0
+    assert run.state.tail_swaps == 1
+    assert not run.host.runtime.registry.get(run.ref("running")).marked_for_pause
+
+
+def test_tail_force_swap_at_180_seconds_evicts_fresh_acting_victim(session):
+    run = session(120 * K)
+    victim = run.request("victim", 60 * K)
+    run.request("running", 60 * K)
+    large = run.request("large", 60 * K)
+    run.clock.advance(179.75)
     run.finish(victim)
     assert run.state.tail_swaps == 0
     assert run.ref("victim") in run.state.active

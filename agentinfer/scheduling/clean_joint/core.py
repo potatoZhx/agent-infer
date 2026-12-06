@@ -324,7 +324,8 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
         capacity = snapshot.total_kv_tokens if snapshot.total_kv_tokens is not None else math.inf
         if not state.ready:
             return
-        self._try_tail_opportunity(snapshot, factors, transitions, capacity, now)
+        if self._try_tail_opportunity(snapshot, factors, transitions, capacity, now):
+            return
 
         for ref in self._rank_ready(factors, now):
             program = factors.for_program(ref)
@@ -357,7 +358,7 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
         transitions: TransitionController,
         capacity: float,
         now: float,
-    ) -> None:
+    ) -> bool:
         state = factors.global_factors
         hbm_room = state.hbm_room(snapshot)
         minimum_demand = self.config.large_fraction * capacity
@@ -379,17 +380,17 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
                 swap = priority
 
         if direct_fit is None and swap is None:
-            return
-        _, negated_demand, ref = direct_fit if direct_fit is not None else swap
+            return False
+        wait_s, negated_demand, ref = direct_fit if direct_fit is not None else swap
         needed = -negated_demand - hbm_room
         if needed <= 0:
             if self._commit(transitions, state, (self._promotion(snapshot, ref, reason="clean_joint_tail_fit"),)):
                 state.tail_direct_fits += 1
-            return
+            return False
 
         dram_room = state.dram_room(snapshot)
         selected = self._acting_plan(factors, now, needed, dram_room=dram_room, force=False)
-        if not selected:
+        if not selected and wait_s >= self.config.force_swap_wait_s:
             selected = self._acting_plan(factors, now, needed, dram_room=dram_room, force=True)
         if selected:
             plan = self._demotions(snapshot, factors, ref, selected, now)
@@ -397,6 +398,8 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
                 transitions, state, (*plan, self._promotion(snapshot, ref, reason="clean_joint_tail_swap"))
             ):
                 state.tail_swaps += 1
+                return True
+        return False
 
     def _acting_plan(
         self,
