@@ -1,0 +1,16 @@
+{
+  "repeats": 1,
+  "gpu_id": 6,
+  "replica_first": false,
+  "arms": [
+    "mori_safe_relief",
+    "clean_joint"
+  ],
+  "warmup": "fresh-engine-no-client-warmup",
+  "mode": "stage-a",
+  "orders": [
+    [
+      "clean_joint"
+    ]
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "index": 4,
+  "uuid": "GPU-3e893502-9769-d3ff-450d-2033b31bb63e",
+  "name": "NVIDIA L20X",
+  "memory_total": "143771 MiB",
+  "worker_cuda_visible_devices": "4",
+  "engine_cuda_visible_devices": "GPU-3e893502-9769-d3ff-450d-2033b31bb63e"
+}
