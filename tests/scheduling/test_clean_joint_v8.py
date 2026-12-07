@@ -130,11 +130,13 @@ def test_physical_page_deficit_and_partial_tail(page):
 
 def test_tail_boundaries_and_eviction_densities():
     config = CleanJointConfig(version="v8")
-    assert tail_preference(config, 59.999, 38, 100) == 2
-    assert tail_preference(config, 60, 38, 100) == 1
-    assert tail_preference(config, 60, 37, 100) == 2
-    assert tail_preference(config, 279.999, 1, 100) == 2
-    assert tail_preference(config, 280, 1, 100) == 0
+    assert tail_preference(config, 44.999, 38, 100) == 2
+    assert tail_preference(config, 45.0, 1, 100) == 1
+    assert tail_preference(config, 69.999, 1, 100) == 1
+    assert tail_preference(config, 70.0, 1, 100) == 0
+    v6_like = CleanJointConfig(version="v8", large_fraction=0.38, direct_fit_wait_s=60.0, swap_wait_s=280.0)
+    assert tail_preference(v6_like, 60.0, 37, 100) == 2
+    assert tail_preference(v6_like, 60.0, 38, 100) == 1
     lead = CleanJointV8Program(acting_since=5, last_tokens=52_000)
     small = CleanJointV8Program(acting_since=5, last_tokens=5000)
     device, host = acting_densities(lead, lead.hazard, 6)

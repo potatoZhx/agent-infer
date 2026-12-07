@@ -901,7 +901,7 @@ def test_v8_steady_decode_reuses_one_admission_miss_for_50_steps(cpu_worker, mon
         completed.status = RequestStatus.FINISHED_ABORTED
         owner.kv_cache_manager.free(completed)
     else:
-        now = 1000.0 + {"heat": 20, "direct_fit": 60, "score": 180, "swap": 280}[wake]
+        now = 1000.0 + {"heat": 20, "score": 30, "direct_fit": 45, "swap": 70}[wake]
     assert decode()
     assert counts["_v8_order"] == 2
     owner.policy_trace.close()

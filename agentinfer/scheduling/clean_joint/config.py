@@ -8,14 +8,18 @@ from typing import ClassVar
 @dataclass(frozen=True)
 class CleanJointConfig:
     interval_seconds: ClassVar[float] = 0.25
-    large_fraction: float = 0.38
-    direct_fit_wait_s: float = 60.0
-    swap_wait_s: float = 280.0
+    large_fraction: float | None = None
+    direct_fit_wait_s: float | None = None
+    swap_wait_s: float | None = None
     version: str = field(default="v6", kw_only=True)
 
     def __post_init__(self) -> None:
         if type(self.version) is not str or self.version not in ("v6", "v8"):
             raise ValueError("agentcache.clean_joint.version must be v6 or v8")
+        defaults = (0.0, 45.0, 70.0) if self.version == "v8" else (0.38, 60.0, 280.0)
+        for name, default in zip(("large_fraction", "direct_fit_wait_s", "swap_wait_s"), defaults, strict=True):
+            if getattr(self, name) is None:
+                object.__setattr__(self, name, default)
 
     @classmethod
     def from_options(cls, options: object) -> "CleanJointConfig":
