@@ -37,6 +37,7 @@ from agentinfer.agentcache.mori.kv_cache_manager import MoriKVCacheManager
 from agentinfer.agentcache.mori.policy_trace import TRACE_ENV, PolicyTrace
 from agentinfer.agentcache.mori.program_cache import HiRadixProgramCache
 from agentinfer.agentcache.mori.schedule_batch import ScheduleBatch
+from agentinfer.agentcache.mori.scheduler import PrefillBatch, _V8Commitments
 from agentinfer.agentcache.mori.vllm_compat import mori_block_pool_constructor
 from agentinfer.scheduling.clean_joint import CleanJointConfig, build_clean_joint_strategy
 from agentinfer.scheduling.clean_joint.v8 import CleanJointV8Program, DrainWitness
@@ -356,6 +357,61 @@ def test_hot_pages_require_an_idle_retry_or_aged_bypass(cpu_worker, monkeypatch,
         assert retries == [()]
 
 
+@pytest.mark.parametrize("aged_tail", [False, True])
+def test_hbm_return_bypasses_hot_commitment_but_respects_tail_drain(cpu_worker, monkeypatch, tmp_path, aged_tail):
+    trace_path = tmp_path / "hbm-return.jsonl"
+    monkeypatch.setenv(TRACE_ENV, str(trace_path))
+    monkeypatch.setattr("agentinfer.agentcache.mori.bridge.monotonic", lambda: 1000.0)
+    monkeypatch.setattr("agentinfer.agentcache.mori.schedule_batch.monotonic", lambda: 1000.0)
+    owner = make_owner(MoriSyncSchedulerBridge, 2001, host_pages=2001)
+    owner.policy_trace = owner.program_admission.policy_trace
+    owner.policy_trace.owner = owner
+    tree = owner.tree_cache
+    copies = []
+    install_cpu_writeback(tree).inline_eviction_writeback = lambda sources, _: copies.append(sources.copy())
+
+    insert_v8(tree, range(1, 501))
+    running = _request("running", range(1, 501), 500 * owner.block_size + 1, max_tokens=4)
+    add_request(owner, running, "resident", program="resident")
+    assert owner.schedule().num_scheduled_tokens == {"running": 1}
+    running.append_output_token_ids(1)
+
+    prompt = 1050 * owner.block_size - 1
+    returning = _request("returning", range(1, 1001), prompt)
+    cold = _request("cold", (), prompt)
+    add_request(owner, returning, "returner", program="returner")
+    add_request(owner, cold)
+    prefix = insert_v8(tree, range(501, 1001), returning._mori_program_ref, parent=500)
+    hot = add_acting_program(tree, "hot", since=999, hold_s=100)
+    hot_blocks = insert_v8(tree, range(1001, 2001), hot)
+    if aged_tail:
+        tail = _request("tail", (), 1900 * owner.block_size - 1)
+        add_request(owner, tail)
+        age_waiter(owner, tail, 281)
+
+    assert tree.device.free_uncached() == 0
+    assert tree.device.pool.get_num_free_blocks() == 1500
+    assert len(tree.v8_match(returning)[0]) == 1000
+    output = owner.schedule()
+    owner.policy_trace.close()
+    step = [row for row in map(json.loads, trace_path.read_text().splitlines()) if row["event"] == "v8_step"][-1]
+    assert (step["F"], step["H"], step["debt"]) == (1500, 1000, 0)
+    candidates = {row[0]: dict(zip(step["candidate_columns"], row, strict=True)) for row in step["candidates"]}
+    assert candidates["returning"]["mode"] == "hbm_return_bypass"
+    assert candidates["cold"]["reason"] == "physical_commitment"
+    assert running in owner.running and not output.preempted_req_ids
+    assert {block.block_id for block in prefix} <= tree.device.by_id.keys()
+    if aged_tail:
+        assert output.num_scheduled_tokens == {"running": 1}
+        assert step["drain"] == "tail" and step["blockers"] == ["running"]
+        assert candidates["returning"]["reason"] == "tail_drain"
+        assert not copies and returning in owner.waiting
+    else:
+        assert output.num_scheduled_tokens == {"returning": 50 * owner.block_size - 1}
+        assert returning in owner.running and cold in owner.waiting
+        assert copies == [[block.block_id for block in reversed(hot_blocks[-50:])]]
+
+
 @pytest.mark.parametrize("ack", ["completed", "returned_first", "aborted"])
 def test_native_completion_protects_pages_before_the_api_report(monkeypatch, ack):
     clock = [1000.0]
@@ -473,6 +529,41 @@ def test_decode_shortfall_stages_one_retired_batch_up_to_available_host_space(mo
     assert copies == [(stores, stores)]
     assert tree.device.free_uncached() - 1 == stores - 1
     assert hot_block.block_id in tree.device.by_id
+
+
+@pytest.mark.parametrize("has_hot", [True, False])
+def test_decode_reclaim_prefers_hot_acting_over_ready_waiting(cpu_worker, has_hot):
+    owner = make_owner(MoriSyncSchedulerBridge, 1025 if has_hot else 513, host_pages=512)
+    tree = owner.tree_cache
+    copies = []
+    install_cpu_writeback(tree).inline_eviction_writeback = lambda sources, _: copies.append(sources.copy())
+    running = _request("running", (), owner.block_size, max_tokens=2)
+    add_request(owner, running, "resident", program="resident")
+    assert owner.schedule().num_scheduled_tokens == {"running": owner.block_size}
+    running.append_output_token_ids(1)
+
+    waiter = _request("ready", range(1, 513), 512 * owner.block_size + 1)
+    add_request(owner, waiter, "waiter", program="waiter")
+    ready_blocks = insert_v8(tree, range(1, 513), waiter._mori_program_ref)
+    if has_hot:
+        hot = add_acting_program(tree, "hot", since=10, hold_s=100)
+        hot_blocks = insert_v8(tree, range(513, 1025), hot)
+        assert tree.v8.priority(tree.pages[key(1024)], False, False)[1] == 2
+    tree.v8.begin(10, {running._mori_program_ref})
+    assert owner._v8_ready(waiter) and tree.v8.priority(tree.pages[key(512)], False, False)[1] == 3
+    assert tree.device.free_uncached() == 0
+    assert tree.plan_v8(1, V8Protection()) is None
+
+    selected = ScheduleBatch(owner, False)
+    ledger = _V8Commitments(owner, [], [running], [])
+    owner._v8_resident(selected, [running], ledger, PrefillBatch(), prefill=False)
+
+    assert selected.tokens == {"running": 1}
+    victim = hot_blocks if has_hot else ready_blocks
+    assert copies == [[block.block_id for block in reversed(victim[-256:])]]
+    if has_hot:
+        assert {block.block_id for block in ready_blocks} <= tree.device.by_id.keys()
+    assert tree.device.free_uncached() == 255
 
 
 def test_protected_reclaim_pads_with_cold_host_victims_when_host_is_full():
@@ -593,6 +684,21 @@ def test_released_only_cold_path_drops_without_extra_host_even_after_pid_reuse(c
     assert cache.stage_v8(1, V8Protection()) == ()
     assert a.block_id not in cache.device.by_id and copies[1].block_id not in cache.host.by_id
     assert not cache.v8.by_node and not cache.v8.membership
+
+
+def test_released_suffix_keeps_a_protected_host_descendant(cache):
+    configure_tree(cache)
+    ref = add_acting_program(cache, "released", since=0, hold_s=1)
+    blocks = insert_v8(cache, (1, 2, 3, 4), ref)
+    copies = backup(cache, blocks[1:3])
+    cache.placement.release(ref)
+    cache.v8.retire(ref)
+    protected = V8Protection(host=frozenset({copies[1].block_id}))
+    assert cache.plan_v8(4, protected) is None
+    assert {block.block_id for block in blocks} == cache.device.by_id.keys()
+    assert {block.block_id for block in copies} == cache.host.by_id.keys()
+    assert cache.stage_v8(4, V8Protection()) == ()
+    assert not cache.pages
 
 
 def test_peek_is_read_only_and_host_warmth_erodes_within_epoch():

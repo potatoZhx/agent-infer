@@ -822,7 +822,7 @@ class MoriScheduler(Scheduler):
             if prefill:
                 limit = min(limit, self.max_prefill_tokens)
             selected.running(requests, limit, pad_pages=prefill)
-            if not selected.tokens and hot and tree.v8.protection.protect_hot and not tree.evictions_pending():
+            if not selected.tokens and tree.v8.protection.protect_hot and not tree.evictions_pending():
                 tree.v8.protection = V8Protection(protect_hot=False)
                 selected.running(requests, limit, pad_pages=prefill)
         finally:
@@ -1052,6 +1052,16 @@ class MoriScheduler(Scheduler):
                     blocked = "active_slots"
                 elif not is_holding:
                     blocked, deficit, overlap = self._v8_fit(offer, resident)
+                    device_pages = len(offer.protection.match[0])
+                    if (
+                        blocked == "physical_commitment"
+                        and device_pages > 0
+                        and 2 * device_pages * self.block_size >= request.num_tokens
+                    ):
+                        protection = replace(offer.protection, protect_hot=False, hbm_return=True)
+                        bypass = replace(offer, protection=protection)
+                        if self._v8_fit(bypass, resident)[0] is None:
+                            offer, blocked, mode = bypass, None, "hbm_return_bypass"
                 if blocked and not bypass_used and aged:
                     bypass, _ = self._v8_offer(request, ledger, limit, bypass=True, match=offer.protection.match)
                     if blocked != "active_slots":

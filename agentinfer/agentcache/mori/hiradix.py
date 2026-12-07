@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict, defaultdict, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from heapq import heapify, heappop, heappush
 from itertools import chain, count, islice
 from typing import TYPE_CHECKING
@@ -70,6 +70,7 @@ class V8Protection:
     protect_hot: bool = True
     request: Request | None = None
     match: tuple[list[KVCacheBlock], list[KVCacheBlock]] | None = None
+    hbm_return: bool = False
 
 
 @dataclass(slots=True)
@@ -142,7 +143,9 @@ class _V8Index:
     def invalidate_path(page, paths):
         # Every cached descendant has a cached parent. Bindings keep parent
         # pointers stable, so a tier change can only affect this subtree.
-        stack = [page]
+        if paths.pop(page, None) is None:
+            return
+        stack = list(page.children.values())
         while stack:
             node = stack.pop()
             if paths.pop(node, None) is not None:
@@ -288,15 +291,21 @@ class _V8Index:
             ref is not None and not self.tree.placement.has_program(ref) for ref in bucket.owners
         )
 
-    def priority(self, page, host, backed):
-        bucket = self.by_node.get(page)
-        retention = 0 if self.released(page) else 1
+    def _retention(self, bucket, host):
+        retention = 1
         density = 0.0
         live = 0
+        unowned = bucket is None
         if bucket is not None:
             for ref in bucket.owners:
+                if ref is None:
+                    unowned = True
+                    continue
+                if not self.tree.placement.has_program(ref):
+                    continue
                 program = self.factors.for_program(ref)
-                if program is None or not self.tree.placement.has_program(ref):
+                if program is None:
+                    unowned = True
                     continue
                 live += 1
                 if program.acting_since is None:
@@ -306,9 +315,17 @@ class _V8Index:
                 if ref not in self.densities:
                     self.densities[ref] = acting_densities(program, self.factors.global_factors.hazard, self.now)
                 density = max(density, self.densities[ref][int(host)])
+        if live > 1:
+            retention = 4
+        elif not live and not unowned:
+            retention = 0
+        return retention, density
+
+    def priority(self, page, host, backed):
+        retention, density = self._retention(self.by_node.get(page), host)
         return (
             int(host and page.load_epoch == self.tree.epoch),
-            4 if live > 1 else retention,
+            retention,
             int(host and page.write_epoch == self.tree.epoch),
             density,
             -int(backed),
@@ -516,7 +533,7 @@ class HiRadix:
             context = self.v8.protection or V8Protection(protect_hot=not self.native_schedule_active)
             return self.stage_v8(
                 count + reserved_hbm - free_before,
-                V8Protection(context.device | protected, context.host | protected_host, context.protect_hot),
+                replace(context, device=context.device | protected, host=context.host | protected_host),
             )
         controller = self.cache_controller
         assert controller is not None
@@ -620,21 +637,28 @@ class HiRadix:
                 return block_id if reachable(page.parent) else None
         return None
 
-    def _v8_released_suffix(self, page, protected, removed):
+    def _v8_released_suffix(self, page, protected, removed, released_clean, released_blocked):
         """Return reclaimable host descendants, or None when discarding would break a live path."""
         index = self.v8
         stack = list(page.children.values())
         victims = []
+        checked = []
         while stack:
             child = stack.pop()
-            if child in self._loading or not index.released(child):
-                return None
-            for block_id in child.host.keys() - removed:
+            if child not in released_clean:
+                if child in released_blocked or child in self._loading or not index.released(child):
+                    return None
+                checked.append(child)
+                stack.extend(child.children.values())
+            # A certified descendant can still have its own host copy until
+            # its parent drops the suffix that leads to it.
+            for block_id in child.host:
+                if block_id in removed:
+                    continue
                 if block_id in protected or not self.host.pool.is_idle_cached_block(block_id):
                     return None
                 victims.append(block_id)
-            stack.extend(child.children.values())
-        return victims
+        return victims, checked
 
     def plan_v8(
         self, shortage: int, context: V8Protection, *, released_pins: frozenset[int] = frozenset(), extra_batch: int = 0
@@ -648,11 +672,18 @@ class HiRadix:
         assert index is not None
         host_removed: set[int] = set()
         host_held = set(context.host)
+        released_clean: set[RadixNode] = set()
+        released_blocked: set[RadixNode] = set()
+        protect_live = context.protect_hot or context.hbm_return
+        check_hot = context.protect_hot and index.scale > 0 and bool(index.hot[index.scale - 1])
+        owner_priorities = {}
         host_free = self.host.free_uncached()
         host_heap = None
         removed_children = defaultdict(int)
         projected = {self.device.by_id[block_id] for block_id in released_pins if block_id in self.device.by_id}
-        loading = {block.block_id for block in self._loading.values()}
+        device_held = context.device | {block.block_id for block in self._loading.values()}
+        if controller is not None:
+            device_held |= controller._in_flight_store_gpu_blocks
 
         projected_paths = {self.root: (True, True)}
 
@@ -668,33 +699,47 @@ class HiRadix:
         def remove_host(ids):
             host_removed.update(ids)
             plan.host_victims.extend(ids)
-            for block_id in ids:
-                page = self.host.by_id[block_id]
-                if page.host.keys() <= host_removed:
-                    index.invalidate_path(page, projected_paths)
-
-        def available(page):
-            if not reachable(page) or context.protect_hot and index.is_hot(page):
-                return []
-            return [
-                block_id
-                for block_id, block in page.device.items()
-                if block_id not in context.device
-                and block_id not in loading
-                and block.block_hash is not None
-                and (controller is None or not controller.writeback_inflight(block_id))
-                and (self.device.pool.is_idle_cached_block(block_id) or block_id in released_pins)
-            ]
+            if len(projected_paths) > 1:
+                for block_id in ids:
+                    page = self.host.by_id[block_id]
+                    if projected_paths.get(page) == (False, True) and page.host.keys() <= host_removed:
+                        # Projected host removals only narrow reachability. A
+                        # cached path can lose reachability at most once.
+                        stack = [page]
+                        while stack:
+                            node = stack.pop()
+                            if projected_paths.get(node) == (False, True):
+                                projected_paths[node] = (False, False)
+                                stack.extend(node.children.values())
 
         def backing(page, ids):
             if page.host and ids and len(ids) == len(page.device):
                 return self._v8_backing(page, page.device[ids[0]], host_removed, reachable)
             return None
 
-        def entry(page):
-            ids = available(page)
-            backed = backing(page, ids)
-            return index.priority(page, False, backed is not None), page
+        device_idle_cached = self.device.pool.is_idle_cached_block
+
+        def entry(page, *, competing):
+            owner = index.by_node.get(page)
+            rank = owner_priorities.get(owner)
+            if rank is None:
+                rank = owner_priorities[owner] = index._retention(owner, False)
+            retention, density = rank
+            if protect_live and retention >= 3 or check_hot and index.is_hot(page) or not reachable(page):
+                return None
+            ids = [
+                block_id
+                for block_id, block in page.device.items()
+                if block_id not in device_held
+                and (device_idle_cached(block_id) or block_id in released_pins and block.block_hash is not None)
+            ]
+            if not ids:
+                return None
+            # A released page can drop its suffix without backing. Only
+            # inspect backing up front when it can affect the order.
+            backed = backing(page, ids) if retention or competing else None
+            priority = (retention, density, backed is None, page.accessed, page.key)
+            return priority, page, ids, backed, len(host_removed), owner
 
         def host_victim(*, cold_only):
             nonlocal host_heap
@@ -702,9 +747,17 @@ class HiRadix:
                 host_heap = [(index.priority(page, True, False), page) for page in self.host.leaves]
                 heapify(host_heap)
             while host_heap:
-                _, page = heappop(host_heap)
+                priority, page = heappop(host_heap)
                 ids = page.host.keys() - host_removed
-                if not ids or ids & host_held or page in self._loading or cold_only and index.is_hot(page):
+                if (
+                    not ids
+                    or ids & host_held
+                    or page in self._loading
+                    or cold_only
+                    and index.is_hot(page)
+                    or context.hbm_return
+                    and priority[1] >= 3
+                ):
                     continue
                 if not all(self.host.pool.is_idle_cached_block(block_id) for block_id in ids):
                     continue
@@ -721,80 +774,98 @@ class HiRadix:
                 return len(ids)
             return 0
 
-        heap = [entry(page) for page in self.device.leaves | {page for page in projected if not page.device_children}]
+        leaves = self.device.leaves | {page for page in projected if not page.device_children}
+        competing = len(leaves) > 1
+        heap = [candidate for page in leaves if (candidate := entry(page, competing=competing)) is not None]
         heapify(heap)
-        remaining = shortage + extra_batch
-        batch_start = remaining
+        batch_start = shortage
         padding_owner = None
         padding_parent = None
-        while heap and remaining > 0:
-            previous, page = heappop(heap)
-            ids = available(page)
-            if not ids:
-                continue
-            backed = backing(page, ids)
-            priority = index.priority(page, False, backed is not None)
-            if priority != previous:
-                heappush(heap, (priority, page))
-                continue
-            owner = index.by_node.get(page)
-            # A forced batch follows its first victim toward the root, with
-            # padding limited to the same owner set.
+        while heap and shortage > -extra_batch:
+            priority, page, ids, backed, host_revision, owner = heappop(heap)
+            if host_revision != len(host_removed):
+                candidate = entry(page, competing=True)
+                if candidate is None:
+                    continue
+                current, _, ids, backed, _, _ = candidate
+                if current != priority:
+                    heappush(heap, candidate)
+                    continue
+            retention = priority[0]
+            # A forced batch follows its first victim toward the root, including
+            # a single waiting owner if no lower-priority victim can serve it.
             can_pad = (
                 extra_batch
                 and not page.shared
                 and (
-                    priority[1] < 3 and not index.is_hot(page)
-                    if context.protect_hot
-                    else priority[1] < 4
-                    and (remaining == batch_start or page is padding_parent and owner is padding_owner)
+                    context.protect_hot
+                    or retention < 4
+                    and (shortage == batch_start or page is padding_parent and owner is padding_owner)
                 )
             )
-            limit = remaining if can_pad else shortage
+            limit = shortage + extra_batch if can_pad else shortage
             if limit <= 0:
                 continue
-            del ids[limit:]
+            if len(ids) > limit:
+                del ids[limit:]
             last = len(ids) == len(page.device)
             if last:
-                released_suffix = (
-                    self._v8_released_suffix(page, host_held, host_removed) if index.released(page) else None
-                )
-                if backed is not None:
-                    host_held.add(backed)
-                elif released_suffix is not None:
-                    remove_host(released_suffix)
-                    host_free += len(released_suffix)
+                released_suffix = None
+                if retention == 0:
+                    released_suffix = self._v8_released_suffix(
+                        page, host_held, host_removed, released_clean, released_blocked
+                    )
+                    if released_suffix is None:
+                        # Loading, ownership and held or pinned host copies cannot
+                        # become reclaimable within this plan.
+                        released_blocked.add(page)
+                if released_suffix is not None:
+                    victims, checked = released_suffix
+                    if victims:
+                        remove_host(victims)
+                        host_free += len(victims)
+                    released_clean.update(checked)
+                    if page not in self._loading:
+                        released_clean.add(page)
                 else:
-                    mandatory = len(ids) <= shortage
-                    if controller is not None and not host_free:
-                        host_free += host_victim(cold_only=context.protect_hot and not mandatory)
-                    if controller is None or not host_free:
-                        if mandatory:
-                            continue
-                        # Keep the last replica when padding would need another
-                        # host slot. Any preceding replicas still cover the shortfall.
-                        plan.discard.extend(ids[:-1])
-                        shortage -= len(ids) - 1
-                        break
-                    host_free -= 1
-                    plan.stores.append(ids.pop())
-                    shortage -= 1
-                    remaining -= 1
+                    if retention == 0 and backed is None:
+                        backed = backing(page, ids)
+                    if backed is not None:
+                        host_held.add(backed)
+                    else:
+                        mandatory = len(ids) <= shortage
+                        if controller is not None and not host_free:
+                            host_free += host_victim(cold_only=context.protect_hot and not mandatory)
+                        if controller is None or not host_free:
+                            if mandatory:
+                                continue
+                            # Keep the last replica when padding would need another
+                            # host slot. Any preceding replicas still cover the shortfall.
+                            plan.discard.extend(ids[:-1])
+                            shortage -= len(ids) - 1
+                            break
+                        host_free -= 1
+                        plan.stores.append(ids.pop())
+                        shortage -= 1
             plan.discard.extend(ids)
             shortage -= len(ids)
-            remaining -= len(ids)
             if can_pad:
                 padding_owner = owner
                 padding_parent = page.parent if last else None
             if last:
                 parent = page.parent
-                removed_children[parent] += 1
-                if parent.device and removed_children[parent] == parent.device_children:
-                    heappush(heap, entry(parent))
+                if parent.device:
+                    if parent.device_children > 1:
+                        removed_children[parent] += 1
+                        if removed_children[parent] < parent.device_children:
+                            continue
+                    if (candidate := entry(parent, competing=bool(heap))) is not None:
+                        heappush(heap, candidate)
         return plan if shortage <= 0 else None
 
     def stage_v8(self, shortage: int, context: V8Protection) -> tuple[int, ...] | None:
-        plan = self.plan_v8(shortage, context, extra_batch=max(0, V8_RECLAIM_BATCH_PAGES - shortage))
+        extra_batch = 0 if context.hbm_return else max(0, V8_RECLAIM_BATCH_PAGES - shortage)
+        plan = self.plan_v8(shortage, context, extra_batch=extra_batch)
         if plan is None:
             if self.policy_trace is not None:
                 self.policy_trace.emit("v8_writeback", status="blocked", shortfall=shortage)

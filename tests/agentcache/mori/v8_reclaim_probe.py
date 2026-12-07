@@ -108,10 +108,48 @@ def run(workload: str) -> dict:
     return {"workload": workload, "plan_ns": plan_ns, "step_ns": step_ns, "writebacks": writebacks}
 
 
+def released_chain() -> dict:
+    depth = 6000
+    host_pages = depth // 2
+    tree = make_owner(MoriSyncSchedulerBridge, depth, host_pages=host_pages).tree_cache
+    install_cpu_writeback(tree)
+    ref = add_acting_program(tree, "released", since=0, hold_s=1)
+    blocks = insert_v8(tree, range(1, depth + 1), ref)
+    copies = backup(tree, blocks[-host_pages:])
+    tree.placement.release(ref)
+    tree.v8.retire(ref)
+    assert tree.device.free_uncached() == tree.host.free_uncached() == 0
+    context = V8Protection()
+
+    start = perf_counter_ns()
+    plan = tree.plan_v8(depth, context)
+    planned = perf_counter_ns()
+    pending = tree.stage_v8(depth, context)
+    staged = perf_counter_ns()
+
+    assert plan is not None and not plan.stores and pending == ()
+    assert plan.discard == [block.block_id for block in reversed(blocks)]
+    assert set(plan.host_victims) == {block.block_id for block in copies}
+    assert tree.device.free_uncached() == depth and tree.host.free_uncached() == host_pages
+    assert not tree.pages
+    result = {
+        "workload": "released_chain",
+        "device_pages": depth,
+        "host_pages": host_pages,
+        "plan_ns": planned - start,
+        "stage_ns": staged - planned,
+        "total_ns": staged - start,
+    }
+    print(json.dumps(result), flush=True)
+    assert result["total_ns"] < 50_000_000
+    return result
+
+
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--samples", type=Path)
+    parser.add_argument("--released-chain", action="store_true")
     args = parser.parse_args()
-    samples = [run(name) for name in ("AgentX64", "SWE")]
+    samples = [released_chain()] if args.released_chain else [run(name) for name in ("AgentX64", "SWE")]
     if args.samples is not None:
         args.samples.write_text("".join(f"{json.dumps(row)}\n" for row in samples), encoding="utf-8")
