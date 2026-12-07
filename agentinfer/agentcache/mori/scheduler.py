@@ -700,11 +700,9 @@ class MoriScheduler(Scheduler):
             )
             if device > 0 and 2 * device * tree.page_size >= request.num_tokens:
                 return 1, -score, *age.order
-            if host > 0 and 2 * (device + host) * tree.page_size >= request.num_tokens:
-                return 2, -score, *age.order
             if tier == 1:
-                return 3, 0.0, *age.order
-            return 4, -score, *age.order
+                return 2, 0.0, *age.order
+            return 3, -score, *age.order
 
         return sorted(ready, key=priority)
 
