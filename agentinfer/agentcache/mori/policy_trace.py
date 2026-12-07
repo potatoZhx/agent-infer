@@ -81,6 +81,8 @@ class PolicyTrace:
         self.dma_timer = None
         if strategy == "clean_joint_v8":
             self.v8_candidates = []
+            self._v8_signature = frozenset()
+            self._v8_drain = None
         self.emit(
             "start",
             schema=3 if strategy == "clean_joint_v8" else 2 if extended else 1,
@@ -283,7 +285,16 @@ class PolicyTrace:
             )
         )
 
-    def v8_step(self, *, free, unused, hot, outstanding, debt, tokens):
+    def v8_step(self, *, free, unused, hot, outstanding, debt, tokens, drain=None, admissions_skipped=False):
+        signature = (
+            self._v8_signature
+            if admissions_skipped
+            else frozenset((row[0], row[7], row[8]) for row in self.v8_candidates)
+        )
+        admitted = any(reason is None for _, reason, _ in signature) if not admissions_skipped else False
+        if not admitted and drain == self._v8_drain and debt <= 0 and signature == self._v8_signature:
+            self.v8_candidates.clear()
+            return
         self.emit(
             "v8_step",
             F=free,
@@ -292,9 +303,13 @@ class PolicyTrace:
             outstanding=outstanding,
             debt=debt,
             tokens=tokens,
+            drain=drain.child if drain is not None else None,
+            blockers=sorted(drain.blockers) if drain is not None else (),
             candidate_columns=_V8_CANDIDATE_COLUMNS if self.v8_candidates else None,
             candidates=self.v8_candidates,
         )
+        self._v8_signature = signature
+        self._v8_drain = drain
         self.v8_candidates.clear()
 
     def _observe_v8(self, admission, boundary):

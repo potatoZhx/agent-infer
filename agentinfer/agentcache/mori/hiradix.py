@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 _DEVICE_ORDER = {CacheClass.INACTIVE: 0, CacheClass.IDLE: 1, CacheClass.BUSY: 2}
 _HOST_ORDER = {CacheClass.INACTIVE: 0, CacheClass.BUSY: 2.5, CacheClass.IDLE: 2}
 LOAD_BACK_THRESHOLD = 10
+V8_RECLAIM_BATCH_PAGES = 256
 logger = init_logger("vllm.agentinfer.mori.hiradix")
 
 
@@ -100,6 +101,7 @@ class _V8Index:
         self.last_peek = None
         self.last_match = None
         self.last_touch = None
+        self.last_no_admit_state = None
         self.densities = {}
         self.view = None
         self.protection: V8Protection | None = None
@@ -110,6 +112,7 @@ class _V8Index:
 
     def changed(self, ref, program):
         self.densities.clear()
+        self.last_no_admit_state = None
         for scale in range(2):
             self._heat(ref, scale, False)
         self.spells.pop(ref, None)
@@ -166,6 +169,11 @@ class _V8Index:
                     if scale:
                         del self.spells[ref]
 
+    def next_heat_expiry(self):
+        # begin() has removed all elapsed deadlines. Superseded heap entries
+        # may wake admissions early, without delaying a live deadline.
+        return min((heap[0][0] for heap in self.expiry if heap), default=float("inf"))
+
     def _adjust(self, bucket, delta):
         bucket.ready += delta
         assert bucket.ready >= 0
@@ -202,6 +210,7 @@ class _V8Index:
             retained = frozenset(ref for ref in owners if ref is None or self.tree.placement.has_program(ref))
             updated = retained | {owner} if vote else retained
             if prior is None or updated != owners:
+                self.last_no_admit_state = None
                 ready = sum(block_id in self.tree.device.ready for block_id in page.device)
                 if prior is not None:
                     self._adjust(prior, -ready)
@@ -595,7 +604,9 @@ class HiRadix:
             stack.extend(child.children.values())
         return victims
 
-    def plan_v8(self, shortage: int, context: V8Protection, *, released_pins: frozenset[int] = frozenset()):
+    def plan_v8(
+        self, shortage: int, context: V8Protection, *, released_pins: frozenset[int] = frozenset(), extra_batch: int = 0
+    ):
         """Certify reclaim against a single device/host snapshot without reserving slots."""
         plan = _EvictionPlan()
         if shortage <= 0:
@@ -677,7 +688,8 @@ class HiRadix:
 
         heap = [entry(page) for page in self.device.leaves | {page for page in projected if not page.device_children}]
         heapify(heap)
-        while heap and shortage > 0:
+        remaining = shortage + extra_batch
+        while heap and remaining > 0:
             previous, page = heappop(heap)
             ids = available(page)
             if not ids:
@@ -687,8 +699,12 @@ class HiRadix:
             if priority != previous:
                 heappush(heap, (priority, page))
                 continue
-            if len(ids) > shortage:
-                del ids[shortage:]
+            # Retention levels 3 and 4 belong to active and shared live pages.
+            can_pad = extra_batch and priority[1] < 3 and not page.shared and not index.is_hot(page)
+            limit = remaining if can_pad else shortage
+            if limit <= 0:
+                continue
+            del ids[limit:]
             last = len(ids) == len(page.device)
             if last:
                 released_suffix = (
@@ -701,17 +717,24 @@ class HiRadix:
                     plan.host_victims.extend(released_suffix)
                     host_free += len(released_suffix)
                 else:
-                    if controller is None:
-                        continue
-                    if not host_free:
+                    mandatory = len(ids) <= shortage
+                    if controller is not None and not host_free and mandatory:
                         host_free += host_victim()
-                    if not host_free:
-                        continue
+                    if controller is None or not host_free:
+                        if mandatory:
+                            continue
+                        # Keep the last replica when padding would need another
+                        # host slot. Any preceding replicas still cover the shortfall.
+                        plan.discard.extend(ids[:-1])
+                        shortage -= len(ids) - 1
+                        break
                     host_free -= 1
                     plan.stores.append(ids.pop())
                     shortage -= 1
+                    remaining -= 1
             plan.discard.extend(ids)
             shortage -= len(ids)
+            remaining -= len(ids)
             if last:
                 parent = page.parent
                 removed_children[parent] += 1
@@ -720,7 +743,7 @@ class HiRadix:
         return plan if shortage <= 0 else None
 
     def stage_v8(self, shortage: int, context: V8Protection) -> tuple[int, ...] | None:
-        plan = self.plan_v8(shortage, context)
+        plan = self.plan_v8(shortage, context, extra_batch=max(0, V8_RECLAIM_BATCH_PAGES - shortage))
         if plan is None:
             if self.policy_trace is not None:
                 self.policy_trace.emit("v8_writeback", status="blocked", shortfall=shortage)
@@ -732,6 +755,14 @@ class HiRadix:
             self.host.pool.evict_blocks(set(plan.host_victims))
         if plan.stores:
             assert controller is not None and self.host.free_uncached() >= len(plan.stores)
+            loading = {block.block_id for block in self._loading.values()}
+            retired = all(
+                block_id not in loading
+                and block_id in self.device.ready
+                and block_id in self.device.by_id
+                and self.device.pool.is_idle_cached_block(block_id)
+                for block_id in plan.stores
+            )
             destinations = controller.reserve_host_pages(len(plan.stores))
             destinations.reverse()
             first = controller.writeback_queue_position()
@@ -741,7 +772,7 @@ class HiRadix:
         if plan.discard:
             self.device.pool.evict_blocks(set(plan.discard))
         pending = tuple(plan.stores)
-        if plan.stores and controller.flush_inline_writeback(first, plan.stores, retired=False):
+        if plan.stores and controller.flush_inline_writeback(first, plan.stores, retired=retired):
             pending = ()
         if shortage and self.policy_trace is not None:
             self.policy_trace.emit(

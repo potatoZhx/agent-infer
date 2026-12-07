@@ -21,6 +21,7 @@ from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.request import RequestStatus
 
 from agentinfer.agentcache.mori.admission import (
     BackendObservation,
@@ -32,12 +33,12 @@ from agentinfer.agentcache.mori.bridge import MoriAsyncSchedulerBridge, MoriSync
 from agentinfer.agentcache.mori.hiradix import HiRadix, V8Protection
 from agentinfer.agentcache.mori.ipc import ATTEMPT_ARG, CHILD_COUNT_ARG, CONTEXT_CHARS_ARG, PREFIX_ARG, PROGRAM_ARG
 from agentinfer.agentcache.mori.kv_cache_manager import MoriKVCacheManager
-from agentinfer.agentcache.mori.policy_trace import TRACE_ENV
+from agentinfer.agentcache.mori.policy_trace import TRACE_ENV, PolicyTrace
 from agentinfer.agentcache.mori.program_cache import HiRadixProgramCache
 from agentinfer.agentcache.mori.schedule_batch import ScheduleBatch
 from agentinfer.agentcache.mori.vllm_compat import mori_block_pool_constructor
 from agentinfer.scheduling.clean_joint import CleanJointConfig, build_clean_joint_strategy
-from agentinfer.scheduling.clean_joint.v8 import CleanJointV8Program
+from agentinfer.scheduling.clean_joint.v8 import CleanJointV8Program, DrainWitness
 from agentinfer.scheduling.domain import ProgramRef
 from tests.agentcache.mori.helpers import _request, _test_controller, backup, key
 from tests.helpers.marks import test_marks
@@ -67,6 +68,24 @@ def insert_v8(tree, hashes, ref=None, parent=None, *, pin=False):
     if not pin:
         tree.device.pool.free_blocks(blocks)
     return blocks
+
+
+def add_acting_program(tree, name, *, since, hold_s):
+    ref = ProgramRef(name, 0)
+    current_ref = tree.placement.current_ref
+    tree.placement.current_ref = lambda pid: ref if pid == name else current_ref(pid)
+    tree.placement.register(ref)
+    program = CleanJointV8Program(acting_since=since, hold_s=hold_s)
+    tree.v8.factors.set_program_factors(ref, program)
+    tree.v8.factors.global_factors.update(ref, program)
+    return ref
+
+
+def install_cpu_writeback(tree):
+    controller = _test_controller(tree)
+    controller._in_flight_store_gpu_blocks = set()
+    controller.enable_kv_cache_events = False
+    return controller
 
 
 def make_owner(cls, capacity, *, threads=128, budget=8192, version="v8", host_pages=128, page=16):
@@ -293,6 +312,105 @@ def test_waiting_watermark_and_equality(capacity, expected, cpu_worker):
     assert owner.schedule().num_scheduled_tokens.keys() == expected
 
 
+@pytest.mark.parametrize("aged", [False, True])
+def test_hot_pages_require_an_idle_retry_or_aged_bypass(cpu_worker, monkeypatch, aged):
+    owner = make_owner(MoriSyncSchedulerBridge, 12)
+    tree = owner.tree_cache
+    offload = install_cpu_writeback(tree)
+    offload.inline_eviction_writeback = lambda *_: None
+    monkeypatch.setattr("agentinfer.agentcache.mori.schedule_batch.monotonic", lambda: 1000.0)
+    running = _request("running", (), 17, max_tokens=32)
+    add_request(owner, running, "resident")
+    assert owner.schedule().num_scheduled_tokens == {"running": 17}
+    running.append_output_token_ids(1)
+    hot = add_acting_program(tree, "hot", since=999, hold_s=100)
+    hot_ids = {block.block_id for block in insert_v8(tree, range(1, 9), hot)}
+    waiter = _request("waiter", (), 65)
+    add_request(owner, waiter)
+    tree.v8.factors.global_factors.enqueue("waiter", 719.0 if aged else 999.0, None)
+    retries = []
+    retry = owner._v8_retry_reclaim
+
+    def observe_retry(selected, failures, ledger, batch):
+        retries.append(tuple(ledger.requests))
+        return retry(selected, failures, ledger, batch)
+
+    monkeypatch.setattr(owner, "_v8_retry_reclaim", observe_retry)
+    if aged:
+        assert owner.schedule().num_scheduled_tokens == {"waiter": 65}
+        assert hot_ids - tree.device.by_id.keys()
+    else:
+        assert owner.schedule().num_scheduled_tokens == {"running": 1}
+        assert hot_ids <= tree.device.by_id.keys()
+        assert not retries
+        owner.running.remove(running)
+        running.status = RequestStatus.FINISHED_ABORTED
+        owner.kv_cache_manager.free(running)
+        # Retain the prior heat view to exercise the idle escape even when
+        # the normal idle pass would have zero heat protection.
+        begin = tree.v8.begin
+        monkeypatch.setattr(tree.v8, "begin", lambda now, _: begin(now, {hot}))
+        assert owner.schedule().num_scheduled_tokens == {"waiter": 65}
+        assert hot_ids - tree.device.by_id.keys()
+        assert retries == [()]
+
+
+@pytest.mark.parametrize(("host_pages", "stores"), [(512, 256), (64, 64)])
+def test_decode_shortfall_stages_one_retired_batch_up_to_available_host_space(monkeypatch, host_pages, stores):
+    owner = make_owner(MoriSyncSchedulerBridge, 513, host_pages=host_pages)
+    tree = owner.tree_cache
+    offload = install_cpu_writeback(tree)
+    cold = add_acting_program(tree, "cold", since=0, hold_s=1)
+    hot = add_acting_program(tree, "hot", since=10, hold_s=100)
+    blocks = insert_v8(tree, range(1, 513), cold)
+    (hot_block,) = insert_v8(tree, (513,), hot)
+    tree.v8.begin(10, {hot})
+    queued, copies = [], []
+    queue_writeback = offload.queue_writeback
+
+    def queue(sources, destinations):
+        queued.append(sources.copy())
+        queue_writeback(sources, destinations)
+
+    def retired(sources, destinations):
+        assert all(tree.device.pool.blocks[src].ref_cnt == 1 for src in sources)
+        copies.append((len(sources), len(destinations)))
+
+    def blocking(*_):
+        pytest.fail("idle cached blocks used the blocking writeback path")
+
+    monkeypatch.setattr(offload, "queue_writeback", queue)
+    offload.inline_eviction_writeback = blocking
+    offload.inline_retired_writeback = retired
+    assert tree.device.free_uncached() == 0
+    assert tree.plan_v8(1, V8Protection()).stores == [blocks[-1].block_id]
+    assert tree.stage_v8(1, V8Protection()) == ()
+    assert queued == [[block.block_id for block in reversed(blocks[-stores:])]]
+    assert copies == [(stores, stores)]
+    assert tree.device.free_uncached() - 1 == stores - 1
+    assert hot_block.block_id in tree.device.by_id
+
+
+def test_reclaim_padding_leaves_hot_running_and_shared_pages_on_device():
+    owner = make_owner(MoriSyncSchedulerBridge, 6, host_pages=8)
+    tree = owner.tree_cache
+    offload = install_cpu_writeback(tree)
+    offload.inline_eviction_writeback = lambda *_: None
+    cold = add_acting_program(tree, "cold", since=0, hold_s=1)
+    other_cold = add_acting_program(tree, "other-cold", since=0, hold_s=1)
+    hot = add_acting_program(tree, "hot", since=10, hold_s=100)
+    active = add_acting_program(tree, "active", since=None, hold_s=0)
+    cold_blocks = insert_v8(tree, (1, 2, 3), cold)
+    (active_block,) = insert_v8(tree, (4,), active)
+    (shared_block,) = insert_v8(tree, (5,), cold)
+    tree.v8.claim(tree.pages[key(5)], other_cold)
+    (hot_block,) = insert_v8(tree, (6,), hot)
+    tree.v8.begin(10, {active})
+    assert tree.stage_v8(1, V8Protection(protect_hot=False)) == ()
+    assert all(block.block_id not in tree.device.by_id for block in cold_blocks)
+    assert tree.device.by_id.keys() == {active_block.block_id, shared_block.block_id, hot_block.block_id}
+
+
 def test_release_never_discards_live_last_copy_without_host_destination(cache):
     refs, factors = configure_tree(cache)
     offload = _test_controller(cache)
@@ -470,6 +588,116 @@ def test_large_direct_fit_occurs_before_score_rank(cpu_worker):
     add_request(owner, large)
     age_waiter(owner, large, 61)
     assert owner.schedule().num_scheduled_tokens == {"large": 16}
+
+
+@pytest.mark.parametrize("wake", ["completion", "heat", "direct_fit", "score", "swap"])
+def test_v8_steady_decode_reuses_one_admission_miss_for_50_steps(cpu_worker, monkeypatch, tmp_path, wake):
+    monkeypatch.setenv(TRACE_ENV, str(tmp_path / "decode.jsonl"))
+    now = 1000.0
+    monkeypatch.setattr("agentinfer.agentcache.mori.schedule_batch.monotonic", lambda: now)
+    owner = make_owner(MoriSyncSchedulerBridge, 64)
+    owner.policy_trace = owner.program_admission.policy_trace
+    owner.policy_trace.owner = owner
+    tree = owner.tree_cache
+    running = [_request(f"decode-{i}", (), 320, max_tokens=128) for i in range(2)]
+    for request in running:
+        add_request(owner, request, request.request_id)
+    assert owner.schedule().num_scheduled_tokens == {request.request_id: 320 for request in running}
+    if wake == "heat":
+        hot = add_acting_program(tree, "hot", since=now, hold_s=40)
+        insert_v8(tree, (1,), hot)
+    for i in range(14):
+        request = _request(f"wait-{i}", (), 384)
+        add_request(owner, request)
+        tree.v8.factors.global_factors.enqueue(request.request_id, now, None)
+
+    counts = {}
+
+    def spy(target, name):
+        original = getattr(target, name)
+        counts[name] = 0
+
+        def count(*args, **kwargs):
+            counts[name] += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(target, name, count)
+
+    for name in ("_v8_order", "_v8_audit", "_v8_fit", "_v8_drain_fits", "_v8_retry_reclaim"):
+        spy(owner, name)
+    for name in ("peek_prefix", "v8_match", "plan_v8"):
+        spy(tree, name)
+
+    def decode():
+        for request in running:
+            request.append_output_token_ids(1)
+        return owner.schedule().num_scheduled_tokens
+
+    assert decode() == {request.request_id: 1 for request in running}
+    assert counts == {
+        "_v8_order": 1,
+        "_v8_audit": 14,
+        "_v8_fit": 14,
+        "_v8_drain_fits": 0,
+        "_v8_retry_reclaim": 0,
+        "peek_prefix": 14,
+        "v8_match": 14,
+        "plan_v8": 0,
+    }
+    first = counts.copy()
+    for _ in range(49):
+        now += 0.005
+        assert decode() == {request.request_id: 1 for request in running}
+    assert counts == first
+    if wake == "completion":
+        completed = running.pop()
+        owner.running.remove(completed)
+        completed.status = RequestStatus.FINISHED_ABORTED
+        owner.kv_cache_manager.free(completed)
+    else:
+        now = 1000.0 + {"heat": 20, "direct_fit": 60, "score": 180, "swap": 280}[wake]
+    assert decode()
+    assert counts["_v8_order"] == 2
+    owner.policy_trace.close()
+
+
+def test_v8_trace_emits_only_admission_drain_debt_and_signature_changes(tmp_path):
+    path = tmp_path / "steps.jsonl"
+    trace = PolicyTrace(path, "clean_joint_v8")
+    request = _request("waiter", (), 17)
+    audit = (8, 8, 0, (0, 0, False))
+    offer = SimpleNamespace(tokens=1, horizon=2, capped=False, repins=0, host_pages=0, issue=1, watermark=0, reserve=0)
+
+    def step(reason="physical_commitment", mode="normal", drain=None, debt=0, skip=False):
+        if not skip:
+            trace.v8_candidate(request, 0, mode, reason, offer, audit, 1, 0, 0, drain)
+        trace.v8_step(
+            free=8, unused=8, hot=0, outstanding={}, debt=debt, tokens={}, drain=drain, admissions_skipped=skip
+        )
+
+    step()
+    step()
+    step(skip=True)
+    step(mode="aged_bypass")
+    step(reason="active_slots")
+    drain = DrainWitness("waiter", frozenset({"resident"}))
+    step(reason="active_slots", drain=drain)
+    step(reason="active_slots", drain=drain)
+    step(reason="active_slots")
+    step(reason="active_slots", debt=1)
+    step(reason="active_slots", debt=1)
+    step(reason=None)
+    step(reason=None)
+    trace.close()
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    steps = [row for row in rows if row["event"] == "v8_step"]
+    assert len(steps) == 9
+    assert [row["blockers"] for row in steps if row["drain"] == "waiter"] == [["resident"]]
+    assert [row["debt"] for row in steps if row["debt"]] == [1, 1]
+    assert [row["reason"] for row in rows if row["event"] == "native_blocked"] == [
+        "physical_commitment",
+        "active_slots",
+    ]
 
 
 @pytest.mark.parametrize("batched", [False, True])

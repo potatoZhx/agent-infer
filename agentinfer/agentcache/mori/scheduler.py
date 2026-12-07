@@ -29,6 +29,7 @@ from agentinfer.agentcache.mori.vllm_compat import (
     mori_gpu_constructors,
 )
 from agentinfer.scheduling.clean_joint.v8 import (
+    WAITING_SCORE_AGE_S,
     DrainWitness,
     horizon_pages,
     page_deficit,
@@ -82,6 +83,21 @@ class _V8Offer:
     watermark: int
     reserve: int
     capped: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _V8AdmissionMiss:
+    revision: tuple[int, int]
+    ready_ids: frozenset[str]
+    ledger_ids: frozenset[str]
+    free: int
+    unused: int
+    host_free: int
+    room: int
+    hot: int
+    external_slots: int
+    limit: int
+    wake_at: float
 
 
 class _V8Commitments:
@@ -769,7 +785,9 @@ class MoriScheduler(Scheduler):
             if count + offer.watermark > free:
                 return "native_full_isl", deficit, overlap
         shortage = resident + offer.demand + offer.watermark - unused
-        if shortage > 0 and tree.plan_v8(shortage, context, released_pins=released) is None:
+        if shortage > free - unused or (
+            shortage > 0 and tree.plan_v8(shortage, context, released_pins=released) is None
+        ):
             return "reclaim_unavailable", deficit, overlap
         return None, deficit, overlap
 
@@ -916,6 +934,62 @@ class MoriScheduler(Scheduler):
             rid = request.request_id
             if rid not in state.queued:
                 state.enqueue(rid, now, request_program(request))
+        remaining = selected.remaining(self._prefill_step_budget())
+        miss = None
+        if (
+            not ready_holding
+            and ledger.requests
+            and not batch.tokens
+            and index.drain is None
+            and not tree.v8_transfers_pending()
+            and all(group == "decode" for group in ledger.groups.values())
+        ):
+            revision = index.revision, state.revision
+            ready_ids = frozenset(request.request_id for request in ready)
+            ledger_ids = frozenset(ledger.requests)
+            pool = tree.device.pool
+            free, unused = pool.get_num_free_blocks(), tree.device.free_uncached()
+            host_free = tree.host.free_uncached()
+            room = free - ledger.pages
+            hot = index.hot_count(free, unused, pool.num_gpu_blocks - 1)
+            previous = index.last_no_admit_state
+            if (
+                previous is not None
+                and revision == previous.revision
+                and ready_ids == previous.ready_ids
+                and ledger_ids == previous.ledger_ids
+                and free <= previous.free
+                and unused <= previous.unused
+                and host_free <= previous.host_free
+                and room <= previous.room
+                and hot >= previous.hot
+                and ledger.external_slots >= previous.external_slots
+                and remaining <= previous.limit
+                and now < previous.wake_at
+            ):
+                return False
+            thresholds = index.config.direct_fit_wait_s, WAITING_SCORE_AGE_S, index.config.swap_wait_s
+            wake_at = index.next_heat_expiry()
+            for rid in ready_ids:
+                queued_at = state.queued[rid].queued_since
+                for threshold in thresholds:
+                    deadline = queued_at + threshold
+                    if now < deadline < wake_at:
+                        wake_at = deadline
+            miss = _V8AdmissionMiss(
+                revision,
+                ready_ids,
+                ledger_ids,
+                free,
+                unused,
+                host_free,
+                room,
+                hot,
+                ledger.external_slots,
+                remaining,
+                wake_at,
+            )
+        index.last_no_admit_state = None
         ranked = self._v8_order(ready, now)
         oldest = None
         if ranked and now - state.queued[ranked[0].request_id].queued_since >= index.config.swap_wait_s:
@@ -935,7 +1009,6 @@ class MoriScheduler(Scheduler):
         tail_offer = None
         bypass_used = False
         normal_failures = []
-        remaining = selected.remaining(self._prefill_step_budget())
         input_room = self.max_prefill_tokens - sum(
             round_up(tokens, self.block_size) for tokens in batch.token_caps.values()
         )
@@ -965,8 +1038,9 @@ class MoriScheduler(Scheduler):
                 break
             if slots >= self.max_num_active_reqs and not is_holding and request is not oldest:
                 break
-            audit = self._v8_audit(request) if trace is not None else None
-            offer, blocked = self._v8_offer(request, ledger, limit, bypass=is_holding)
+            match = tree.v8_match(request) if trace is not None else None
+            audit = self._v8_audit(request, match) if trace is not None else None
+            offer, blocked = self._v8_offer(request, ledger, limit, match=match)
             overlap = 0
             deficit = None
             resident = ledger.pages - ledger.outstanding.get(rid, 0)
@@ -1022,6 +1096,9 @@ class MoriScheduler(Scheduler):
                     if not self._v8_drain_fits(tail_offer, ledger, index.drain, offer):
                         blocked = "tail_drain"
                 if blocked is None:
+                    # Native allocation or a transfer may change feasibility
+                    # independently of the conditions checked by the miss cache.
+                    miss = None
                     if mode == "aged_bypass" and offer.issue - offer.repins > tree.device.free_uncached():
                         bypass_used = True
                     if (
@@ -1050,7 +1127,7 @@ class MoriScheduler(Scheduler):
                         input_room -= round_up(offer.tokens, self.block_size)
                         if lora is not None:
                             active_loras.add(lora.lora_int_id)
-                if blocked in {
+                if not ledger.requests and blocked in {
                     "physical_commitment",
                     "reclaim_unavailable",
                     "native_issue_capacity",
@@ -1067,24 +1144,40 @@ class MoriScheduler(Scheduler):
                     request, age, mode, blocked, offer, audit, deficit, overlap, ledger.pages, index.drain
                 )
 
-        if not batch.waiting and not bypass_used and selected.remaining(self._prefill_step_budget()) > 0:
-            self._v8_retry_reclaim(selected, normal_failures, ledger, batch, tail_offer)
+        if not ledger.requests and not bypass_used and remaining > 0:
+            self._v8_retry_reclaim(selected, normal_failures, ledger, batch)
+        if miss is not None and index.drain is None and not tree.v8_transfers_pending():
+            index.last_no_admit_state = miss
+        return True
 
-    def _v8_audit(self, request):
+    def _v8_audit(self, request, match):
         tree = self.tree_cache
         pool = tree.device.pool
         free = pool.get_num_free_blocks()
         unused = tree.device.free_uncached()
         hot = tree.v8.hot_count(free, unused, pool.num_gpu_blocks - 1)
-        return free, unused, hot, tree.peek_prefix(request, audit=True)
+        if tree._loading:
+            # The physical offer can include unpublished H2D destinations.
+            prefix = tree.peek_prefix(request, cache=True)
+        elif request.num_computed_tokens:
+            limit = max(0, (request.num_tokens - 1) // tree.page_size)
+            prefix = min(limit, request.num_computed_tokens // tree.page_size), 0, False
+        else:
+            device, host = match
+            prefix = len(device), len(host), False
+        return free, unused, hot, prefix
 
-    def _v8_retry_reclaim(self, selected, failures, ledger, batch, tail_offer):
+    def _v8_retry_reclaim(self, selected, failures, ledger, batch):
         tree = self.tree_cache
         index = tree.v8
+        assert not ledger.requests
         for request in failures:
             if len(ledger.requests) + ledger.external_slots >= self.max_num_active_reqs:
                 break
-            offer, _ = self._v8_offer(request, ledger, selected.remaining(self._prefill_step_budget()), bypass=True)
+            match = tree.v8_match(request)
+            offer, _ = self._v8_offer(
+                request, ledger, selected.remaining(self._prefill_step_budget()), bypass=True, match=match
+            )
             if offer is None:
                 continue
             reason, _, _ = self._v8_fit(offer, ledger.pages)
@@ -1100,19 +1193,17 @@ class MoriScheduler(Scheduler):
                 if offer is not None:
                     reason, _, _ = self._v8_fit(offer, ledger.pages)
             if offer is None or reason:
-                if not ledger.requests and not self.deferred_frees and not tree.v8_transfers_pending():
+                if not self.deferred_frees and not tree.v8_transfers_pending():
                     # Repeated feasibility on this owner snapshot exhausted both
                     # protection modes and any independent cold opportunity.
                     self.failed_decodes.add(request.request_id)
                     if self.policy_trace is not None:
                         self.policy_trace.blocked(request, "resource_exhausted")
                 continue
-            if tail_offer is not None and not self._v8_drain_fits(tail_offer, ledger, index.drain, offer):
-                continue
             trace = self.policy_trace
             if trace is not None:
                 age = index.now - index.factors.global_factors.queued[request.request_id].queued_since
-                audit = self._v8_audit(request)
+                audit = self._v8_audit(request, match)
             blocked = self._v8_try(selected, self.waiting, request, offer, ledger, batch)
             if trace is not None:
                 trace.v8_candidate(
@@ -1161,6 +1252,7 @@ class MoriScheduler(Scheduler):
         try:
             if selected.budget and not self.failed_decodes and (self.running or waiting or holding):
                 ledger = _V8Commitments(self, chunked, decode, holding)
+                admissions_skipped = False
                 if index.drain is not None and index.drain.blockers.isdisjoint(ledger.requests):
                     index.drain = None
                 if index.decode_due and index.drain is not None:
@@ -1168,7 +1260,7 @@ class MoriScheduler(Scheduler):
                 if not selected.tokens and not selected.defer_prefills:
                     self._v8_resident(selected, chunked, ledger, batch, prefill=True)
                     if self.pause_state == PauseState.UNPAUSED and (waiting or holding):
-                        self._v8_admissions(selected, waiting, holding, ledger, batch)
+                        admissions_skipped = not self._v8_admissions(selected, waiting, holding, ledger, batch)
                     _, outstanding = self.get_request_counts()
                     self.prefill_capacity_bound = outstanding > len(self.deferred_waiting)
                 if not selected.tokens:
@@ -1181,6 +1273,8 @@ class MoriScheduler(Scheduler):
                         outstanding=ledger.totals(),
                         debt=max(0, ledger.pages - pool.get_num_free_blocks()),
                         tokens=selected.tokens,
+                        drain=index.drain,
+                        admissions_skipped=admissions_skipped,
                     )
                 if self.pause_state == PauseState.UNPAUSED and not selected.defer_prefills:
                     self._v8_exhausted_resident(chunked, decode, selected)
