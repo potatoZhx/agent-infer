@@ -204,8 +204,8 @@ def acting_densities(program: CleanJointV8Program, pooled: EmpiricalHazard, now:
     return program.maturity * rate, -math.expm1(-5 * rate) * saving / max(1, tokens)
 
 
-WAITING_SCORE_AGE_S = 30.0
-WAITING_SCORE_AGE_SLOPE = 0.05
+WAITING_SCORE_AGE_S = 45.0
+WAITING_SCORE_AGE_SLOPE = 0.02
 
 
 def waiting_score(tokens: int, device: int, host: int, maturity: float, wait_s: float) -> float:

@@ -1053,8 +1053,9 @@ class MoriScheduler(Scheduler):
                 elif not is_holding:
                     blocked, deficit, overlap = self._v8_fit(offer, resident)
                     device_pages = len(offer.protection.match[0])
+                    host_pages = len(offer.protection.match[1])
                     if (
-                        blocked == "physical_commitment"
+                        blocked in ("physical_commitment", "reclaim_unavailable")
                         and device_pages > 0
                         and 2 * device_pages * self.block_size >= request.num_tokens
                     ):
@@ -1062,6 +1063,14 @@ class MoriScheduler(Scheduler):
                         bypass = replace(offer, protection=protection)
                         if self._v8_fit(bypass, resident)[0] is None:
                             offer, blocked, mode = bypass, None, "hbm_return_bypass"
+                    elif blocked == "reclaim_unavailable" and (
+                        2 * (device_pages + host_pages) * self.block_size >= request.num_tokens
+                        or len(ledger.requests) <= 1
+                    ):
+                        protection = replace(offer.protection, protect_hot=False, hbm_return=True)
+                        bypass = replace(offer, protection=protection)
+                        if self._v8_fit(bypass, resident)[0] is None:
+                            offer, blocked, mode = bypass, None, "reclaim_relief"
                 if blocked and not bypass_used and aged:
                     bypass, _ = self._v8_offer(request, ledger, limit, bypass=True, match=offer.protection.match)
                     if blocked != "active_slots":
