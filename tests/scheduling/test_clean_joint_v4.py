@@ -29,9 +29,11 @@ from agentinfer.scheduling.clean_joint.core import (
     EmpiricalHazard,
     EmpiricalOutputReserve,
     acting_hold_ttl,
+    build_clean_joint_strategy,
     quadratic_prefill_cost,
 )
-from agentinfer.scheduling.domain import ProgramState
+from agentinfer.scheduling.domain import ProgramRef, ProgramState
+from agentinfer.scheduling.snapshot import SchedulingSnapshot
 from agentinfer.scheduling.strategy import SchedulingStrategy
 from agentinfer.scheduling.transitions import ProgramPlacement
 from tests.helpers.marks import test_marks
@@ -376,6 +378,56 @@ def test_dram_retains_stale_68k_mature_lead_over_recent_15k_subagent(session):
     assert run.state.dram_tokens == 83 * K
 
 
+def test_dram_fallback_evicts_lower_value_ready_entries_once_and_keeps_protected_entries():
+    components = build_clean_joint_strategy()
+    strategy, factors = components.strategy, components.initial_factors
+    state = factors.global_factors
+    candidate, holder, parked = (ProgramRef(name, 1) for name in ("candidate", "holder", "parked"))
+    subagents = [ProgramRef(f"subagent-{index}", 1) for index in range(6)]
+    lead, second, third = (ProgramRef(name, 1) for name in ("lead", "second", "third"))
+    state.drain_holder = holder
+    for ref in reversed([candidate, holder, *subagents]):
+        state.warm[ref] = 15 * K
+        state.ready[ref] = None
+        factors.set_program_factors(ref, CleanJointProgram(tokens=15 * K, turns_observed=int(ref in subagents)))
+    state.warm[parked] = 10 * K
+    factors.set_program_factors(parked, CleanJointProgram(tokens=10 * K, turns_observed=15))
+    state.dram_tokens = sum(state.warm.values())
+    for ref, tokens in ((lead, 70 * K), (second, 29 * K), (third, 40 * K)):
+        state.charge_hbm(ref, tokens)
+        factors.set_program_factors(ref, CleanJointProgram(tokens=tokens, turns_observed=15))
+    snapshot = SchedulingSnapshot(10, "cpu", state.hbm_tokens, (), (), total_dram_kv_tokens=state.dram_tokens)
+
+    plan = strategy._demotions(snapshot, factors, candidate, [lead, second, third], 10)
+
+    assert [(op.program, op.placement) for op in plan] == [
+        (parked, ProgramPlacement.INACTIVE),
+        *((ref, ProgramPlacement.INACTIVE) for ref in subagents[:3]),
+        (lead, ProgramPlacement.ASYNC),
+        *((ref, ProgramPlacement.INACTIVE) for ref in subagents[3:5]),
+        (second, ProgramPlacement.ASYNC),
+        (third, ProgramPlacement.INACTIVE),
+    ]
+
+
+def test_dram_fallback_preserves_higher_value_ready_lead():
+    components = build_clean_joint_strategy()
+    factors = components.initial_factors
+    state = factors.global_factors
+    lead = ProgramRef("lead", 1)
+    victim = ProgramRef("victim", 1)
+    state.warm[lead] = state.dram_tokens = 70 * K
+    state.ready[lead] = None
+    state.charge_hbm(victim, 12 * K)
+    factors.set_program_factors(lead, CleanJointProgram(tokens=70 * K, turns_observed=15))
+    factors.set_program_factors(victim, CleanJointProgram(tokens=12 * K, turns_observed=1))
+    snapshot = SchedulingSnapshot(10, "cpu", state.hbm_tokens, (), (), total_dram_kv_tokens=state.dram_tokens)
+
+    plan = components.strategy._demotions(snapshot, factors, None, [victim], 10)
+
+    assert [(op.program, op.placement) for op in plan] == [(victim, ProgramPlacement.INACTIVE)]
+
+
 @pytest.mark.parametrize(
     ("reasoning", "turns", "expected_hold_s"),
     [
@@ -407,6 +459,52 @@ def test_acting_hold_couples_to_reasoning_concurrency(session, reasoning, turns,
     assert run.ref("lead") in run.state.warm
     assert run.ref("ready") in run.state.active
     assert run.state.active_reasoning == reasoning + 1
+
+
+@pytest.mark.parametrize(
+    ("dram", "reasoning", "hold_fraction"),
+    [
+        ("free", 2, None),
+        ("warm-return", 2, None),
+        ("cold-return", 0, 0),
+        ("cold-return", 1, 0.5),
+        ("cold-return", 2, 1),
+    ],
+)
+def test_acting_hold_accounts_for_candidate_dram_headroom(session, dram, reasoning, hold_fraction):
+    hbm = (48 + 12 * reasoning) * K
+    run = session(hbm, 48 * K)
+    candidate = "parked" if dram == "warm-return" else "new"
+    if dram != "free":
+        run.train("parked", 48 * K, turns=1)
+        run.request("place-parked", hbm)
+        assert run.host.release("place-parked")
+        assert run.state.warm == {run.ref("parked"): 48 * K}
+
+    run.train("lead", 48 * K)
+    for index in range(reasoning):
+        run.request(f"running-{index}", 12 * K)
+    assert run.state.active_reasoning == reasoning
+    queued = run.request(candidate, 48 * K)
+    if hold_fraction != 0:
+        lead = run.program("lead")
+        hold_s = 0.75 if hold_fraction is None else hold_fraction * lead.hold_s
+        assert lead.hold_s > 0.75
+        deadline = lead.acting_since + hold_s
+        run.clock.now = math.nextafter(deadline, 0)
+        run.host.tick()
+        assert run.ref("lead") in run.state.acting
+        assert run.ref(candidate) in run.state.ready
+        run.clock.now = deadline
+        run.host.tick()
+
+    assert run.native[-1].request_id == queued
+    assert run.state.warm == {run.ref("lead"): 48 * K}
+    expected_plan = [("lead", ProgramPlacement.ASYNC), (candidate, ProgramPlacement.INTERACTIVE)]
+    if dram == "cold-return":
+        expected_plan.insert(0, ("parked", ProgramPlacement.INACTIVE))
+    assert run.last_plan() == expected_plan
+    assert run.state.future_oracle_reads == 0
 
 
 def test_low_pressure_path_neither_scans_victims_nor_demotes(session, monkeypatch):
@@ -449,13 +547,13 @@ def test_work_density_ranks_ready_warm_return_before_cold_and_ages_mildly(sessio
 def test_large_holder_marks_young_turn_and_protects_backfill(session):
     run = session(122 * K)
     assert run.host.runtime.strategy.config == CleanJointConfig(
-        large_fraction=0.36, large_wait_s=75.0, starvation_wait_s=150.0, cooldown_s=30.0
+        large_fraction=0.36, large_wait_s=90.0, starvation_wait_s=180.0, cooldown_s=40.0
     )
     run.train("a-mature", 66 * K)
     run.request("a-mature", 66 * K)
     victim = run.request("z-young", 32 * K)
     holder = run.request("holder", 44 * K)
-    run.clock.advance(74.75)
+    run.clock.advance(89.75)
     run.host.tick()
     assert run.state.drain_holders == 0
 
@@ -493,7 +591,7 @@ def test_mature_holder_native_first_step_starts_a_full_cooldown(session):
     run.clock.advance(4)
     holder = run.request("mature", 64 * K)
 
-    run.clock.advance(75)
+    run.clock.advance(90)
     run.host.tick()
     assert run.state.drain_holder == run.ref("mature")
     run.clock.advance(2)
@@ -508,10 +606,10 @@ def test_mature_holder_native_first_step_starts_a_full_cooldown(session):
     run.first_step(holder)
     assert run.state.drain_holder is None
     assert not run.state.holder_dispatched
-    assert run.state.cooldown_until == run.clock() + 30
+    assert run.state.cooldown_until == run.clock() + 40
     assert run.state.drain_holders == 1
 
-    run.clock.advance(29.75)
+    run.clock.advance(39.75)
     run.host.tick()
     assert run.state.drain_holders == 1
     assert not run.state.drain_marked
@@ -529,10 +627,10 @@ def test_starvation_backstop_resumes_holder_by_forcing_acting_demotion(session, 
     victim = run.request("victim", 60 * K)
     run.request("running", 60 * K)
     holder = run.request("holder", holder_k * K)
-    run.clock.advance(75)
+    run.clock.advance(90)
     run.host.tick()
     assert run.state.drain_holders == 0
-    run.clock.advance(74.875)
+    run.clock.advance(89.875)
     run.finish(victim)
     assert run.native[-1].request_id != holder
     assert run.state.drain_holders == 0
@@ -557,7 +655,7 @@ def test_large_drain_uses_expired_acting_victim_and_preserves_fresh_hold(session
     fresh = run.request("fresh", 32 * K)
     holder = run.request("holder", 48 * K)
 
-    run.clock.advance(74.625)
+    run.clock.advance(89.625)
     run.finish(expired)
     run.clock.advance(0.25)
     run.finish(fresh)
@@ -579,7 +677,7 @@ def test_cancelled_holder_clears_outstanding_victim_marks(session):
     run = session(120 * K)
     victim = run.request("victim", 100 * K)
     holder = run.request("holder", 60 * K)
-    run.clock.advance(75)
+    run.clock.advance(90)
     run.host.tick()
     assert run.state.drain_marked == {run.ref("victim")}
 

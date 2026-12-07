@@ -387,12 +387,14 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
             if program.demand_tokens > capacity:
                 continue
             room = state.hbm_room(snapshot)
+            needed = program.demand_tokens - room
             promotion = self._promotion(snapshot, ref)
-            if program.demand_tokens <= room:
+            if needed <= 0:
                 if not self._commit(transitions, state, (promotion,)):
                     return
                 continue
-            selected = self._acting_plan(factors, now, program.demand_tokens - room)
+            dram_headroom = state.dram_room(snapshot) + state.warm.get(ref, 0)
+            selected = self._acting_plan(factors, now, needed, dram_pressured=dram_headroom < needed)
             if selected:
                 plan = self._demotions(snapshot, factors, ref, selected, now)
                 if not self._commit(transitions, state, (*plan, promotion)):
@@ -489,10 +491,11 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
         needed: float,
         *,
         force: bool = False,
+        dram_pressured: bool = False,
     ) -> list[ProgramRef]:
         state = factors.global_factors
         selected = []
-        victims = self.eligible_acting(factors, now, force=force)
+        victims = self.eligible_acting(factors, now, force=force, dram_pressured=dram_pressured)
         for victim in sorted(
             (ref for ref in victims if ref not in state.drain_marked),
             key=lambda ref: self._victim_key(factors, ref, now, dram=False),
@@ -504,7 +507,9 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
         return []
 
     @staticmethod
-    def eligible_acting(factors: CleanJointFactors, now: float, *, force: bool = False) -> list[ProgramRef]:
+    def eligible_acting(
+        factors: CleanJointFactors, now: float, *, force: bool = False, dram_pressured: bool = False
+    ) -> list[ProgramRef]:
         state = factors.global_factors
         reasoning = state.active_reasoning
         if force or reasoning == 0:
@@ -514,8 +519,8 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
             program = factors.for_program(ref)
             hold_s = program.hold_s
             if reasoning == 1:
-                hold_s = min(0.25, 0.1 * hold_s)
-            elif reasoning == 2:
+                hold_s = 0.5 * hold_s if dram_pressured else min(0.25, 0.1 * hold_s)
+            elif reasoning == 2 and not dram_pressured:
                 hold_s = min(0.75, 0.25 * hold_s)
             if now >= program.acting_since + hold_s:
                 victims.append(ref)
@@ -553,22 +558,39 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
         room = state.dram_room(snapshot)
         if candidate is not None:
             room += state.warm.get(candidate, 0)
-        evictable = None
+        non_ready = None
+        protected = {candidate, state.drain_holder}
+        evicted_set: set[ProgramRef] = set()
         reclaimable = 0
         plan = []
         for victim in victims:
             tokens = state.active[victim]
-            if tokens > room and evictable is None:
-                warm = (ref for ref in state.warm if ref not in state.ready)
+            if tokens > room and non_ready is None:
+                warm = (ref for ref in state.warm if ref not in state.ready and ref not in protected)
                 # Pop the lowest retention entry first.
-                evictable = sorted(warm, key=lambda ref: self._victim_key(factors, ref, now, dram=True), reverse=True)
-                reclaimable = sum(state.warm[ref] for ref in evictable)
-            if tokens <= room + reclaimable:
+                non_ready = sorted(warm, key=lambda ref: self._victim_key(factors, ref, now, dram=True), reverse=True)
+                reclaimable = sum(state.warm[ref] for ref in non_ready)
+            ready_evictions = []
+            ready_reclaimable = 0
+            if tokens > room + reclaimable:
+                victim_key = self._victim_key(factors, victim, now, dram=True)
+                ranked = []
+                for ref in state.warm:
+                    if ref in state.ready and ref not in protected and ref not in evicted_set:
+                        key = self._victim_key(factors, ref, now, dram=True)
+                        if key < victim_key:
+                            ranked.append((key, ref))
+                            ready_reclaimable += state.warm[ref]
+                if tokens <= room + reclaimable + ready_reclaimable:
+                    ready_evictions = [ref for _, ref in sorted(ranked, reverse=True)]
+            if tokens <= room + reclaimable + ready_reclaimable:
                 while tokens > room:
-                    evicted = evictable.pop()
+                    evicted = non_ready.pop() if non_ready else ready_evictions.pop()
                     reclaimed = state.warm[evicted]
                     room += reclaimed
-                    reclaimable -= reclaimed
+                    if evicted not in state.ready:
+                        reclaimable -= reclaimed
+                    evicted_set.add(evicted)
                     plan.append(
                         TransitionRequest(
                             TransitionKind.PAUSE, evicted, "clean_joint_dram_evict", placement=ProgramPlacement.INACTIVE
