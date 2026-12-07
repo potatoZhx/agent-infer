@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from agentinfer.scheduling.admission_outcome import AdmissionDisposition, AdmissionOutcome
 from agentinfer.scheduling.clean_joint.config import CleanJointConfig
@@ -18,6 +18,9 @@ from agentinfer.scheduling.factors import StrategyFactors
 from agentinfer.scheduling.snapshot import SchedulingSnapshot
 from agentinfer.scheduling.strategy import SchedulingStrategy
 from agentinfer.scheduling.transitions import ProgramPlacement, TransitionController, TransitionKind, TransitionRequest
+
+if TYPE_CHECKING:
+    from agentinfer.scheduling.clean_joint.v8 import CleanJointV8Components
 
 _DEFAULT_GAP_S = 3.5
 _REFERENCE_PREFIX_TOKENS = 32_768
@@ -560,5 +563,9 @@ class CleanJointComponents:
     initial_factors: CleanJointFactors
 
 
-def build_clean_joint_strategy(config: CleanJointConfig | None = None) -> CleanJointComponents:
+def build_clean_joint_strategy(config: CleanJointConfig | None = None) -> CleanJointComponents | CleanJointV8Components:
+    if config is not None and config.version == "v8":
+        from agentinfer.scheduling.clean_joint.v8 import build_v8_strategy
+
+        return build_v8_strategy(config)
     return CleanJointComponents(CleanJointStrategy(config), StrategyFactors(CleanJointState()))

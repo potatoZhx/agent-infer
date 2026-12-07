@@ -14,6 +14,15 @@ class HiRadixProgramCache:
     def __init__(self, tree: HiRadix):
         self.tree = tree
 
+    def activate_v8(self, ref: ProgramRef) -> None:
+        if self.tree.placement.register(ref) != ref:
+            raise ValueError("stale CleanJoint V8 activation")
+
+    def retire_v8(self, ref: ProgramRef) -> None:
+        self.tree.placement.release(ref)
+        if self.tree.v8 is not None:
+            self.tree.v8.retire(ref)
+
     def admission_tokens(self, request) -> tuple[int, int]:
         """Page-rounded prefix and first-step demand used by the native scheduler."""
         page = self.tree.page_size
@@ -51,13 +60,20 @@ class HiRadixProgramCache:
     def snapshot(self) -> dict:
         """Inspect physical page ownership on demand, outside the scheduling hot path."""
         owners: dict[ProgramRef, dict[str, int]] = {}
-        for page in self.tree.pages.values():
-            ref = page.program
-            if isinstance(ref, ProgramRef):
+        tree = self.tree
+        for page in tree.pages.values():
+            if tree.v8 is not None:
+                bucket = tree.v8.by_node.get(page)
+                refs = [ref for ref in bucket.owners if tree.placement.has_program(ref)] if bucket else []
+                shared = len(refs) > 1
+            else:
+                refs = [page.program] if isinstance(page.program, ProgramRef) else []
+                shared = page.shared
+            for ref in refs:
                 row = owners.setdefault(ref, {"hbm_pages": 0, "dram_pages": 0, "shared_pages": 0})
                 row["hbm_pages"] += len(page.device)
                 row["dram_pages"] += len(page.host)
-                row["shared_pages"] += int(page.shared)
+                row["shared_pages"] += int(shared)
         return {
             "placements": self.tree.placement.placements(),
             "owners": [

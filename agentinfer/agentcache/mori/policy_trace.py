@@ -16,6 +16,38 @@ TRACE_VERSION_ENV = "AGENTINFER_POLICY_TRACE_VERSION"
 TRACE_HEADER = "x-agentinfer-trace-request-id"
 
 
+_V8_CANDIDATE_COLUMNS = (
+    "request",
+    "attempt",
+    "program",
+    "F",
+    "U",
+    "H",
+    "age_s",
+    "reason",
+    "mode",
+    "deficit",
+    "spendable",
+    "commitments",
+    "overlap",
+    "drain",
+    "blockers",
+    "device_match_pages",
+    "host_match_pages",
+    "blocked_copy",
+    "hbm_hit_tokens",
+    "dram_hit_tokens",
+    "tokens",
+    "horizon",
+    "horizon_capped",
+    "repins",
+    "destinations",
+    "issue",
+    "watermark",
+    "async_reserve",
+)
+
+
 def program_key(ref):
     return [ref.program_id, ref.generation] if ref is not None else None
 
@@ -26,8 +58,8 @@ class PolicyTrace:
     @classmethod
     def from_environment(cls, strategy):
         path = environ.get(TRACE_ENV)
-        if path and strategy in {"mori", "clean_joint"}:
-            return cls(path, strategy, extended=environ.get(TRACE_VERSION_ENV) == "2")
+        if path and strategy in {"mori", "clean_joint", "clean_joint_v8"}:
+            return cls(path, strategy, extended=strategy == "clean_joint_v8" or environ.get(TRACE_VERSION_ENV) == "2")
         return None
 
     def __init__(self, path, strategy, *, extended=True):
@@ -47,10 +79,19 @@ class PolicyTrace:
         self.page_bytes = None
         self.owner = None
         self.dma_timer = None
-        self.emit("start", schema=2 if extended else 1, strategy=strategy, wall_time_ns=time_ns())
+        if strategy == "clean_joint_v8":
+            self.v8_candidates = []
+        self.emit(
+            "start",
+            schema=3 if strategy == "clean_joint_v8" else 2 if extended else 1,
+            strategy=strategy,
+            wall_time_ns=time_ns(),
+        )
 
     def emit(self, event, **fields):
         self.sequence += 1
+        if self.strategy == "clean_joint_v8":
+            fields.setdefault("schema", 3)
         self.stream.write(
             dumps({"seq": self.sequence, "t_ns": monotonic_ns(), "event": event, **fields}, separators=(",", ":"))
             + "\n"
@@ -192,7 +233,93 @@ class PolicyTrace:
             "host_match_tokens": len(host) * page,
         }
 
+    def native_enqueue(self, request, queued_at, ref):
+        attempt = getattr(request, "_mori_trace_attempt", request.request_id)
+        self.emit(
+            "native_enqueue",
+            attempt=attempt,
+            request=request.request_id,
+            program=program_key(ref),
+            client_request_id=self.client_ids.get(attempt),
+            queued_ns=int(queued_at * 1e9),
+        )
+
+    def v8_candidate(self, request, age, mode, blocked, offer, audit, deficit, overlap, commitments, drain):
+        ref = getattr(request, "_mori_program_ref", None)
+        attempt = getattr(request, "_mori_trace_attempt", request.request_id)
+        free, unused, hot, (device, host, copying) = audit
+        hits = getattr(request, "_mori_trace_hits", (0, 0)) if blocked is None else (0, 0)
+        if blocked is not None:
+            self.blocked(request, blocked)
+        self.v8_candidates.append(
+            (
+                request.request_id,
+                attempt,
+                program_key(ref),
+                free,
+                unused,
+                hot,
+                age,
+                blocked,
+                mode,
+                deficit,
+                None if deficit is None else max(0, -deficit),
+                commitments,
+                overlap,
+                drain.child if drain is not None else None,
+                sorted(drain.blockers) if drain is not None else (),
+                device,
+                host,
+                copying,
+                *hits,
+                offer.tokens if blocked is None else 0,
+                offer.horizon if offer else None,
+                bool(offer and offer.capped),
+                offer.repins if offer else None,
+                offer.host_pages if offer else None,
+                offer.issue if offer else None,
+                offer.watermark if offer else None,
+                offer.reserve if offer else None,
+            )
+        )
+
+    def v8_step(self, *, free, unused, hot, outstanding, debt, tokens):
+        self.emit(
+            "v8_step",
+            F=free,
+            U=unused,
+            H=hot,
+            outstanding=outstanding,
+            debt=debt,
+            tokens=tokens,
+            candidate_columns=_V8_CANDIDATE_COLUMNS if self.v8_candidates else None,
+            candidates=self.v8_candidates,
+        )
+        self.v8_candidates.clear()
+
+    def _observe_v8(self, admission, boundary):
+        state = admission.v8_factors.global_factors
+        fields = {}
+        if self.owner is not None:
+            tree = self.owner.tree_cache
+            pool = tree.device.pool
+            free = pool.get_num_free_blocks()
+            unused = tree.device.free_uncached()
+            fields = {"F": free, "U": unused, "H": tree.v8.hot_count(free, unused, pool.num_gpu_blocks - 1)}
+        self.emit(
+            "snapshot",
+            boundary=boundary,
+            queued_children=len(state.queued),
+            hbm_room=None,
+            h2=None,
+            future_oracle_reads=state.future_oracle_reads,
+            **fields,
+        )
+
     def observe(self, admission, boundary, snapshot=None):
+        if self.strategy == "clean_joint_v8":
+            self._observe_v8(admission, boundary)
+            return
         runtime = admission.runtime
         snapshot = runtime._snapshot() if snapshot is None else snapshot
         if self.strategy == "clean_joint":
@@ -528,7 +655,7 @@ class PolicyTrace:
             "gpu_inflight": len(self.forward),
             "native": self._pool(),
         }
-        if self.strategy == "clean_joint":
+        if self.strategy in {"clean_joint", "clean_joint_v8"}:
             row["future_oracle_reads"] = admission.runtime.strategy_factors.global_factors.future_oracle_reads
         self.emit("summary", **row)
         self.stream.flush()

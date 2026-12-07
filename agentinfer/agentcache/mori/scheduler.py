@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from time import monotonic
 
 from vllm.logger import init_logger
@@ -19,7 +19,7 @@ from vllm.v1.request import Request, RequestStatus
 
 from agentinfer.agentcache.mori.connector import MoriCPUOffloadConnector
 from agentinfer.agentcache.mori.decision_trace import DecisionTrace
-from agentinfer.agentcache.mori.hiradix import LOAD_BACK_THRESHOLD, HiRadix
+from agentinfer.agentcache.mori.hiradix import LOAD_BACK_THRESHOLD, HiRadix, V8Protection
 from agentinfer.agentcache.mori.kv_cache_manager import MoriKVCacheManager
 from agentinfer.agentcache.mori.programs import request_program
 from agentinfer.agentcache.mori.schedule_batch import ScheduleBatch
@@ -27,6 +27,13 @@ from agentinfer.agentcache.mori.vllm_compat import (
     install_mori_inline_eviction_writeback,
     install_mori_request_preprocessing,
     mori_gpu_constructors,
+)
+from agentinfer.scheduling.clean_joint.v8 import (
+    DrainWitness,
+    horizon_pages,
+    page_deficit,
+    tail_preference,
+    waiting_score,
 )
 
 logger = init_logger("vllm.agentinfer.mori.scheduler")
@@ -60,6 +67,107 @@ class PrefillBatch:
     def add_extend(self, request: Request, tokens: int) -> None:
         self.token_caps[request.request_id] = tokens
         self.tokens += tokens
+
+
+@dataclass(slots=True)
+class _V8Offer:
+    request: Request
+    protection: V8Protection
+    horizon: int
+    demand: int
+    issue: int
+    host_pages: int
+    repins: int
+    tokens: int
+    watermark: int
+    reserve: int
+    capped: bool
+
+
+class _V8Commitments:
+    """Claims remaining after the allocations already present in native tables."""
+
+    def __init__(self, scheduler, chunked, decode, holding):
+        self.owner = scheduler
+        self.manager = scheduler.kv_cache_manager
+        self.groups = {}
+        self.requests = {}
+        self.outstanding = {}
+        self.pages = 0
+        for group, requests in (
+            ("chunked", chunked),
+            ("decode", decode),
+            ("holding", holding),
+            ("holding", scheduler._inflight_prefills),
+        ):
+            for request in requests:
+                rid = request.request_id
+                if rid not in self.requests and not request.is_finished():
+                    self.groups[rid] = group
+                    self.update(request)
+
+        self.external_slots = max(
+            0,
+            scheduler.num_waiting_for_streaming_input
+            - sum(request.status == RequestStatus.WAITING_FOR_STREAMING_REQ for request in self.requests.values()),
+        )
+
+    def horizon(self, request, frontier, lookahead, *, solo=False):
+        owner = self.owner
+        tree = owner.tree_cache
+        capacity = tree.device.pool.num_gpu_blocks - 1
+        pages = horizon_pages(
+            request.num_tokens,
+            prefill_output_reserve(request),
+            frontier,
+            lookahead,
+            owner.max_model_len,
+            owner.block_size,
+        )
+        capped = (
+            (solo or request.request_id in tree.v8.capped)
+            and pages > capacity
+            and max(frontier + lookahead, request.num_tokens) <= capacity * owner.block_size
+        )
+        return (capacity if capped else pages), capped
+
+    def update(self, request, scheduled=0, group=None):
+        owner = self.owner
+        rid = request.request_id
+        if group is not None:
+            self.groups[rid] = group
+        self.requests[rid] = request
+        frontier = request.num_computed_tokens + scheduled
+        if (
+            not scheduled
+            and request.status == RequestStatus.RUNNING
+            and owner.current_step >= request.next_decode_eligible_step
+        ):
+            frontier += (
+                max(
+                    0,
+                    min(
+                        owner._prefill_step_budget(),
+                        request.num_tokens + request.num_output_placeholders - frontier,
+                        owner.max_model_len - frontier - owner.num_sampled_tokens_per_step,
+                    ),
+                )
+                if not request.num_output_placeholders
+                or (frontier + 2 - request.num_output_placeholders < request.num_prompt_tokens + request.max_tokens)
+                else 0
+            )
+        horizon, _ = self.horizon(request, frontier, owner.num_lookahead_tokens)
+        outstanding = max(0, horizon - self.manager.v8_attached(rid))
+        if not owner.dense_kv:
+            outstanding = max(outstanding, self.manager.v8_count(request, horizon * owner.block_size, 0))
+        self.pages += outstanding - self.outstanding.get(rid, 0)
+        self.outstanding[rid] = outstanding
+
+    def totals(self):
+        totals = dict.fromkeys(("chunked", "decode", "holding"), 0)
+        for rid, pages in self.outstanding.items():
+            totals[self.groups[rid]] += pages
+        return totals
 
 
 class MoriScheduler(Scheduler):
@@ -488,6 +596,8 @@ class MoriScheduler(Scheduler):
         if (trace := self.policy_trace) is not None:
             trace.preemption(request)
         super()._preempt_request(request, timestamp, drop_stale_output=drop_stale_output)
+        if (index := self.tree_cache.v8) is not None:
+            index.factors.global_factors.enqueue(request.request_id, timestamp, request_program(request))
 
     def _finish_failed_decodes(self, outputs) -> None:
         if not self.failed_decodes:
@@ -518,6 +628,571 @@ class MoriScheduler(Scheduler):
         else:
             waiting, holding, ranked = [], [], []
         return self._prefer_prefill(chunked, decode, waiting, holding, ranked)
+
+    def _v8_ready(self, request):
+        if not self._ready(request) or request.num_stale_output_tokens and not request.drop_stale_output:
+            return False
+        if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+            if isinstance(request.structured_output_request.grammar, Exception):
+                self.grammar_compile_error_reqs.add(request.request_id)
+                return False
+        return True
+
+    def _v8_order(self, ready, now):
+        tree = self.tree_cache
+        index = tree.v8
+        state = index.factors.global_factors
+        if len(ready) <= 1:
+            return ready
+        queued = state.queued
+        if len(ready) > _ACTIVE_LPM_LIMIT:
+            present = {request.request_id: request for request in ready}
+            aged = []
+            for rid, age in queued.items():
+                if now - age.queued_since < index.config.swap_wait_s:
+                    break
+                if rid in present:
+                    aged.append(present.pop(rid))
+            return aged + list(present.values())
+
+        capacity = (tree.device.pool.num_gpu_blocks - 1) * tree.page_size
+
+        def priority(request):
+            age = queued[request.request_id]
+            wait = now - age.queued_since
+            tier = tail_preference(
+                index.config,
+                wait,
+                request.num_tokens + prefill_output_reserve(request),
+                capacity,
+            )
+            if tier < 2:
+                return tier, 0.0, *age.order
+            device, host, blocked = tree.peek_prefix(request, cache=True)
+            program = index.factors.for_program(age.program)
+            if blocked or host * tree.page_size < LOAD_BACK_THRESHOLD or host > tree.device.pool.get_num_free_blocks():
+                host = 0
+            score = waiting_score(
+                request.num_tokens,
+                device * tree.page_size,
+                host * tree.page_size,
+                program.maturity if program is not None else 1.0,
+                wait,
+            )
+            return tier, -score, *age.order
+
+        return sorted(ready, key=priority)
+
+    def _v8_offer(self, request, ledger, limit, *, bypass=False, cold=False, match=None):
+        tree = self.tree_cache
+        manager = ledger.manager
+        if request.num_tokens + self.num_sampled_tokens_per_step > self.max_model_len:
+            return None, "native_prompt_limit"
+        if match is None:
+            match = tree.v8_match(request)
+        device, host = match
+        if tree.waits_for_load(device, host):
+            return None, "inflight_copy"
+        if cold or len(host) * tree.page_size < LOAD_BACK_THRESHOLD:
+            host = []
+        external = len(host) * self.block_size
+        local = len(device) * self.block_size
+        computed = request.num_computed_tokens + local + external
+        asynchronous = bool(external and not manager.mori_batch_loads)
+        remaining = request.num_tokens - computed
+        scheduled = (
+            0
+            if asynchronous
+            else min(remaining, limit, self.max_model_len - computed - self.num_sampled_tokens_per_step)
+        )
+        if not asynchronous and (
+            scheduled <= 0 or not self.scheduler_config.enable_chunked_prefill and scheduled < remaining
+        ):
+            return None, "scheduler_budget"
+        repins = frozenset(block.block_id for block in device if not block.ref_cnt and not block.is_null)
+        context = V8Protection(repins, frozenset(block.block_id for block in host), not bypass, request, (device, host))
+        lookahead = 0 if asynchronous else self.num_lookahead_tokens
+        frontier = computed + scheduled
+        horizon, capped = ledger.horizon(request, frontier, lookahead, solo=not ledger.requests)
+        issue = manager.v8_count(request, frontier, lookahead, local, external, device)
+        if self.dense_kv:
+            attached = manager.v8_attached(request.request_id)
+            geometric = max(
+                0, cdiv(min(frontier + lookahead, self.max_model_len), self.block_size) - attached - len(device)
+            )
+            extra = max(0, issue - len(repins) - geometric)
+            demand = max(0, horizon - attached - len(device) - len(host)) + len(host) + extra
+        else:
+            demand = manager.v8_count(request, horizon * self.block_size, 0, local, external, device) - len(repins)
+        watermark = manager.watermark_blocks if self.running else 0
+        reserve = self._inflight_prefill_reserved_blocks() if asynchronous else 0
+        offer = _V8Offer(
+            request, context, horizon, demand, issue, len(host), len(repins), scheduled, watermark, reserve, capped
+        )
+        return offer, None
+
+    def _v8_fit(self, offer, resident, *, released=frozenset(), guaranteed_private=0):
+        tree = self.tree_cache
+        context = offer.protection
+        pool = tree.device.pool
+        free = pool.get_num_free_blocks() + len(released) + guaranteed_private
+        unused = tree.device.free_uncached() + guaranteed_private
+        hot = overlap = 0
+        if context.protect_hot and tree.v8.scale:
+            hot = tree.v8.hot_count(pool.get_num_free_blocks(), tree.device.free_uncached(), pool.num_gpu_blocks - 1)
+            overlap = (
+                sum(
+                    (page := tree.device.by_id.get(block_id)) is not None and tree.v8.is_hot(page)
+                    for block_id in context.device
+                )
+                if hot
+                else 0
+            )
+        deficit = page_deficit(free, resident + offer.demand, offer.repins, hot, overlap, offer.watermark)
+        if deficit > 0:
+            return "physical_commitment", deficit, overlap
+        if offer.issue + offer.watermark + offer.reserve > free:
+            return "native_issue_capacity", deficit, overlap
+        device, host = context.match
+        full = offer.request.num_tokens
+        frontier = offer.request.num_computed_tokens + offer.tokens + (len(device) + len(host)) * self.block_size
+        if self.scheduler_reserve_full_isl and frontier < full:
+            count = self.kv_cache_manager.v8_count(
+                offer.request,
+                min(full, self.max_model_len),
+                0,
+                len(device) * self.block_size,
+                len(host) * self.block_size,
+                device,
+                admission=True,
+            )
+            if count + offer.watermark > free:
+                return "native_full_isl", deficit, overlap
+        shortage = resident + offer.demand + offer.watermark - unused
+        if shortage > 0 and tree.plan_v8(shortage, context, released_pins=released) is None:
+            return "reclaim_unavailable", deficit, overlap
+        return None, deficit, overlap
+
+    def _v8_prepare_prefill(self, offer):
+        tree = self.tree_cache
+        context = offer.protection
+        for block_id in context.host:
+            tree.host.by_id[block_id].load_epoch = tree.epoch
+        needed = offer.issue - offer.repins
+        shortage = needed - tree.device.free_uncached()
+        if shortage > 0 and (tree.stage_v8(shortage, context) != () or needed > tree.device.free_uncached()):
+            return False
+        device, host = context.match
+        if device and not host and not tree._loading:
+            tree.remember_hbm_match(offer.request, device)
+        return True
+
+    def _v8_resident(self, selected, requests, ledger, batch, *, prefill):
+        tree = self.tree_cache
+        if not requests:
+            return
+        outstanding = ledger.pages
+        pool = tree.device.pool
+        free = pool.get_num_free_blocks()
+        unused = tree.device.free_uncached()
+        hot = tree.v8.hot_count(free, unused, pool.num_gpu_blocks - 1)
+        tree.v8.protection = V8Protection(protect_hot=outstanding + hot <= free)
+        try:
+            limit = selected.remaining(self._prefill_step_budget())
+            if prefill:
+                limit = min(limit, self.max_prefill_tokens)
+            selected.running(requests, limit, pad_pages=prefill)
+            if not selected.tokens and hot and tree.v8.protection.protect_hot and not tree.evictions_pending():
+                tree.v8.protection = V8Protection(protect_hot=False)
+                selected.running(requests, limit, pad_pages=prefill)
+        finally:
+            tree.v8.protection = None
+        for request in requests:
+            if (tokens := selected.tokens.get(request.request_id)) is not None:
+                ledger.update(request, tokens)
+                if prefill:
+                    batch.add_extend(request, tokens)
+
+    def _v8_project_release(self, ledger, blockers, protected):
+        tree = self.tree_cache
+        (manager,) = ledger.manager.coordinator.single_type_managers
+        counts = {}
+        for rid in blockers:
+            for block in manager.req_to_blocks.get(rid, ()):
+                if not block.is_null and block.block_id not in protected:
+                    counts[block.block_id] = counts.get(block.block_id, 0) + 1
+        pool = tree.device.pool
+        return frozenset(
+            block_id
+            for block_id, references in counts.items()
+            if pool.blocks[block_id].ref_cnt == references and block_id not in pool._reuse_watchers
+        )
+
+    def _v8_drain_fits(self, tail, ledger, witness, younger=None):
+        tree = self.tree_cache
+        survivors = ledger.requests.keys() - witness.blockers
+        slots = len(survivors) + ledger.external_slots + (1 if younger else 0)
+        if slots >= self.max_num_active_reqs:
+            return False
+        protected = tail.protection.device
+        resident = sum(ledger.outstanding[rid] for rid in survivors)
+        tail = replace(tail, watermark=ledger.manager.watermark_blocks if survivors or younger else 0)
+        if tail.reserve:
+            tail = replace(
+                tail,
+                reserve=sum(
+                    self._request_remaining_blocks(request)
+                    for request in self._inflight_prefills
+                    if request.request_id in survivors
+                ),
+            )
+        if younger is not None:
+            # Each proposal is fully charged until its native commit.
+            resident += younger.demand + younger.repins
+            protected |= younger.protection.device
+            tail = replace(
+                tail,
+                protection=replace(
+                    tail.protection, device=protected, host=tail.protection.host | younger.protection.host
+                ),
+            )
+        released = self._v8_project_release(ledger, witness.blockers, protected)
+        # Unpublished positions can become cached before retirement. Certify
+        # backing for them too, using only currently unused host capacity.
+        private = frozenset(block_id for block_id in released if block_id not in tree.device.by_id)
+        bound = released - private
+        # Unpublished positions may all get hashes before retirement. The
+        # smallest witness uses only currently unused host destinations.
+        usable_private = min(len(private), tree.host.free_uncached())
+        if resident + tail.demand + tail.watermark > tree.device.free_uncached() + usable_private:
+            usable_private = 0
+        reason, _, _ = self._v8_fit(tail, resident, released=bound, guaranteed_private=usable_private)
+        return reason is None
+
+    def _v8_try(self, selected, queue, request, offer, ledger, batch, *, holding=False):
+        tree = self.tree_cache
+        index = tree.v8
+        context = offer.protection
+        index.protection = context
+        try:
+            if not self._v8_prepare_prefill(offer):
+                return "pending_writeback" if tree.evictions_pending() else "reclaim_unavailable"
+            if not self._handle_blocked_waiting_request(request):
+                return "inflight_copy"
+            accepted = selected._admit(queue, request, offer.tokens)
+        finally:
+            index.protection = None
+            tree.release_unused_hits()
+        if accepted is None:
+            return "allocator"
+        if accepted == 0 and request not in self._inflight_prefills:
+            return "inflight_copy"
+        if offer.capped:
+            index.capped.add(request.request_id)
+        group = (
+            "holding"
+            if not accepted
+            else "chunked"
+            if request.num_computed_tokens + accepted < request.num_tokens
+            else "decode"
+        )
+        ledger.update(request, accepted, group)
+        (batch.holding if holding else batch.waiting).append(request)
+        batch.add_extend(request, accepted)
+        if index.drain is not None and index.drain.child == request.request_id:
+            index.drain = None
+        if index.drain_cohort is not None and index.drain_cohort.child == request.request_id:
+            index.drain_cohort = None
+        return None
+
+    def _v8_admissions(self, selected, waiting, holding, ledger, batch):
+        tree = self.tree_cache
+        index = tree.v8
+        state = index.factors.global_factors
+        now = index.now
+        ready = [request for request in waiting if self._v8_ready(request)]
+        ready_holding = [request for request in holding if self._v8_ready(request)]
+        for request in (*ready, *ready_holding):
+            rid = request.request_id
+            if rid not in state.queued:
+                state.enqueue(rid, now, request_program(request))
+        ranked = self._v8_order(ready, now)
+        oldest = None
+        if ranked and now - state.queued[ranked[0].request_id].queued_since >= index.config.swap_wait_s:
+            oldest = ranked[0]
+        if index.drain_cohort is not None:
+            if oldest is None or index.drain_cohort.child != oldest.request_id:
+                index.drain = index.drain_cohort = None
+            else:
+                index.drain_cohort = index.drain_cohort.retire(set(ledger.requests))
+                if index.drain is not None:
+                    index.drain = index.drain_cohort
+        active_loras = set()
+        if self.lora_config is not None:
+            active_loras = {
+                request.lora_request.lora_int_id for request in ledger.requests.values() if request.lora_request
+            }
+        tail_offer = None
+        bypass_used = False
+        normal_failures = []
+        remaining = selected.remaining(self._prefill_step_budget())
+        input_room = self.max_prefill_tokens - sum(
+            round_up(tokens, self.block_size) for tokens in batch.token_caps.values()
+        )
+        chunking = self.scheduler_config.enable_chunked_prefill
+        trace = self.policy_trace
+        for request in (*ready_holding, *ranked):
+            rid = request.request_id
+            is_holding = rid in ledger.requests
+            age = now - state.queued[rid].queued_since
+            aged = not is_holding and age >= index.config.swap_wait_s
+            lora = request.lora_request
+            if (
+                self.lora_config is not None
+                and lora is not None
+                and (len(active_loras) >= self.lora_config.max_loras and lora.lora_int_id not in active_loras)
+            ):
+                if request is oldest:
+                    index.drain = None
+                continue
+            slots = len(ledger.requests) + ledger.external_slots
+            limit = remaining
+            if batch.tokens:
+                limit = min(limit, input_room)
+                if chunking:
+                    limit = limit // self.block_size * self.block_size
+            if limit <= 0:
+                break
+            if slots >= self.max_num_active_reqs and not is_holding and request is not oldest:
+                break
+            audit = self._v8_audit(request) if trace is not None else None
+            offer, blocked = self._v8_offer(request, ledger, limit, bypass=is_holding)
+            overlap = 0
+            deficit = None
+            resident = ledger.pages - ledger.outstanding.get(rid, 0)
+            mode = "normal"
+            if offer is not None:
+                if slots >= self.max_num_active_reqs and not is_holding:
+                    blocked = "active_slots"
+                elif not is_holding:
+                    blocked, deficit, overlap = self._v8_fit(offer, resident)
+                if blocked and not bypass_used and aged:
+                    bypass, _ = self._v8_offer(request, ledger, limit, bypass=True, match=offer.protection.match)
+                    if blocked != "active_slots":
+                        blocked, _, _ = self._v8_fit(bypass, resident)
+                    offer = bypass
+                    mode = "aged_bypass"
+                if blocked in ("reclaim_unavailable", "native_issue_capacity") and offer.host_pages:
+                    cold, cold_reason = self._v8_offer(
+                        request,
+                        ledger,
+                        limit,
+                        bypass=not offer.protection.protect_hot,
+                        cold=True,
+                        match=offer.protection.match,
+                    )
+                    if cold is not None:
+                        cold_reason, _, _ = self._v8_fit(cold, resident)
+                    if cold_reason is None:
+                        offer, blocked = cold, None
+                if request is oldest:
+                    if blocked in {
+                        "physical_commitment",
+                        "native_issue_capacity",
+                        "native_full_isl",
+                        "reclaim_unavailable",
+                        "active_slots",
+                    }:
+                        witness = index.drain_cohort or DrainWitness(
+                            rid,
+                            frozenset(
+                                blocker
+                                for blocker, row in ledger.requests.items()
+                                if row.status != RequestStatus.WAITING_FOR_STREAMING_REQ
+                            ),
+                        )
+                        if witness.blockers and witness.child == rid and self._v8_drain_fits(offer, ledger, witness):
+                            index.drain_cohort = index.drain = witness
+                            tail_offer = offer
+                        else:
+                            index.drain = None
+                    else:
+                        index.drain = None
+                if blocked is None and tail_offer is not None and not is_holding and request is not oldest:
+                    if not self._v8_drain_fits(tail_offer, ledger, index.drain, offer):
+                        blocked = "tail_drain"
+                if blocked is None:
+                    if mode == "aged_bypass" and offer.issue - offer.repins > tree.device.free_uncached():
+                        bypass_used = True
+                    if (
+                        mode == "normal"
+                        and not is_holding
+                        and tail_preference(
+                            index.config,
+                            age,
+                            request.num_tokens + prefill_output_reserve(request),
+                            (tree.device.pool.num_gpu_blocks - 1) * self.block_size,
+                        )
+                        == 1
+                    ):
+                        mode = "large_direct_fit"
+                    blocked = self._v8_try(
+                        selected,
+                        self.kv_holding_waiting if is_holding else self.waiting,
+                        request,
+                        offer,
+                        ledger,
+                        batch,
+                        holding=is_holding,
+                    )
+                    if blocked is None:
+                        remaining -= offer.tokens
+                        input_room -= round_up(offer.tokens, self.block_size)
+                        if lora is not None:
+                            active_loras.add(lora.lora_int_id)
+                if blocked in {
+                    "physical_commitment",
+                    "reclaim_unavailable",
+                    "native_issue_capacity",
+                    "native_full_isl",
+                }:
+                    normal_failures.append(request)
+            else:
+                if request is oldest:
+                    index.drain = None
+                if blocked == "native_prompt_limit":
+                    self.failed_decodes.add(rid)
+            if trace is not None:
+                trace.v8_candidate(
+                    request, age, mode, blocked, offer, audit, deficit, overlap, ledger.pages, index.drain
+                )
+
+        if not batch.waiting and not bypass_used and selected.remaining(self._prefill_step_budget()) > 0:
+            self._v8_retry_reclaim(selected, normal_failures, ledger, batch, tail_offer)
+
+    def _v8_audit(self, request):
+        tree = self.tree_cache
+        pool = tree.device.pool
+        free = pool.get_num_free_blocks()
+        unused = tree.device.free_uncached()
+        hot = tree.v8.hot_count(free, unused, pool.num_gpu_blocks - 1)
+        return free, unused, hot, tree.peek_prefix(request, audit=True)
+
+    def _v8_retry_reclaim(self, selected, failures, ledger, batch, tail_offer):
+        tree = self.tree_cache
+        index = tree.v8
+        for request in failures:
+            if len(ledger.requests) + ledger.external_slots >= self.max_num_active_reqs:
+                break
+            offer, _ = self._v8_offer(request, ledger, selected.remaining(self._prefill_step_budget()), bypass=True)
+            if offer is None:
+                continue
+            reason, _, _ = self._v8_fit(offer, ledger.pages)
+            if reason and offer.host_pages:
+                offer, _ = self._v8_offer(
+                    request,
+                    ledger,
+                    selected.remaining(self._prefill_step_budget()),
+                    bypass=True,
+                    cold=True,
+                    match=offer.protection.match,
+                )
+                if offer is not None:
+                    reason, _, _ = self._v8_fit(offer, ledger.pages)
+            if offer is None or reason:
+                if not ledger.requests and not self.deferred_frees and not tree.v8_transfers_pending():
+                    # Repeated feasibility on this owner snapshot exhausted both
+                    # protection modes and any independent cold opportunity.
+                    self.failed_decodes.add(request.request_id)
+                    if self.policy_trace is not None:
+                        self.policy_trace.blocked(request, "resource_exhausted")
+                continue
+            if tail_offer is not None and not self._v8_drain_fits(tail_offer, ledger, index.drain, offer):
+                continue
+            trace = self.policy_trace
+            if trace is not None:
+                age = index.now - index.factors.global_factors.queued[request.request_id].queued_since
+                audit = self._v8_audit(request)
+            blocked = self._v8_try(selected, self.waiting, request, offer, ledger, batch)
+            if trace is not None:
+                trace.v8_candidate(
+                    request, age, "no_normal_fit", blocked, offer, audit, None, 0, ledger.pages, index.drain
+                )
+            break
+
+    def _v8_exhausted_resident(self, chunked, decode, selected):
+        tree = self.tree_cache
+        if (
+            selected.tokens
+            or self.deferred_frees
+            or tree.v8_transfers_pending()
+            or any(request.num_in_flight_tokens for request in self.running)
+        ):
+            return
+        # Give the native allocator an opportunity first. Only issue a
+        # terminal result for an executable resident with no legal next page.
+        for request in self._decode_requests([*chunked, *decode]):
+            if request.request_id in self.failed_decodes:
+                continue
+            issue = self.kv_cache_manager.v8_count(request, request.num_computed_tokens + 1, self.num_lookahead_tokens)
+            shortage = issue - tree.device.free_uncached()
+            if shortage > 0 and tree.plan_v8(shortage, V8Protection(protect_hot=False)) is None:
+                self.failed_decodes.add(request.request_id)
+                if self.policy_trace is not None:
+                    self.policy_trace.blocked(request, "resident_resource_exhausted")
+                break
+
+    def _schedule_v8(self, chunked, decode, waiting, holding, throttle_prefills):
+        tree = self.tree_cache
+        index = tree.v8
+        selected = ScheduleBatch(self, throttle_prefills)
+        batch = PrefillBatch()
+        running_refs = set()
+        for request in self.running:
+            ref = request_program(request)
+            program = index.factors.for_program(ref)
+            if program is not None and program.acting_since is None and not request.is_finished():
+                running_refs.add(ref)
+        index.begin(selected.timestamp, running_refs)
+        pool = tree.device.pool
+        free, unused = pool.get_num_free_blocks(), tree.device.free_uncached()
+        hot = index.hot_count(free, unused, pool.num_gpu_blocks - 1)
+        tree.native_schedule_active = True
+        try:
+            if selected.budget and not self.failed_decodes and (self.running or waiting or holding):
+                ledger = _V8Commitments(self, chunked, decode, holding)
+                if index.drain is not None and index.drain.blockers.isdisjoint(ledger.requests):
+                    index.drain = None
+                if index.decode_due and index.drain is not None:
+                    self._v8_resident(selected, decode, ledger, batch, prefill=False)
+                if not selected.tokens and not selected.defer_prefills:
+                    self._v8_resident(selected, chunked, ledger, batch, prefill=True)
+                    if self.pause_state == PauseState.UNPAUSED and (waiting or holding):
+                        self._v8_admissions(selected, waiting, holding, ledger, batch)
+                    _, outstanding = self.get_request_counts()
+                    self.prefill_capacity_bound = outstanding > len(self.deferred_waiting)
+                if not selected.tokens:
+                    self._v8_resident(selected, decode, ledger, batch, prefill=False)
+                if self.policy_trace is not None:
+                    self.policy_trace.v8_step(
+                        free=free,
+                        unused=unused,
+                        hot=hot,
+                        outstanding=ledger.totals(),
+                        debt=max(0, ledger.pages - pool.get_num_free_blocks()),
+                        tokens=selected.tokens,
+                    )
+                if self.pause_state == PauseState.UNPAUSED and not selected.defer_prefills:
+                    self._v8_exhausted_resident(chunked, decode, selected)
+                if selected.tokens:
+                    index.decode_due = bool(batch.tokens) and not any(
+                        request.request_id in selected.tokens for request in decode
+                    )
+            return selected.finish(), batch
+        finally:
+            index.protection = None
+            tree.finish_native_schedule()
+            tree.release_unused_hits()
 
     def _schedule_batch(self, chunked, decode, waiting, holding, throttle_prefills):
         tree = self.tree_cache
@@ -594,7 +1269,12 @@ class MoriScheduler(Scheduler):
                 if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                     self._handle_blocked_waiting_request(request)
             tree.drain_exclusive_loads()
-        output, batch = self._schedule_batch(chunked, decode, waiting, holding, throttle_prefills)
+            if tree.v8 is not None:
+                waiting, holding = list(self.waiting), list(self.kv_holding_waiting)
+        if tree.v8 is not None:
+            output, batch = self._schedule_v8(chunked, decode, waiting, holding, throttle_prefills)
+        else:
+            output, batch = self._schedule_batch(chunked, decode, waiting, holding, throttle_prefills)
         if self._rebind_confirmed_pages:
             updates = self.kv_cache_manager.take_hiradix_block_table_updates(output.num_scheduled_tokens)
             if updates:
@@ -614,7 +1294,7 @@ class MoriScheduler(Scheduler):
         )
         if output.preempted_req_ids or prefill_refreshes_running:
             self._full_prefill_running = None
-        elif batch.full and self.running and not tree.evictions_pending():
+        elif tree.v8 is None and batch.full and self.running and not tree.evictions_pending():
             self._full_prefill_running = set(self.running)
         has_forward = bool(output.num_scheduled_tokens)
         if self.failed_decodes:

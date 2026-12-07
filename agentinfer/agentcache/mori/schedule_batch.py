@@ -6,11 +6,14 @@
 from collections.abc import Iterable
 from time import monotonic
 
+from vllm.utils.math_utils import round_up
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import KVConnectorBlockState, NewRequestData, SchedulerOutput
 from vllm.v1.engine import EngineCoreEventType
 from vllm.v1.request import Request, RequestStatus
+
+from agentinfer.agentcache.mori.programs import request_program
 
 
 class ScheduleBatch:
@@ -45,6 +48,7 @@ class ScheduleBatch:
         *,
         token_caps: dict[str, int] | None = None,
         existing_block_only: bool = False,
+        pad_pages: bool = False,
     ) -> int:
         """Allocate the selected resident requests without changing queue membership."""
         owner = self.scheduler
@@ -84,7 +88,7 @@ class ScheduleBatch:
             self.running_requests.append(request)
             self.blocks[request.request_id] = blocks
             self.tokens[request.request_id] = new_tokens
-            limit -= new_tokens
+            limit -= round_up(new_tokens, owner.block_size) if pad_pages else new_tokens
         return limit
 
     def waiting(self, queue, requests: Iterable[Request], limit: int, token_caps: dict[str, int]) -> int:
@@ -108,6 +112,8 @@ class ScheduleBatch:
         manager = owner.kv_cache_manager
         connector = owner.connector
         request_id = request.request_id
+        tree = getattr(manager, "hiradix", None)
+        index = tree.v8 if tree is not None else None
         local = external = 0
         asynchronously = False
         local_blocks = manager.empty_kv_cache_blocks
@@ -121,6 +127,12 @@ class ScheduleBatch:
                     if (trace := getattr(owner, "policy_trace", None)) is not None:
                         trace.blocked(request, "inflight_copy")
                     return 0
+        if index is not None and cache_lookup:
+            context = index.protection
+            assert context is not None and context.request is request
+            device, host = context.match
+            if local != len(device) * owner.block_size or external != len(host) * owner.block_size:
+                return None
         computed = local + external if cache_lookup else request.num_computed_tokens
         if asynchronously:
             assert external > 0
@@ -152,6 +164,19 @@ class ScheduleBatch:
             return None
         full_blocks = manager.get_blocks(request_id)
         connector.update_state_after_alloc(request, full_blocks, external)
+        if index is not None:
+            if cache_lookup and computed:
+                endpoint = tree.pages.get(request.block_hashes[computed // owner.block_size - 1])
+                if endpoint is not None:
+                    tree.v8.claim(
+                        endpoint, request_program(request), granted=getattr(request, "_mori_v8_granted", False)
+                    )
+                    if not external and (
+                        not tree._loading
+                        or all(block.block_id in tree.device.by_id for block in local_blocks.blocks[0])
+                    ):
+                        tree.touch_v8_match(request, computed // owner.block_size, endpoint)
+            tree.v8.peeks.pop(request_id, None)
         if cache_lookup:
             manager.record_prefix_cache_stats(request, local)
             if owner.connector_prefix_cache_stats is not None:
@@ -198,7 +223,9 @@ class ScheduleBatch:
         if computed + scheduled < request.num_tokens:
             owner._inflight_prefills.add(request)
         if scheduled:
-            if (admission := getattr(owner, "program_admission", None)) is not None:
+            if index is not None:
+                index.factors.global_factors.dequeue(request_id)
+            elif (admission := getattr(owner, "program_admission", None)) is not None:
                 admission.native_first_step(request)
             if trace is not None:
                 request._mori_trace_blocker = None

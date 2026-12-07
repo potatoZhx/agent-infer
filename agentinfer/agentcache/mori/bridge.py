@@ -29,6 +29,8 @@ class _MoriProgramAdmissionMixin:
                 HiRadixProgramCache(tree), settings, backend_id
             )
             tree.placement.current_ref = self.program_admission.runtime.registry.current_ref
+            if (factors := self.program_admission.v8_factors) is not None:
+                tree.bind_v8(factors, self.program_admission.config)
             if (trace := self.program_admission.policy_trace) is not None:
                 self.policy_trace = trace
                 trace.owner = self
@@ -49,19 +51,40 @@ class _MoriProgramAdmissionMixin:
     def add_request(self, request):
         queued_at = monotonic()
         native_add = super().add_request
-        self.program_admission.add_request(request, lambda child: add_to_native_waiting(child, queued_at, native_add))
+
+        def publish(child):
+            add_to_native_waiting(child, queued_at, native_add)
+
+        if self.program_admission.v8:
+            self.program_admission.add_request(
+                request,
+                publish,
+                queued_at=queued_at,
+                is_published=lambda child: self.requests.get(child.request_id) is child,
+            )
+        else:
+            self.program_admission.add_request(request, publish)
 
     def finish_requests(self, request_ids, finished_status):
         ids = request_ids if request_ids is None or isinstance(request_ids, str) else tuple(request_ids)
         retained = self.program_admission.finish_requests(ids, finished_status)
-        return native_finished_requests(retained) + super().finish_requests(ids, finished_status)
+        finished = native_finished_requests(retained) + super().finish_requests(ids, finished_status)
+        if self.program_admission.v8:
+            for request in finished:
+                self.tree_cache.forget_v8_child(request[0] if isinstance(request, tuple) else request.request_id)
+            if ids is None:
+                self.program_admission.shutdown_v8()
+        return finished
 
     def shutdown(self):
         admission = self.program_admission
         try:
             if admission is not None:
                 try:
-                    admission.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+                    if admission.v8 and self.tree_cache.v8 is not None:
+                        self.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+                    else:
+                        admission.finish_requests(None, RequestStatus.FINISHED_ABORTED)
                 finally:
                     if (trace := admission.policy_trace) is not None:
                         try:
@@ -74,6 +97,8 @@ class _MoriProgramAdmissionMixin:
                                 self.tree_cache.cache_controller.policy_trace = None
         finally:
             if admission is not None:
+                if admission.v8:
+                    self.tree_cache.unbind_v8()
                 self.tree_cache.placement.current_ref = None
                 self.program_admission = None
             super().shutdown()

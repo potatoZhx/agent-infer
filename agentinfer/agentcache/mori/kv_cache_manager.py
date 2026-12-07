@@ -265,11 +265,52 @@ class MoriKVCacheManager(KVCacheManager):
         block = blocks[index]
         return not block.is_null and block.ref_cnt == 1 and block.block_hash is None
 
+    def v8_attached(self, request_id: str) -> int:
+        (manager,) = self.coordinator.single_type_managers
+        return len(manager.req_to_blocks.get(request_id, ()))
+
+    def v8_count(self, request, frontier, lookahead, local=0, external=0, hits=None, *, admission=False):
+        """Use the native pure count without the allocation-side staging wrapper."""
+        count = self._native_capacity_check or self.coordinator.get_num_blocks_to_allocate
+        computed = request.num_computed_tokens + local
+        return count(
+            request_id=request.request_id,
+            num_tokens=min(frontier + lookahead, self.max_model_len),
+            new_computed_blocks=self.empty_kv_cache_blocks.blocks if hits is None else (hits,),
+            num_encoder_tokens=0,
+            total_computed_tokens=computed + external,
+            num_local_computed_tokens=computed,
+            num_tokens_main_model=frontier,
+            apply_admission_cap=admission,
+            prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
+        )
+
+    def _preserve_v8_evictions(self, count, hits, reserved):
+        tree = self.hiradix
+        index = tree.v8
+        context = index.protection
+        if context is None:
+            raise RuntimeError("CleanJoint V8 native allocation requires a physical plan")
+        unused = tree.device.free_uncached()
+        if count <= unused or count + reserved > self.block_pool.get_num_free_blocks():
+            return False
+        protected = frozenset(
+            block.block_id for group in hits for block in group if not block.is_null and not block.ref_cnt
+        )
+        if protected - context.device:
+            raise RuntimeError("CleanJoint V8 native prefix changed during allocation")
+        shortage = count - len(protected) - unused
+        return shortage > 0 and (
+            tree.stage_v8(shortage, context) != () or count - len(protected) > tree.device.free_uncached()
+        )
+
     def _preserve_evictions(
         self, request_id: str, count: int, hits: tuple[list[KVCacheBlock], ...], reserved: int
     ) -> bool:
         tree = self.hiradix
         assert tree is not None
+        if tree.v8 is not None:
+            return self._preserve_v8_evictions(count, hits, reserved)
         if request_id in self._eviction_stores:
             if tree.eviction_blocks_pending(self._eviction_stores[request_id]):
                 return True
@@ -406,7 +447,7 @@ class MoriKVCacheManager(KVCacheManager):
             pool._insert_block_hash(source.block_hash, target, num_tokens=source.block_hash_num_tokens)
             assert page.parent is not None
             parent_key = page.parent.key if page.parent is not tree.root else None
-            tree.publish(target, page.key, parent_key, page.program)
+            tree.publish(target, page.key, parent_key, page.program, claim=False)
             depth = source.block_hash_num_tokens // tree.page_size
             if depth <= len(owned) and owned[depth - 1] is target:
                 manager.num_cached_block[request.request_id] = max(
@@ -434,7 +475,13 @@ class MoriKVCacheManager(KVCacheManager):
                 block = blocks[index]
                 if block.is_null or block.block_hash_num_tokens != (index + 1) * tree.page_size:
                     break
-                tree.publish(block, keys[index], keys[index - 1] if index else None, program_id)
+                parent = keys[index - 1] if index else None
+                if tree.v8 is None:
+                    tree.publish(block, keys[index], parent, program_id)
+                else:
+                    tree.publish(
+                        block, keys[index], parent, program_id, granted=getattr(request, "_mori_v8_granted", False)
+                    )
                 if rebind:
                     canonical = next(iter(tree.pages[keys[index]].device.values()))
                     if canonical is not block and canonical.block_hash == block.block_hash:
@@ -459,6 +506,8 @@ class MoriKVCacheManager(KVCacheManager):
         return {request_id: self.get_block_ids(request_id) for request_id in ready}
 
     def _retire_hiradix(self, request: Request) -> None:
+        if self.hiradix is not None and self.hiradix.v8 is not None and request.is_finished():
+            self.hiradix.forget_v8_child(request.request_id)
         if self.hiradix is not None and request.status in (
             RequestStatus.FINISHED_STOPPED,
             RequestStatus.FINISHED_LENGTH_CAPPED,

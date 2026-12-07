@@ -23,6 +23,7 @@ from agentinfer.agentcache.mori.ipc import (
 from agentinfer.agentcache.mori.policy_trace import PolicyTrace
 from agentinfer.scheduling.backend import BackendInfo, BackendPoolInfo, DpRankInfo
 from agentinfer.scheduling.clean_joint import CleanJointConfig, build_clean_joint_strategy
+from agentinfer.scheduling.clean_joint.v8 import ActivationRejected
 from agentinfer.scheduling.domain import ProgramRef
 from agentinfer.scheduling.identity import AgentIdentity, JsonMapping
 from agentinfer.scheduling.mori import MoriConfig, build_mori_strategy
@@ -110,8 +111,9 @@ class MoriProgramAdmissionController:
         self.observation = cache.observe_backend()
         self._backend = self._backend_pool()
         self.clean_joint = isinstance(config, CleanJointConfig)
+        self.v8 = self.clean_joint and config.version == "v8"
         strategy = "clean_joint" if self.clean_joint else "mori"
-        self.policy_trace = PolicyTrace.from_environment(strategy)
+        self.policy_trace = PolicyTrace.from_environment("clean_joint_v8" if self.v8 else strategy)
         _, builder = PROGRAM_STRATEGIES[strategy]
         components = builder(config)
         self.runtime = ProgramScheduler(
@@ -119,7 +121,7 @@ class MoriProgramAdmissionController:
             components.initial_factors,
             self._backend,
             on_transition=self._on_transition,
-            on_atomic_transition=self._on_atomic_transition if self.clean_joint else None,
+            on_atomic_transition=self._on_atomic_transition if self.clean_joint and not self.v8 else None,
             schedule_interval_seconds=config.interval_seconds,
             observe_policy=self._observe_policy if self.policy_trace is not None else None,
         )
@@ -130,10 +132,7 @@ class MoriProgramAdmissionController:
     ) -> MoriProgramAdmissionController:
         strategy = settings.get("strategy", "mori")
         if strategy == "clean_joint":
-            options = settings.get(strategy, {})
-            if options != {}:
-                raise ValueError("agentcache.clean_joint expects an empty JSON object")
-            return cls(cache, CleanJointConfig(), backend_id)
+            return cls(cache, CleanJointConfig.from_options(settings.get(strategy, {})), backend_id)
         if strategy != "mori":
             raise ValueError(f"Unknown MORI bridge Program strategy {strategy!r}")
         options = settings.get("mori", {})
@@ -176,12 +175,23 @@ class MoriProgramAdmissionController:
         self.observation = self.cache.observe_backend()
         self._backend = self._backend_pool()
 
-    def add_request(self, request: Request, native_add: Callable[[Request], None]) -> None:
+    @property
+    def v8_factors(self):
+        return self.runtime.strategy_factors if self.v8 else None
+
+    def add_request(
+        self, request: Request, native_add: Callable[[Request], None], *, queued_at=None, is_published=None
+    ) -> None:
         params = request.sampling_params
         extra = (params.extra_args or {}) if params is not None else {}
+        if self.v8:
+            request._mori_queued_at = time.monotonic() if queued_at is None else queued_at
         request._mori_program_ref = None
         if ATTEMPT_ARG not in extra:
-            native_add(request)
+            if self.v8:
+                self._publish_v8_child(None, request, native_add, is_published)
+            else:
+                native_add(request)
             return
         attempt = extra[ATTEMPT_ARG]
         program_id = extra.get(PROGRAM_ARG)
@@ -204,32 +214,42 @@ class MoriProgramAdmissionController:
             raise InvalidMoriAdmission("Invalid MORI Chat admission metadata")
 
         group = self._attempts.get(attempt)
-        if group is None:
+        first_child = group is None
+        if first_child:
             if self.policy_trace is not None:
                 self.policy_trace.arrival(attempt, request, extra.get(TRACE_CLIENT_ARG), extra.get(TRACE_INGRESS_ARG))
+            if self.v8 and (not self.observation.healthy or self.observation.hbm_capacity_tokens is None):
+                if self.policy_trace is not None:
+                    self.policy_trace.end_attempt(attempt, "rejected")
+                raise InvalidMoriAdmission("CleanJoint V8 backend unavailable")
             waiting: dict[str, tuple[Request, Callable[[Request], None]]] = {}
             estimates = ()
-            if self.clean_joint:
+            if self.clean_joint and not self.v8:
                 prefix_tokens, demand_tokens = self.cache.admission_tokens(request)
                 estimates = (("clean_joint_prefix_tokens", prefix_tokens), ("clean_joint_demand_tokens", demand_tokens))
-            admitted = self.runtime.on_request_arrival(
-                attempt,
-                AgentIdentity(program_id),
-                request.num_prompt_tokens,
-                self._backend,
-                waiting,
-                context_chars=context_chars,
-                prefix_group=prefix_group,
-                frontend_preparation_ns=preparation_ns,
-                admission_fields=estimates,
-            )
+            previous_ref = self.runtime.registry.current_ref(program_id) if self.v8 else None
+            try:
+                admitted = self.runtime.on_request_arrival(
+                    attempt,
+                    AgentIdentity(program_id),
+                    request.num_prompt_tokens,
+                    self._backend,
+                    waiting,
+                    context_chars=context_chars,
+                    prefix_group=prefix_group,
+                    frontend_preparation_ns=preparation_ns,
+                    admission_fields=estimates,
+                )
+            except ActivationRejected as exc:
+                self._reject_v8_attempt(attempt, program_id, previous_ref)
+                raise InvalidMoriAdmission(str(exc)) from exc
             ref = self.runtime.registry.current_ref(program_id)
             assert ref is not None
             group = self._attempts[attempt] = _Admission(
                 ref, context_chars, prefix_group, child_count, preparation_ns, waiting
             )
             if admitted:
-                if self.clean_joint:
+                if self.clean_joint and not self.v8:
                     # A pressure plan may have promoted earlier, higher-ranked attempts.
                     for entry, _ in self.runtime.consume_admitted_requests():
                         self._admitted[entry.request_id] = None
@@ -250,13 +270,42 @@ class MoriProgramAdmissionController:
             request._mori_trace_attempt = attempt
         if group.cancelled:
             raise InvalidMoriAdmission("MORI sampling group was cancelled before admission")
-        if group.admitted:
-            self._publish_child(group.program, request, native_add)
-            return
-        group.waiting[request.request_id] = (request, native_add)
-        self._flush_and_publish()
+        if self.v8:
+
+            def publish(child):
+                self._publish_v8_child(group.program, child, native_add, is_published)
+
+            try:
+                if group.admitted:
+                    publish(request)
+                else:
+                    group.waiting[request.request_id] = (request, publish)
+                    self._flush_and_publish()
+            except Exception:
+                if request.request_id not in self.v8_factors.global_factors.queued:
+                    group.seen.discard(request.request_id)
+                    group.waiting.pop(request.request_id, None)
+                    if first_child:
+                        self._reject_v8_attempt(attempt, program_id, previous_ref)
+                raise
+        else:
+            if group.admitted:
+                self._publish_child(group.program, request, native_add)
+                return
+            group.waiting[request.request_id] = (request, native_add)
+            self._flush_and_publish()
         if self.policy_trace is not None:
             self._observe_policy("admission_after")
+
+    def _reject_v8_attempt(self, attempt, program_id, previous_ref):
+        self._attempts.pop(attempt, None)
+        self._admitted.pop(attempt, None)
+        self.runtime.cancel_request(attempt)
+        if previous_ref is None and (ref := self.runtime.registry.current_ref(program_id)) is not None:
+            self.cache.retire_v8(ref)
+            self.runtime.release_program(ref)
+        if self.policy_trace is not None:
+            self.policy_trace.end_attempt(attempt, "rejected")
 
     def progress(self, attempt: str, delta: int) -> None:
         if delta <= 0:
@@ -337,11 +386,18 @@ class MoriProgramAdmissionController:
         # a failed release, and leave already-granted native dispatches valid.
         if any(op.program == ref for op in self._operations) and self._flush_operations() is None:
             return False
-        factors = self.runtime.strategy_factors.global_factors
-        if ref in factors.active or ref in factors.warm or ref in self._inactive:
-            if not self._send_operations((ProgramOperation(ref, None),)):
+        if self.v8:
+            try:
+                self.cache.retire_v8(ref)
+            except Exception:
+                logger.warning("CleanJoint V8 cache retirement rejected", exc_info=True)
                 return False
-            self._inactive.discard(ref)
+        else:
+            factors = self.runtime.strategy_factors.global_factors
+            if ref in factors.active or ref in factors.warm or ref in self._inactive:
+                if not self._send_operations((ProgramOperation(ref, None),)):
+                    return False
+                self._inactive.discard(ref)
 
         # All calls run on the Core owner. release_program cancels this generation's
         # runtime bindings before it commits RELEASE, including admitted dispatches.
@@ -353,7 +409,7 @@ class MoriProgramAdmissionController:
                 self._cancel_waiting(attempt, group)
                 if self.policy_trace is not None:
                     self.policy_trace.end_attempt(attempt, "released")
-        if self.clean_joint:
+        if self.clean_joint and not self.v8:
             self.tick()
         else:
             self._flush_and_publish()
@@ -402,6 +458,11 @@ class MoriProgramAdmissionController:
             self._inactive.discard(program)
 
     def _on_transition(self, transition: TransitionRequest) -> None:
+        if self.v8 and transition.kind is TransitionKind.ADMIT:
+            try:
+                self.cache.activate_v8(transition.program)
+            except Exception as exc:
+                raise ActivationRejected("CleanJoint V8 cache registration failed") from exc
         if self.policy_trace is not None:
             self.policy_trace.transition(transition)
         if transition.placement is not None:
@@ -418,6 +479,21 @@ class MoriProgramAdmissionController:
             return None
         for entry, _ in self.runtime.consume_admitted_requests():
             self._admitted[entry.request_id] = None
+        if self.v8:
+            for attempt in tuple(self._admitted):
+                group = self._attempts[attempt]
+                group.admitted = True
+                try:
+                    for child, (request, publish) in tuple(group.waiting.items()):
+                        try:
+                            publish(request)
+                        finally:
+                            if child in self.v8_factors.global_factors.queued:
+                                del group.waiting[child]
+                finally:
+                    if not group.waiting:
+                        self._admitted.pop(attempt, None)
+            return applied
         for attempt in self._admitted:
             group = self._attempts[attempt]
             group.admitted = True
@@ -435,8 +511,34 @@ class MoriProgramAdmissionController:
             self.policy_trace.emit("native_enqueue", attempt=attempt, request=request.request_id, queued_ns=arrived)
         native_add(request)
 
+    def _publish_v8_child(self, ref, request, native_add, is_published):
+        request._mori_program_ref = ref
+        request._mori_v8_granted = ref is not None
+        try:
+            native_add(request)
+        except Exception as exc:
+            if is_published is not None and is_published(request):
+                self._record_v8_enqueue(request, ref)
+                raise RuntimeError("native ADD inserted the child before a callback failed") from exc
+            raise
+        if is_published is None or is_published(request):
+            self._record_v8_enqueue(request, ref)
+
+    def _record_v8_enqueue(self, request, ref):
+        queued_at = request._mori_queued_at
+        self.v8_factors.global_factors.enqueue(request.request_id, queued_at, ref)
+        if self.policy_trace is not None:
+            self.policy_trace.native_enqueue(request, queued_at, ref)
+
+    def shutdown_v8(self):
+        for attempt in tuple(self._attempts):
+            self.cancel(attempt)
+        self.v8_factors.global_factors.queued.clear()
+
     def native_first_step(self, request: Request) -> None:
-        if self.clean_joint and (ref := getattr(request, "_mori_program_ref", None)) is not None:
+        if self.v8:
+            self.v8_factors.global_factors.dequeue(request.request_id)
+        elif self.clean_joint and (ref := getattr(request, "_mori_program_ref", None)) is not None:
             runtime = self.runtime
             runtime.strategy.on_native_first_step(runtime.strategy_factors, ref, time.monotonic())
 

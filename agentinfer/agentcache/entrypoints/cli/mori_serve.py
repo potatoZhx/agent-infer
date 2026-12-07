@@ -15,6 +15,7 @@ from agentinfer.agentcache.entrypoints.cli.serve_profile import (
     ServeProfile,
     _coerce_additional_config,
 )
+from agentinfer.scheduling.clean_joint.config import CleanJointConfig
 
 _MORI_BRIDGE = "agentinfer.agentcache.mori.bridge"
 _MORI_CONNECTOR = "agentinfer.agentcache.mori.connector"
@@ -79,8 +80,11 @@ def configure_embedded(namespace: Namespace, strategy: str = "mori") -> ServePro
     interval = settings.get("interval_seconds", settings.get("scheduler_interval", 5))
     if strategy == "mori" and (type(interval) not in (float, int) or not math.isfinite(interval) or interval <= 0):
         raise AgentInferServeError("agentcache.mori.interval_seconds must be positive and finite")
-    if strategy == "clean_joint" and agentcache.get(strategy, {}) != {}:
-        raise AgentInferServeError("agentcache.clean_joint expects an empty JSON object")
+    if strategy == "clean_joint":
+        try:
+            CleanJointConfig.from_options(agentcache.get(strategy, {}))
+        except ValueError as exc:
+            raise AgentInferServeError(str(exc)) from exc
     _configure_kv(namespace)
     # vLLM exposes this parsed Namespace to its API workers as app.state.args.
     namespace.agentinfer_mori_chat_mode = next(

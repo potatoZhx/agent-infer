@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING
 from vllm.logger import init_logger
 
 from agentinfer.agentcache.mori.programs import CacheClass, MoriProgramRegistry
+from agentinfer.scheduling.clean_joint.v8 import acting_densities
+from agentinfer.scheduling.domain import ProgramRef
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -25,7 +27,6 @@ if TYPE_CHECKING:
 
     from agentinfer.agentcache.mori.block_pool import MoriBlockPool
     from agentinfer.agentcache.mori.offload import MoriHiCacheController
-    from agentinfer.scheduling.domain import ProgramRef
 
 
 _DEVICE_ORDER = {CacheClass.INACTIVE: 0, CacheClass.IDLE: 1, CacheClass.BUSY: 2}
@@ -52,6 +53,220 @@ class RadixNode:
     device_children: int = 0
 
 
+@dataclass(slots=True, eq=False)
+class _OwnerBucket:
+    owners: frozenset[ProgramRef | None]
+    nodes: int = 0
+    ready: int = 0
+    half: int = 0
+    full: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class V8Protection:
+    device: frozenset[int] = frozenset()
+    host: frozenset[int] = frozenset()
+    protect_hot: bool = True
+    request: Request | None = None
+    match: tuple[list[KVCacheBlock], list[KVCacheBlock]] | None = None
+
+
+@dataclass(slots=True)
+class _EvictionPlan:
+    discard: list[int] = field(default_factory=list)
+    stores: list[int] = field(default_factory=list)
+    host_victims: list[int] = field(default_factory=list)
+
+
+class _V8Index:
+    """Maintain the physical ready union and its two time scales from pool callbacks."""
+
+    def __init__(self, tree, factors, config):
+        self.tree = tree
+        self.factors = factors
+        self.config = config
+        self.by_node: dict[RadixNode, _OwnerBucket] = {}
+        self.buckets: dict[frozenset[ProgramRef | None], _OwnerBucket] = {}
+        self.membership: dict[ProgramRef, set[_OwnerBucket]] = defaultdict(set)
+        self.hot = (set(), set())
+        self.totals = [0, 0]
+        self.expiry = ([], [])
+        self.spells = {}
+        self.sequence = count()
+        self.scale = 0
+        self.now = 0.0
+        self.revision = 0
+        self.peeks = {}
+        self.last_peek = None
+        self.last_match = None
+        self.last_touch = None
+        self.densities = {}
+        self.view = None
+        self.protection: V8Protection | None = None
+        self.drain = None
+        self.drain_cohort = None
+        self.decode_due = False
+        self.capped = set()
+
+    def changed(self, ref, program):
+        self.densities.clear()
+        for scale in range(2):
+            self._heat(ref, scale, False)
+        self.spells.pop(ref, None)
+        if program is not None and program.acting_since is not None:
+            spell = self.spells[ref] = next(self.sequence)
+            for scale in range(2):
+                deadline = program.acting_since + program.hold_s * (scale + 1) / 2
+                heappush(self.expiry[scale], (deadline, spell, ref))
+                self._heat(ref, scale, True)
+
+    def retire(self, ref):
+        self.changed(ref, None)
+        self.membership.pop(ref, None)
+        if self.drain_cohort is not None:
+            age = self.factors.global_factors.queued.get(self.drain_cohort.child)
+            if age is not None and age.program == ref:
+                self.drain = None
+                self.drain_cohort = None
+
+    def _heat(self, ref, scale, hot):
+        active = self.hot[scale]
+        was_hot = ref in active
+        if hot == was_hot:
+            return
+        if hot:
+            active.add(ref)
+        else:
+            active.remove(ref)
+        for bucket in self.membership.get(ref, ()):
+            if scale:
+                before = bucket.full
+                bucket.full += 1 if hot else -1
+                after = bucket.full
+            else:
+                before = bucket.half
+                bucket.half += 1 if hot else -1
+                after = bucket.half
+            assert after >= 0
+            self.totals[scale] += (bool(after) - bool(before)) * bucket.ready
+
+    def begin(self, now, running_refs):
+        view = (self.tree.epoch, self.factors.global_factors.revision)
+        if self.now != now or self.view != view:
+            self.densities.clear()
+        self.now = now
+        self.view = view
+        self.last_peek = self.last_match = self.last_touch = None
+        self.scale = min(2, len(running_refs))
+        for scale, heap in enumerate(self.expiry):
+            while heap and heap[0][0] <= now:
+                _, spell, ref = heappop(heap)
+                if self.spells.get(ref) == spell:
+                    self._heat(ref, scale, False)
+                    if scale:
+                        del self.spells[ref]
+
+    def _adjust(self, bucket, delta):
+        bucket.ready += delta
+        assert bucket.ready >= 0
+        if bucket.half:
+            self.totals[0] += delta
+        if bucket.full:
+            self.totals[1] += delta
+
+    def ready(self, page, delta):
+        if (bucket := self.by_node.get(page)) is not None:
+            self._adjust(bucket, delta)
+
+    def _drop(self, bucket):
+        bucket.nodes -= 1
+        if not bucket.nodes:
+            assert bucket.ready == 0
+            del self.buckets[bucket.owners]
+            for ref in bucket.owners:
+                if (buckets := self.membership.get(ref)) is not None:
+                    buckets.remove(bucket)
+                    if not buckets:
+                        del self.membership[ref]
+
+    def claim(self, page, ref, *, granted=False):
+        live = isinstance(ref, ProgramRef) and self.tree.placement.has_program(ref)
+        vote = live or not granted
+        owner = ref if live else None
+        while page.parent is not None:
+            prior = self.by_node.get(page)
+            owners = prior.owners if prior is not None else frozenset()
+            if vote and owner in owners:
+                # All claim insertions propagate through the same immutable parent path.
+                break
+            retained = frozenset(ref for ref in owners if ref is None or self.tree.placement.has_program(ref))
+            updated = retained | {owner} if vote else retained
+            if prior is None or updated != owners:
+                ready = sum(block_id in self.tree.device.ready for block_id in page.device)
+                if prior is not None:
+                    self._adjust(prior, -ready)
+                    self._drop(prior)
+                bucket = self.buckets.get(updated)
+                if bucket is None:
+                    bucket = self.buckets[updated] = _OwnerBucket(
+                        updated, half=len(updated & self.hot[0]), full=len(updated & self.hot[1])
+                    )
+                    for ref in updated - {None}:
+                        self.membership[ref].add(bucket)
+                self.by_node[page] = bucket
+                bucket.nodes += 1
+                self._adjust(bucket, ready)
+            page = page.parent
+
+    def forget(self, page):
+        if (bucket := self.by_node.pop(page, None)) is not None:
+            self._drop(bucket)
+
+    def is_hot(self, page):
+        bucket = self.by_node.get(page)
+        return bool(bucket and (bucket.full if self.scale == 2 else self.scale == 1 and bucket.half))
+
+    def hot_count(self, free, unused, capacity):
+        count = self.totals[self.scale - 1] if self.scale else 0
+        assert 0 <= unused <= free <= capacity
+        assert all(0 <= total <= free - unused for total in self.totals)
+        return count
+
+    def released(self, page):
+        bucket = self.by_node.get(page)
+        return bucket is not None and all(
+            ref is not None and not self.tree.placement.has_program(ref) for ref in bucket.owners
+        )
+
+    def priority(self, page, host, backed):
+        bucket = self.by_node.get(page)
+        retention = 0 if self.released(page) else 1
+        density = 0.0
+        live = 0
+        if bucket is not None:
+            for ref in bucket.owners:
+                program = self.factors.for_program(ref)
+                if program is None or not self.tree.placement.has_program(ref):
+                    continue
+                live += 1
+                if program.acting_since is None:
+                    retention = max(retention, 3)
+                    continue
+                retention = max(retention, 2)
+                if ref not in self.densities:
+                    self.densities[ref] = acting_densities(program, self.factors.global_factors.hazard, self.now)
+                density = max(density, self.densities[ref][int(host)])
+        return (
+            int(host and page.load_epoch == self.tree.epoch),
+            4 if live > 1 else retention,
+            int(host and page.write_epoch == self.tree.epoch),
+            density,
+            -int(backed),
+            page.accessed,
+            page.key,
+        )
+
+
 class HiRadix:
     """Maintain cached prefix topology independently of the two block pools.
 
@@ -59,6 +274,8 @@ class HiRadix:
     namespace inputs remain part of the radix key. Native blocks retain their
     original ownership, reference counting and DMA lifetime.
     """
+
+    v8: _V8Index | None = None
 
     def __init__(self, gpu: MoriBlockPool, cpu: MoriBlockPool, page_size: int):
         self.placement = MoriProgramRegistry()
@@ -88,6 +305,94 @@ class HiRadix:
         # Canonical HBM hits already pinned in the native request block table.
         self.attached_hbm_prefixes: dict[str, int] = {}
         self._native_match: tuple[Request, list[KVCacheBlock], list[KVCacheBlock]] | None = None
+
+    def bind_v8(self, factors, config) -> None:
+        if self.v8 is not None or self.pages or self.placement.current_ref is None:
+            raise RuntimeError("CleanJoint V8 requires a fresh tree with an exact-generation resolver")
+        self.v8 = _V8Index(self, factors, config)
+        factors.global_factors.changed = self.v8.changed
+
+    def unbind_v8(self) -> None:
+        if self.v8 is not None:
+            self.v8.factors.global_factors.changed = None
+            self.v8 = None
+
+    def forget_v8_child(self, request_id: str) -> None:
+        index = self.v8
+        if index is not None:
+            index.peeks.pop(request_id, None)
+            index.factors.global_factors.dequeue(request_id)
+            index.capped.discard(request_id)
+            if index.drain is not None and index.drain.child == request_id:
+                index.drain = None
+            if index.drain_cohort is not None and index.drain_cohort.child == request_id:
+                index.drain_cohort = None
+
+    def peek_prefix(self, request: Request, *, cache: bool = False, audit: bool = False) -> tuple[int, int, bool]:
+        """Count published prefix positions without touching residency or recency."""
+        index = self.v8
+        limit = max(0, (request.num_tokens - 1) // self.page_size)
+        if request.num_computed_tokens and request.request_id not in self._request_loads:
+            return min(limit, request.num_computed_tokens // self.page_size), 0, False
+        if request.skip_reading_prefix_cache:
+            return 0, 0, False
+        hashes = request.block_hashes
+        limit = min(limit, len(hashes))
+        if not limit:
+            return 0, 0, False
+        memoize = (cache or audit) and index is not None
+        if memoize:
+            # The terminal cumulative hash identifies the entire visible path.
+            key = (index.revision, request.num_tokens, limit, hashes[limit - 1])
+            entry = index.peeks.get(request.request_id)
+            if entry is not None and entry[0] == key:
+                return entry[1]
+            if index.last_peek is not None and index.last_peek[0] == key:
+                if cache:
+                    index.peeks[request.request_id] = index.last_peek
+                return index.last_peek[1]
+        device = host = 0
+        blocked = False
+        page = self.root
+        for key_hash in islice(hashes, limit):
+            page = page.children.get(key_hash)
+            if page is None:
+                break
+            blocked |= page in self._loading and (host > 0 or not page.device)
+            if not host and page.device:
+                device += 1
+            elif page.host:
+                host += 1
+            else:
+                break
+        result = device, host, blocked
+        if memoize:
+            index.last_peek = (key, result)
+            if cache:
+                index.peeks[request.request_id] = index.last_peek
+        return result
+
+    def v8_match(self, request: Request) -> tuple[list[KVCacheBlock], list[KVCacheBlock]]:
+        """Share the selected physical lookup only within the current decision."""
+        index = self.v8
+        if request.num_computed_tokens or request.skip_reading_prefix_cache or not self.root.children:
+            return [], []
+        limit = min(len(request.block_hashes), max(0, (request.num_tokens - 1) // self.page_size))
+        if not limit:
+            return [], []
+        key = (index.revision, limit, request.block_hashes[limit - 1])
+        if index.last_match is not None and index.last_match[0] == key:
+            return index.last_match[1]
+        match = self.request_match(request, touch=False, include_batch_loading=self.share_batch_loads)
+        index.last_match = key, match
+        return match
+
+    def touch_v8_match(self, request: Request, depth: int, endpoint: RadixNode) -> None:
+        # Consecutive touches of the same path leave relative recency unchanged.
+        key = (self.v8.revision, endpoint)
+        if key != self.v8.last_touch:
+            self.touch_prefix(request.block_hashes, depth)
+            self.v8.last_touch = key
 
     @classmethod
     def with_controller(
@@ -131,6 +436,13 @@ class HiRadix:
     def evictions_pending(self) -> bool:
         return self.cache_controller is not None and self.cache_controller.has_pending_evictions()
 
+    def v8_transfers_pending(self) -> bool:
+        # Native load ownership can outlive the tree projection after cancel.
+        controller = self.cache_controller
+        return controller is not None and bool(
+            controller._reqs_to_load or controller._pending_finished_stores or controller.has_pending_evictions()
+        )
+
     def eviction_blocks_pending(self, blocks: tuple[int, ...]) -> bool:
         return self.cache_controller is not None and self.cache_controller.eviction_blocks_pending(blocks)
 
@@ -150,6 +462,12 @@ class HiRadix:
         free_before = self.device.free_uncached()
         if count + reserved_hbm <= free_before:
             return ()
+        if self.v8 is not None:
+            context = self.v8.protection or V8Protection(protect_hot=not self.native_schedule_active)
+            return self.stage_v8(
+                count + reserved_hbm - free_before,
+                V8Protection(context.device | protected, context.host | protected_host, context.protect_hot),
+            )
         controller = self.cache_controller
         assert controller is not None
         protected_host |= self.prefill_host_sources
@@ -237,6 +555,204 @@ class HiRadix:
         if pending and controller.flush_inline_writeback(first_store, pending, retired=retired):
             pending.clear()
         return tuple(pending) if pending or self.device.free_uncached() >= count + reserved_hbm else None
+
+    def _v8_backing(self, page: RadixNode, source: KVCacheBlock, removed: set[int]) -> int | None:
+        if page in self._loading:
+            return None
+        for block_id, copy in page.host.items():
+            if (
+                block_id not in removed
+                and block_id in self.host.ready
+                and copy.block_hash == source.block_hash
+                and copy.block_hash_num_tokens == source.block_hash_num_tokens
+                and self.host.pool.is_idle_cached_block(block_id)
+            ):
+                ancestor = page.parent
+                device_only = False
+                while ancestor is not self.root:
+                    if device_only or not (ancestor.host.keys() - removed):
+                        if not ancestor.device:
+                            break
+                        device_only = True
+                    ancestor = ancestor.parent
+                else:
+                    return block_id
+        return None
+
+    def _v8_released_suffix(self, page, protected, removed):
+        """Return reclaimable host descendants, or None when discarding would break a live path."""
+        index = self.v8
+        stack = list(page.children.values())
+        victims = []
+        while stack:
+            child = stack.pop()
+            if child in self._loading or not index.released(child):
+                return None
+            for block_id in child.host.keys() - removed:
+                if block_id in protected or not self.host.pool.is_idle_cached_block(block_id):
+                    return None
+                victims.append(block_id)
+            stack.extend(child.children.values())
+        return victims
+
+    def plan_v8(self, shortage: int, context: V8Protection, *, released_pins: frozenset[int] = frozenset()):
+        """Certify reclaim against a single device/host snapshot without reserving slots."""
+        plan = _EvictionPlan()
+        if shortage <= 0:
+            return plan
+        index = self.v8
+        controller = self.cache_controller
+        assert index is not None
+        host_removed: set[int] = set()
+        host_held = set(context.host)
+        host_free = self.host.free_uncached()
+        host_heap = None
+        removed_children = defaultdict(int)
+        projected = {self.device.by_id[block_id] for block_id in released_pins if block_id in self.device.by_id}
+        loading = {block.block_id for block in self._loading.values()}
+
+        paths = {self.root: (True, True)}
+
+        def reachable(page):
+            missing = []
+            ancestor = page
+            while ancestor not in paths:
+                missing.append(ancestor)
+                ancestor = ancestor.parent
+            device, prefix = paths[ancestor]
+            for node in reversed(missing):
+                device = device and bool(node.device)
+                prefix = device or prefix and bool(node.host)
+                paths[node] = device, prefix
+            return prefix
+
+        def available(page):
+            if not reachable(page) or context.protect_hot and index.is_hot(page):
+                return []
+            return [
+                block_id
+                for block_id, block in page.device.items()
+                if block_id not in context.device
+                and block_id not in loading
+                and block.block_hash is not None
+                and (controller is None or not controller.writeback_inflight(block_id))
+                and (self.device.pool.is_idle_cached_block(block_id) or block_id in released_pins)
+            ]
+
+        def backing(page, ids):
+            if ids and len(ids) == len(page.device):
+                return self._v8_backing(page, page.device[ids[0]], host_removed)
+            return None
+
+        def entry(page):
+            ids = available(page)
+            backed = backing(page, ids)
+            return index.priority(page, False, backed is not None), page
+
+        def host_victim():
+            nonlocal host_heap
+            if host_heap is None:
+                host_heap = [(index.priority(page, True, False), page) for page in self.host.leaves]
+                heapify(host_heap)
+            while host_heap:
+                _, page = heappop(host_heap)
+                ids = page.host.keys() - host_removed
+                if not ids or ids & host_held or page in self._loading:
+                    continue
+                if not all(self.host.pool.is_idle_cached_block(block_id) for block_id in ids):
+                    continue
+                host_removed.update(ids)
+                plan.host_victims.extend(sorted(ids))
+                parent = page.parent
+                if (
+                    parent.host
+                    and not parent.device
+                    and all(
+                        not child.device and child.host.keys() <= host_removed for child in parent.children.values()
+                    )
+                ):
+                    heappush(host_heap, (index.priority(parent, True, False), parent))
+                return len(ids)
+            return 0
+
+        heap = [entry(page) for page in self.device.leaves | {page for page in projected if not page.device_children}]
+        heapify(heap)
+        while heap and shortage > 0:
+            previous, page = heappop(heap)
+            ids = available(page)
+            if not ids:
+                continue
+            backed = backing(page, ids)
+            priority = index.priority(page, False, backed is not None)
+            if priority != previous:
+                heappush(heap, (priority, page))
+                continue
+            if len(ids) > shortage:
+                del ids[shortage:]
+            last = len(ids) == len(page.device)
+            if last:
+                released_suffix = (
+                    self._v8_released_suffix(page, host_held, host_removed) if index.released(page) else None
+                )
+                if backed is not None:
+                    host_held.add(backed)
+                elif released_suffix is not None:
+                    host_removed.update(released_suffix)
+                    plan.host_victims.extend(released_suffix)
+                    host_free += len(released_suffix)
+                else:
+                    if controller is None:
+                        continue
+                    if not host_free:
+                        host_free += host_victim()
+                    if not host_free:
+                        continue
+                    host_free -= 1
+                    plan.stores.append(ids.pop())
+                    shortage -= 1
+            plan.discard.extend(ids)
+            shortage -= len(ids)
+            if last:
+                parent = page.parent
+                removed_children[parent] += 1
+                if parent.device and removed_children[parent] == parent.device_children:
+                    heappush(heap, entry(parent))
+        return plan if shortage <= 0 else None
+
+    def stage_v8(self, shortage: int, context: V8Protection) -> tuple[int, ...] | None:
+        plan = self.plan_v8(shortage, context)
+        if plan is None:
+            if self.policy_trace is not None:
+                self.policy_trace.emit("v8_writeback", status="blocked", shortfall=shortage)
+            return None
+        controller = self.cache_controller
+        for block_id in plan.host_victims:
+            self._pending_exclusive_loads.pop(block_id, None)
+        if plan.host_victims:
+            self.host.pool.evict_blocks(set(plan.host_victims))
+        if plan.stores:
+            assert controller is not None and self.host.free_uncached() >= len(plan.stores)
+            destinations = controller.reserve_host_pages(len(plan.stores))
+            destinations.reverse()
+            first = controller.writeback_queue_position()
+            for block_id in plan.stores:
+                self.device.by_id[block_id].write_epoch = self.epoch
+            controller.queue_writeback(plan.stores, destinations)
+        if plan.discard:
+            self.device.pool.evict_blocks(set(plan.discard))
+        pending = tuple(plan.stores)
+        if plan.stores and controller.flush_inline_writeback(first, plan.stores, retired=False):
+            pending = ()
+        if shortage and self.policy_trace is not None:
+            self.policy_trace.emit(
+                "v8_writeback",
+                status="pending" if pending else "reclaimed",
+                shortfall=shortage,
+                stores=len(plan.stores),
+                discarded=len(plan.discard),
+                host_evictions=len(plan.host_victims),
+            )
+        return pending
 
     def _demote_device_edge(self, group: list[int], protected_host: frozenset[int]) -> tuple[list[int], set[int]]:
         controller = self.cache_controller
@@ -383,6 +899,12 @@ class HiRadix:
 
     def lookup_restore(self, request: Request, num_computed_tokens: int) -> list[KVCacheBlock] | None:
         """Return Host sources for native allocation, or defer an active copy."""
+        if self.v8 is not None and (context := self.v8.protection) is not None and context.request is request:
+            assert context.match is not None
+            device, host = context.match
+            if len(device) * self.page_size != num_computed_tokens:
+                return []
+            return None if self.has_loading_blocks(host) else host
         device, host = self.match_for_native_admission(request, connector=True)
         if len(device) * self.page_size != num_computed_tokens:
             return []
@@ -410,7 +932,14 @@ class HiRadix:
             pool.evict_blocks(retired)
 
     def publish(
-        self, block: KVCacheBlock, key: bytes, parent_key: bytes | None, program_id: str | ProgramRef | None
+        self,
+        block: KVCacheBlock,
+        key: bytes,
+        parent_key: bytes | None,
+        program_id: str | ProgramRef | None,
+        *,
+        claim: bool = True,
+        granted: bool = False,
     ) -> None:
         parent = self.root if parent_key is None else self.pages.get(parent_key)
         if parent is None:
@@ -429,6 +958,8 @@ class HiRadix:
             self.host.refresh(parent)
         elif page.parent is not parent:
             raise RuntimeError("MORI page hash has incompatible radix parents")
+        if self.v8 is not None and claim:
+            self.v8.claim(page, program_id, granted=granted)
         self.device.bind(page, block)
 
     def backup(self, gpu_id: int, cpu_block: KVCacheBlock) -> None:
@@ -443,6 +974,8 @@ class HiRadix:
     def reserve_load(self, request_id: str, gpu_ids: list[int], cpu_ids: list[int]) -> None:
         """Project the actual native H2D destinations into scheduling decisions."""
         assert request_id not in self._request_loads
+        if self.v8 is not None:
+            self.v8.revision += 1
         self._prepared_hbm_matches.clear()
         pages = []
         for gpu_id, cpu_id in zip(gpu_ids, cpu_ids, strict=True):
@@ -457,7 +990,7 @@ class HiRadix:
             pages.append(page)
         self._request_loads[request_id] = pages
         planned = self._planned_load_edges.pop(request_id, None)
-        if not self.placement.has_programs:
+        if self.v8 is None and not self.placement.has_programs:
             return
         actual = tuple(pages)
         if planned is not None:
@@ -549,6 +1082,8 @@ class HiRadix:
     def release_load(self, request_id: str) -> None:
         reservation = self._request_loads.pop(request_id, None)
         if reservation is not None:
+            if self.v8 is not None:
+                self.v8.revision += 1
             self._prepared_hbm_matches.clear()
             for page in reservation:
                 destination = self._loading.pop(page)
@@ -568,6 +1103,8 @@ class HiRadix:
 
     def submit_batch_loads(self, gpu_ids: list[int]) -> None:
         if self.share_issued_loads and gpu_ids:
+            if self.v8 is not None:
+                self.v8.revision += 1
             self.issued_load_destinations.update(self.batch_load_destinations.intersection(gpu_ids))
 
     def shares_load_destination(self, block_id: int) -> bool:
@@ -576,7 +1113,9 @@ class HiRadix:
     def waits_for_load(self, device: list[KVCacheBlock], host: list[KVCacheBlock]) -> bool:
         return bool(self._loading) and (
             any(
-                block.block_id not in self.device.by_id and block.block_id not in self.issued_load_destinations
+                block.block_id not in self.device.by_id
+                and block.block_id not in self.issued_load_destinations
+                and not (self.v8 is not None and block.block_id in self.batch_load_destinations)
                 for block in device
             )
             or self.has_loading_blocks(host)
@@ -616,6 +1155,9 @@ class HiRadix:
     def match_for_native_admission(
         self, request: Request, *, connector: bool = False
     ) -> tuple[list[KVCacheBlock], list[KVCacheBlock]]:
+        if self.v8 is not None and (context := self.v8.protection) is not None and context.request is request:
+            assert context.match is not None
+            return context.match
         # The scheduler asks its cache manager and connector consecutively
         # before either allocates. Only share that read within this pass.
         previous = self._native_match
@@ -643,6 +1185,10 @@ class HiRadix:
         self._prepared_hbm_matches.clear()
         self._planned_load_edges.clear()
         self._native_match = None
+        if self.v8 is not None:
+            self.v8.last_peek = self.v8.last_match = self.v8.last_touch = None
+            if self.batch_load_destinations:
+                self.v8.revision += 1
         self.batch_load_destinations.clear()
 
     def match(
@@ -761,6 +1307,8 @@ class HiRadix:
         # A vLLM cache invalidation can make an orphaned suffix temporarily
         # unreachable. Keep its routes until its final backed page is gone.
         while page.parent is not None and not (page.children or page.device or page.host):
+            if self.v8 is not None:
+                self.v8.forget(page)
             parent = page.parent
             del parent.children[page.key]
             del self.pages[page.key]
@@ -798,6 +1346,10 @@ class _TierIndex:
         self.by_id[block_id] = page
         self.unused.pop(block_id, None)
         self.replicas(page)[block_id] = block
+        if (index := self.tree.v8) is not None:
+            index.revision += 1
+            if not self.host and block_id in self.ready:
+                index.ready(page, 1)
         self.refresh(page)
         if not self.host:
             self.tree.host.refresh(page)
@@ -831,20 +1383,28 @@ class _TierIndex:
             self.pool.evict_blocks(redundant)
 
     def on_block_ready(self, block_id: int) -> None:
-        self.ready.add(block_id)
         page = self.by_id.get(block_id)
+        if not self.host and page is not None and block_id not in self.ready and self.tree.v8 is not None:
+            self.tree.v8.ready(page, 1)
+        self.ready.add(block_id)
         if page is None:
             self.unused[block_id] = None
         else:
             self.refresh(page)
 
     def on_block_pinned(self, block_id: int) -> None:
+        if not self.host and block_id in self.ready and self.tree.v8 is not None:
+            if (page := self.by_id.get(block_id)) is not None:
+                self.tree.v8.ready(page, -1)
         self.ready.discard(block_id)
         self.unused.pop(block_id, None)
         if (page := self.by_id.get(block_id)) is not None:
             self.refresh(page)
 
     def on_block_allocated(self, block_id: int) -> None:
+        if not self.host and self.tree.v8 is not None and block_id in self.ready:
+            if (page := self.by_id.get(block_id)) is not None:
+                self.tree.v8.ready(page, -1)
         self.ready.discard(block_id)
         self.unused.pop(block_id, None)
         self.on_block_removed(block_id)
@@ -854,6 +1414,10 @@ class _TierIndex:
         if page is None:
             return
         self.tree._prepared_hbm_matches.clear()
+        if (index := self.tree.v8) is not None:
+            index.revision += 1
+            if not self.host and block_id in self.ready:
+                index.ready(page, -1)
         replicas = self.replicas(page)
         del replicas[block_id]
         if not self.host:
@@ -871,6 +1435,9 @@ class _TierIndex:
         self.tree.forget(page)
 
     def on_cache_reset(self) -> None:
+        if (index := self.tree.v8) is not None:
+            index.peeks.clear()
+            index.revision += 1
         for block_id in tuple(self.by_id):
             self.on_block_removed(block_id)
 
@@ -980,7 +1547,7 @@ class _TierIndex:
         return len(self.unused)
 
     def allocation_ids(self, count: int) -> list[int]:
-        if self.pool.hiradix_index is self:
+        if self.pool.hiradix_index is self or self.tree.v8 is not None:
             # Writeback and host eviction retire shared entries before the
             # physical allocator takes only uncached pages in the dense path.
             return list(islice(self.unused, count))
