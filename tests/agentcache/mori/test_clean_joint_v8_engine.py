@@ -953,6 +953,62 @@ def test_v8_steady_decode_reuses_one_admission_miss_for_50_steps(cpu_worker, mon
     owner.policy_trace.close()
 
 
+def test_v8_steady_decode_reuses_admission_miss_during_active_tail_drain(cpu_worker, monkeypatch, tmp_path):
+    monkeypatch.setenv(TRACE_ENV, str(tmp_path / "drain-miss.jsonl"))
+    now = 1000.0
+    monkeypatch.setattr("agentinfer.agentcache.mori.schedule_batch.monotonic", lambda: now)
+    owner = make_owner(MoriSyncSchedulerBridge, 64, host_pages=64)
+    owner.policy_trace = owner.program_admission.policy_trace
+    owner.policy_trace.owner = owner
+    tree = owner.tree_cache
+    running = _request("blocker", (), 20 * owner.block_size, max_tokens=128)
+    add_request(owner, running, "blocker")
+    assert owner.schedule().num_scheduled_tokens == {"blocker": 20 * owner.block_size}
+
+    tail = _request("tail", (), 50 * owner.block_size - 1)
+    younger = _request("younger", (), 20 * owner.block_size - 1)
+    add_request(owner, tail)
+    add_request(owner, younger)
+    tree.v8.factors.global_factors.enqueue(tail.request_id, now - 85.0, None)
+    tree.v8.factors.global_factors.enqueue(younger.request_id, now, None)
+
+    counts = {}
+
+    def spy(target, name):
+        original = getattr(target, name)
+        counts[name] = 0
+
+        def count(*args, **kwargs):
+            counts[name] += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(target, name, count)
+
+    for name in ("_v8_order", "_v8_drain_fits"):
+        spy(owner, name)
+    spy(tree, "plan_v8")
+
+    def decode():
+        running.append_output_token_ids(1)
+        return owner.schedule().num_scheduled_tokens
+
+    assert decode() == {"blocker": 1}
+    assert tree.v8.drain is not None and tree.v8.drain.child == "tail"
+    first = counts.copy()
+    assert first["_v8_order"] == 1 and first["_v8_drain_fits"] >= 1
+    for _ in range(49):
+        now += 0.005
+        assert decode() == {"blocker": 1}
+    assert counts == first
+
+    owner.running.remove(running)
+    running.status = RequestStatus.FINISHED_ABORTED
+    owner.kv_cache_manager.free(running)
+    assert owner.schedule().num_scheduled_tokens == {"tail": 50 * owner.block_size - 1}
+    assert counts["_v8_order"] == 2
+    owner.policy_trace.close()
+
+
 def test_v8_trace_emits_only_admission_drain_debt_and_signature_changes(tmp_path):
     path = tmp_path / "steps.jsonl"
     trace = PolicyTrace(path, "clean_joint_v8")

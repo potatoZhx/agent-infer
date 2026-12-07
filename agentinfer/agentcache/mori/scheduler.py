@@ -92,6 +92,7 @@ class _V8AdmissionMiss:
     revision: tuple[int, int]
     ready_ids: frozenset[str]
     ledger_ids: frozenset[str]
+    drain: DrainWitness | None
     free: int
     unused: int
     host_free: int
@@ -942,7 +943,6 @@ class MoriScheduler(Scheduler):
             not ready_holding
             and ledger.requests
             and not batch.tokens
-            and index.drain is None
             and not tree.v8_transfers_pending()
             and all(group == "decode" for group in ledger.groups.values())
         ):
@@ -960,6 +960,7 @@ class MoriScheduler(Scheduler):
                 and revision == previous.revision
                 and ready_ids == previous.ready_ids
                 and ledger_ids == previous.ledger_ids
+                and index.drain == previous.drain
                 and free <= previous.free
                 and unused <= previous.unused
                 and host_free <= previous.host_free
@@ -982,6 +983,7 @@ class MoriScheduler(Scheduler):
                 revision,
                 ready_ids,
                 ledger_ids,
+                index.drain,
                 free,
                 unused,
                 host_free,
@@ -1158,8 +1160,8 @@ class MoriScheduler(Scheduler):
 
         if not ledger.requests and not bypass_used and remaining > 0:
             self._v8_retry_reclaim(selected, normal_failures, ledger, batch)
-        if miss is not None and index.drain is None and not tree.v8_transfers_pending():
-            index.last_no_admit_state = miss
+        if miss is not None and not tree.v8_transfers_pending():
+            index.last_no_admit_state = replace(miss, drain=index.drain)
         return True
 
     def _v8_audit(self, request, match):
