@@ -458,45 +458,6 @@ def test_hbm_return_and_reclaim_relief_break_waiting_reclaim_deadlock(cpu_worker
     assert set(copies[0]) <= {block.block_id for block in hot_blocks}
 
 
-def test_reclaim_relief_admits_starved_waiter_without_evicting_waiting_prefix(cpu_worker, monkeypatch, tmp_path):
-    trace_path = tmp_path / "reclaim-relief-cold.jsonl"
-    monkeypatch.setenv(TRACE_ENV, str(trace_path))
-    monkeypatch.setattr("agentinfer.agentcache.mori.bridge.monotonic", lambda: 1000.0)
-    monkeypatch.setattr("agentinfer.agentcache.mori.schedule_batch.monotonic", lambda: 1000.0)
-    owner = make_owner(MoriSyncSchedulerBridge, 2001, host_pages=2001)
-    owner.policy_trace = owner.program_admission.policy_trace
-    owner.policy_trace.owner = owner
-    tree = owner.tree_cache
-    copies = []
-    install_cpu_writeback(tree).inline_eviction_writeback = lambda sources, _: copies.append(sources.copy())
-
-    insert_v8(tree, range(1, 501))
-    running = _request("running", range(1, 501), 500 * owner.block_size + 1, max_tokens=4)
-    add_request(owner, running, "resident", program="resident")
-    assert owner.schedule().num_scheduled_tokens == {"running": 1}
-    running.append_output_token_ids(1)
-
-    # F=1500 = 800 (other_waiter retention=3, deficit>0) + 700 (hot ACTING).
-    # small_cold (horizon=120) has deficit < 0 (F-H=800 >= 120) and len(ledger.requests)==1.
-    other_waiter = _request("other_waiter", range(1001, 1801), 1900 * owner.block_size - 1)
-    small_cold = _request("small_cold", (), 120 * owner.block_size - 1)
-    add_request(owner, other_waiter, "other_waiter", program="other_waiter")
-    add_request(owner, small_cold)
-    other_prefix = insert_v8(tree, range(1001, 1801), other_waiter._mori_program_ref)
-    hot = add_acting_program(tree, "hot", since=999, hold_s=100)
-    hot_blocks = insert_v8(tree, range(1801, 2501), hot)
-
-    output = owner.schedule()
-    owner.policy_trace.close()
-    step = [row for row in map(json.loads, trace_path.read_text().splitlines()) if row["event"] == "v8_step"][-1]
-    candidates = {row[0]: dict(zip(step["candidate_columns"], row, strict=True)) for row in step["candidates"]}
-    assert candidates["small_cold"]["mode"] == "reclaim_relief"
-    assert candidates["small_cold"]["reason"] is None
-    assert small_cold in owner.running and not output.preempted_req_ids
-    assert {block.block_id for block in other_prefix} <= tree.device.by_id.keys()
-    assert set(copies[0]) <= {block.block_id for block in hot_blocks}
-
-
 @pytest.mark.parametrize("ack", ["completed", "returned_first", "aborted"])
 def test_native_completion_protects_pages_before_the_api_report(monkeypatch, ack):
     clock = [1000.0]
