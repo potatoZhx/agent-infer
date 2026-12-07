@@ -414,8 +414,8 @@ def test_dram_eviction_compares_the_whole_batch_with_discarding_victim(warm_elap
     )
 
 
-@pytest.mark.parametrize("wait_s, tail_wins", [(44.75, False), (45.0, True)])
-def test_tail_direct_fit_at_45_seconds_runs_before_smaller_ready_work(session, wait_s, tail_wins):
+@pytest.mark.parametrize("wait_s, tail_wins", [(49.75, False), (50.0, True)])
+def test_tail_direct_fit_at_50_seconds_runs_before_smaller_ready_work(session, wait_s, tail_wins):
     run = session(100_000)
     run.request("running", 62_000)
     run.request("release", 38_000)
@@ -438,7 +438,7 @@ def test_tail_direct_fit_selects_only_the_oldest_then_runs_normal_order(session)
     run.clock.advance(1)
     newer = run.request("newer", 38_000)
     small = run.request("small", 12_000)
-    run.clock.advance(45)
+    run.clock.advance(50)
     assert run.host.release("release")
 
     assert [request.request_id for request in run.native[-3:]] == [oldest, small, newer]
@@ -446,20 +446,20 @@ def test_tail_direct_fit_selects_only_the_oldest_then_runs_normal_order(session)
     assert run.state.tail_swaps == 0
 
 
-def test_tail_swap_at_90_seconds_uses_expired_acting_and_180_forces_fresh(session):
+def test_tail_swap_at_95_seconds_uses_expired_acting_and_180_forces_fresh(session):
     run = session(120 * K)
     victim = run.request("victim", 60 * K)
     run.request("running", 60 * K)
     large = run.request("large", 60 * K)
-    run.clock.advance(89.75)
+    run.clock.advance(94.75)
     run.finish(victim)
     run.clock.advance(0.25)
     run.host.tick()
-    # At 90s, victim is still within hold_s so non-forced swap does not evict it.
+    # At 95s, victim is still within hold_s so non-forced swap does not evict it.
     assert run.state.tail_swaps == 0
     assert run.ref("victim") in run.state.active
 
-    # Once hold_s expires, 90s+ expired-only tail swap admits large without marking running.
+    # Once hold_s expires, 95s+ expired-only tail swap admits large without marking running.
     run.clock.advance(run.program("victim").hold_s)
     run.host.tick()
     assert run.native[-1].request_id == large
@@ -495,7 +495,6 @@ def test_failed_tail_swap_leaves_free_hbm_for_normal_scheduling(session, monkeyp
     victim = run.request("victim", 40 * K)
     run.request("release", 30 * K)
     large = run.request("large", 60 * K)
-    small = run.request("small", 20 * K)
 
     def reject(operations):
         if any(op.program == run.ref("large") for op in operations):
@@ -510,6 +509,7 @@ def test_failed_tail_swap_leaves_free_hbm_for_normal_scheduling(session, monkeyp
         run.clock.advance(0.25)
     else:
         run.clock.advance(280.0)
+    small = run.request("small", 20 * K)
     assert run.host.release("release")
 
     assert run.native[-1].request_id == small

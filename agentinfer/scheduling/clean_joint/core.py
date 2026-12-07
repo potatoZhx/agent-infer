@@ -365,14 +365,12 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
         direct_fit = None
         swap = None
         for ref in state.ready:
-            if ref in state.warm:
-                continue
             program = factors.for_program(ref)
             demand = program.demand_tokens
             if not minimum_demand <= demand <= capacity:
                 continue
             wait_s = max(0.0, now - program.queued_since)
-            priority = (wait_s, -demand, ref)
+            priority = (wait_s, demand, ref)
             if wait_s >= self.config.direct_fit_wait_s and demand <= hbm_room:
                 if direct_fit is None or priority > direct_fit:
                     direct_fit = priority
@@ -381,24 +379,28 @@ class CleanJointStrategy(SchedulingStrategy[CleanJointState, CleanJointProgram])
 
         if direct_fit is None and swap is None:
             return False
-        wait_s, negated_demand, ref = direct_fit if direct_fit is not None else swap
-        needed = -negated_demand - hbm_room
-        if needed <= 0:
+        if swap is not None and (direct_fit is None or swap > direct_fit):
+            wait_s, demand, ref = swap
+            needed = demand - hbm_room
+            if needed <= 0:
+                if self._commit(transitions, state, (self._promotion(snapshot, ref, reason="clean_joint_tail_fit"),)):
+                    state.tail_direct_fits += 1
+                return False
+            dram_room = state.dram_room(snapshot) + state.warm.get(ref, 0)
+            selected = self._acting_plan(factors, now, needed, dram_room=dram_room, force=False)
+            if not selected and wait_s >= self.config.force_swap_wait_s:
+                selected = self._acting_plan(factors, now, needed, dram_room=dram_room, force=True)
+            if selected:
+                plan = self._demotions(snapshot, factors, ref, selected, now)
+                if self._commit(
+                    transitions, state, (*plan, self._promotion(snapshot, ref, reason="clean_joint_tail_swap"))
+                ):
+                    state.tail_swaps += 1
+                    return True
+        if direct_fit is not None:
+            _, _, ref = direct_fit
             if self._commit(transitions, state, (self._promotion(snapshot, ref, reason="clean_joint_tail_fit"),)):
                 state.tail_direct_fits += 1
-            return False
-
-        dram_room = state.dram_room(snapshot)
-        selected = self._acting_plan(factors, now, needed, dram_room=dram_room, force=False)
-        if not selected and wait_s >= self.config.force_swap_wait_s:
-            selected = self._acting_plan(factors, now, needed, dram_room=dram_room, force=True)
-        if selected:
-            plan = self._demotions(snapshot, factors, ref, selected, now)
-            if self._commit(
-                transitions, state, (*plan, self._promotion(snapshot, ref, reason="clean_joint_tail_swap"))
-            ):
-                state.tail_swaps += 1
-                return True
         return False
 
     def _acting_plan(
