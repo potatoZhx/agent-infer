@@ -1009,6 +1009,26 @@ def test_v8_steady_decode_reuses_admission_miss_during_active_tail_drain(cpu_wor
     owner.policy_trace.close()
 
 
+def test_v8_order_places_hbm_return_above_direct_fit_and_below_swap(cpu_worker, monkeypatch):
+    now = 1000.0
+    owner = make_owner(MoriSyncSchedulerBridge, 256, host_pages=256)
+    tree = owner.tree_cache
+    state = tree.v8.factors.global_factors
+
+    fresh_cold = _request("fresh_cold", (), 40 * owner.block_size - 1)
+    direct_cold = _request("direct_cold", (), 40 * owner.block_size - 1)
+    hbm_return = _request("hbm_return", range(1, 31), 40 * owner.block_size - 1)
+    aged_swap = _request("aged_swap", (), 40 * owner.block_size - 1)
+    insert_v8(tree, range(1, 31))
+    state.enqueue(aged_swap.request_id, now - 85.0, None)
+    state.enqueue(direct_cold.request_id, now - 70.0, None)
+    state.enqueue(fresh_cold.request_id, now - 1.0, None)
+    state.enqueue(hbm_return.request_id, now, None)
+
+    ranked = owner._v8_order([fresh_cold, direct_cold, hbm_return, aged_swap], now)
+    assert [req.request_id for req in ranked] == ["aged_swap", "hbm_return", "direct_cold", "fresh_cold"]
+
+
 def test_v8_trace_emits_only_admission_drain_debt_and_signature_changes(tmp_path):
     path = tmp_path / "steps.jsonl"
     trace = PolicyTrace(path, "clean_joint_v8")

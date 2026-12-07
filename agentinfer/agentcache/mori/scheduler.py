@@ -685,8 +685,8 @@ class MoriScheduler(Scheduler):
                 request.num_tokens + prefill_output_reserve(request),
                 capacity,
             )
-            if tier < 2:
-                return tier, 0.0, *age.order
+            if tier == 0:
+                return 0, 0.0, *age.order
             device, host, blocked = tree.peek_prefix(request, cache=True)
             program = index.factors.for_program(age.program)
             if blocked or host * tree.page_size < LOAD_BACK_THRESHOLD or host > tree.device.pool.get_num_free_blocks():
@@ -698,7 +698,11 @@ class MoriScheduler(Scheduler):
                 program.maturity if program is not None else 1.0,
                 wait,
             )
-            return tier, -score, *age.order
+            if device > 0 and 2 * device * tree.page_size >= request.num_tokens:
+                return 1, -score, *age.order
+            if tier == 1:
+                return 2, 0.0, *age.order
+            return 3, -score, *age.order
 
         return sorted(ready, key=priority)
 
