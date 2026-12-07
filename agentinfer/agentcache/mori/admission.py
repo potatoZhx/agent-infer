@@ -526,7 +526,16 @@ class MoriProgramAdmissionController:
 
     def _record_v8_enqueue(self, request, ref):
         queued_at = request._mori_queued_at
-        self.v8_factors.global_factors.enqueue(request.request_id, queued_at, ref)
+        factors = self.v8_factors
+        state = factors.global_factors
+        state.enqueue(request.request_id, queued_at, ref)
+        program = factors.for_program(ref)
+        if program is not None and program.native_acting:
+            # Another child of the same API attempt can reach the native queue
+            # after its first child finishes, without a second API arrival.
+            program.acting_since = None
+            program.native_attempt = None
+            state.update(ref, program)
         if self.policy_trace is not None:
             self.policy_trace.native_enqueue(request, queued_at, ref)
 

@@ -29,6 +29,7 @@ class CleanJointV8Program:
     attempts: set[str] = field(default_factory=set)
     turns_observed: int = 0
     acting_since: float | None = None
+    native_attempt: str | None = None
     hold_s: float = 0.0
     last_tokens: int = 0
     open_tool_gap: bool = False
@@ -37,6 +38,10 @@ class CleanJointV8Program:
     @property
     def maturity(self) -> float:
         return 1.0 + math.log1p(self.turns_observed)
+
+    @property
+    def native_acting(self) -> bool:
+        return self.native_attempt is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +76,19 @@ class CleanJointV8State:
         self.revision += 1
         if self.changed is not None:
             self.changed(ref, program)
+
+    def hold_time(self, program: CleanJointV8Program, turns: int) -> float:
+        hazard = program.hazard if turns >= 2 else self.hazard
+        return acting_hold_ttl(program.last_tokens, turns, hazard.rate(0.0))
+
+    def note_native_completion(self, ref, program, attempt, total_tokens, now) -> None:
+        if program is None or attempt not in program.attempts or program.acting_since is not None:
+            return
+        program.acting_since = now
+        program.native_attempt = attempt
+        program.last_tokens = max(program.last_tokens, total_tokens)
+        program.hold_s = self.hold_time(program, program.turns_observed + 1)
+        self.update(ref, program)
 
 
 CleanJointV8Factors = StrategyFactors[CleanJointV8State, CleanJointV8Program]
@@ -111,6 +129,7 @@ class CleanJointV8Strategy(SchedulingStrategy[CleanJointV8State, CleanJointV8Pro
             self._close_gap(factors, program, event.occurred_at_monotonic_s, returned=True)
         program.attempts.add(event.field("request_id"))
         program.acting_since = None
+        program.native_attempt = None
         factors.global_factors.update(ref, program)
 
     def on_request_finished(self, factors, event):
@@ -131,11 +150,15 @@ class CleanJointV8Strategy(SchedulingStrategy[CleanJointV8State, CleanJointV8Pro
             program.last_tokens = tokens
             program.turns_observed += 1
         state = factors.global_factors
-        if not program.attempts and event.current_status is ProgramStatus.ACTING:
+        if program.native_attempt == attempt:
+            # The owner already opened the hold at the native completion boundary.
+            program.native_attempt = None
+            program.open_tool_gap = completed
+            program.hold_s = state.hold_time(program, program.turns_observed)
+        elif program.acting_since is None and not program.attempts and event.current_status is ProgramStatus.ACTING:
             program.acting_since = event.occurred_at_monotonic_s
             program.open_tool_gap = completed
-            hazard = program.hazard if program.turns_observed >= 2 else state.hazard
-            program.hold_s = acting_hold_ttl(program.last_tokens, program.turns_observed, hazard.rate(0.0))
+            program.hold_s = state.hold_time(program, program.turns_observed)
         state.update(ref, program)
 
     @staticmethod

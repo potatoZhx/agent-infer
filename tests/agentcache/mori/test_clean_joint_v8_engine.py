@@ -21,6 +21,7 @@ from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
 from agentinfer.agentcache.mori.admission import (
@@ -355,6 +356,89 @@ def test_hot_pages_require_an_idle_retry_or_aged_bypass(cpu_worker, monkeypatch,
         assert retries == [()]
 
 
+@pytest.mark.parametrize("ack", ["completed", "returned_first", "aborted"])
+def test_native_completion_protects_pages_before_the_api_report(monkeypatch, ack):
+    clock = [1000.0]
+    monkeypatch.setattr("agentinfer.agentcache.mori.scheduler.monotonic", lambda: clock[0])
+    monkeypatch.setattr("agentinfer.agentcache.mori.schedule_batch.monotonic", lambda: clock[0])
+    monkeypatch.setattr("agentinfer.scheduling.runtime.time.monotonic", lambda: clock[0])
+    owner = make_owner(MoriSyncSchedulerBridge, 12)
+    owner.use_v2_model_runner = owner.use_pp = owner.model_uses_mrope = False
+    owner.needs_kv_cache_zeroing = owner.return_sampling_mask = owner.log_stats = False
+    owner.prev_step_scheduled_req_ids = set()
+    owner.reset_preempted_req_ids = set()
+    owner.grammar_compile_error_reqs = set()
+    owner.encoder_cache_mismatch_reqs = set()
+    owner.encoder_cache_manager = EncoderCacheManager(0)
+    owner.structured_output_manager = SimpleNamespace(accept_tokens=lambda *_: True)
+    owner.kv_event_publisher = SimpleNamespace(publish=lambda _: None)
+    owner.perf_metrics = None
+    owner.connector.build_connector_meta = lambda _: None
+    owner.connector.request_finished = lambda *_: (False, None)
+    owner.connector.get_kv_connector_stats = lambda: None
+    owner.connector.take_events = lambda: []
+    tree = owner.tree_cache
+    copies = []
+    install_cpu_writeback(tree).inline_eviction_writeback = lambda sources, _: copies.extend(sources)
+    resident = _request("R0", (), 17, max_tokens=8)
+    finishing = _request("R1", (), 129)
+    add_request(owner, resident, "resident", program="resident")
+    add_request(owner, finishing, "first")
+    scheduled = owner.schedule()
+    assert scheduled.num_scheduled_tokens == {"R0": 17, "R1": 129}
+    ref = finishing._mori_program_ref
+    program = tree.v8.factors.for_program(ref)
+    (allocated,) = owner.kv_cache_manager.get_blocks("R1").blocks
+    finishing_ids = {block.block_id for block in allocated[:-1]}
+    assert len(finishing_ids) == 8
+    assert all(tree.device.pool.blocks[block_id].ref_cnt == 1 for block_id in finishing_ids)
+    add_request(owner, _request("R2", (), 81))
+
+    if ack == "aborted":
+        assert owner.finish_requests("R1", RequestStatus.FINISHED_ABORTED) == [finishing]
+        owner.program_admission.cancel("first")
+        assert not program.native_acting and not program.open_tool_gap and program.turns_observed == 0
+        assert not program.hazard._spells
+        return
+
+    ids = ["R0", "R1"]
+    result = owner.update_from_output(scheduled, ModelRunnerOutput(ids, {"R0": 0, "R1": 1}, [[101], [102]]))
+    assert result[0].outputs[1].finished
+    assert "R1" not in owner.requests and resident in owner.running
+    assert program.native_acting and program.acting_since == clock[0]
+    assert not program.open_tool_gap and program.last_tokens == 130 and program.turns_observed == 0
+    free = tree.device.pool.get_num_free_blocks()
+    assert tree.v8.hot_count(free, tree.device.free_uncached(), 12) == len(finishing_ids)
+    assert all(tree.v8.is_hot(tree.device.by_id[block_id]) for block_id in finishing_ids)
+    tree.v8.begin(clock[0], set())
+    assert tree.v8.hot_count(free, tree.device.free_uncached(), 12) == len(finishing_ids)
+    tree.v8.note_native_completion(ref, "first", 999, clock[0] + 0.0001)
+    assert (program.acting_since, program.last_tokens) == (1000.0, 130)
+    assert tree.plan_v8(1, V8Protection()) is None
+    clock[0] += 0.0001
+    assert owner.schedule().num_scheduled_tokens == {"R0": 1}
+    assert finishing_ids <= tree.device.by_id.keys()
+    assert not copies
+
+    if ack == "returned_first":
+        clock[0] += 0.001
+        add_request(owner, _request("new", (), 33), "next")
+        assert not program.native_acting and program.acting_since is None
+    clock[0] = 1000.005
+    owner.program_admission.finish("first", 131, 129, 0)
+    owner.program_admission.finish("first", 132, 129, 0)
+    assert not program.native_acting and (program.turns_observed, program.last_tokens) == (1, 131)
+    if ack == "completed":
+        assert program.acting_since == 1000.0 and program.open_tool_gap
+        clock[0] = 1000.010
+        add_request(owner, _request("new", (), 33), "next")
+        assert list(program.hazard._spells) == [(pytest.approx(0.010), True)]
+        assert list(tree.v8.factors.global_factors.hazard._spells) == list(program.hazard._spells)
+    else:
+        assert program.acting_since is None and not program.open_tool_gap
+        assert not program.hazard._spells
+
+
 @pytest.mark.parametrize(("host_pages", "stores"), [(512, 256), (64, 64)])
 def test_decode_shortfall_stages_one_retired_batch_up_to_available_host_space(monkeypatch, host_pages, stores):
     owner = make_owner(MoriSyncSchedulerBridge, 513, host_pages=host_pages)
@@ -389,6 +473,62 @@ def test_decode_shortfall_stages_one_retired_batch_up_to_available_host_space(mo
     assert copies == [(stores, stores)]
     assert tree.device.free_uncached() - 1 == stores - 1
     assert hot_block.block_id in tree.device.by_id
+
+
+def test_protected_reclaim_pads_with_cold_host_victims_when_host_is_full():
+    tree = make_owner(MoriSyncSchedulerBridge, 300, host_pages=300).tree_cache
+    offload = install_cpu_writeback(tree)
+    copies = []
+    offload.inline_eviction_writeback = lambda sources, _: copies.append(sources.copy())
+    cold = add_acting_program(tree, "cold", since=0, hold_s=1)
+    host_only = insert_v8(tree, range(1, 301), cold)
+    backup(tree, host_only)
+    tree.device.pool.evict_blocks({block.block_id for block in host_only})
+    blocks = insert_v8(tree, range(301, 601), cold)
+    tree.v8.begin(10, {cold})
+    assert tree.host.free_uncached() == tree.device.free_uncached() == 0
+    context = V8Protection()
+    plan = tree.plan_v8(1, context)
+    assert len(plan.stores) == len(plan.host_victims) == 1
+    assert tree.stage_v8(1, context) == ()
+    assert copies == [[block.block_id for block in reversed(blocks[-256:])]]
+    assert tree.device.free_uncached() - 1 == 255
+    assert tree.host.free_uncached() == 0
+
+
+@pytest.mark.parametrize("cheapest_pages", [100, 300])
+def test_forced_reclaim_pads_only_the_cheapest_hot_suffix(cheapest_pages):
+    tree = make_owner(MoriSyncSchedulerBridge, cheapest_pages + 300, host_pages=300).tree_cache
+    offload = install_cpu_writeback(tree)
+    copies = []
+    offload.inline_eviction_writeback = lambda sources, _: copies.append(sources.copy())
+    cheap = add_acting_program(tree, "cheap", since=10, hold_s=100)
+    costly = add_acting_program(tree, "costly", since=10, hold_s=100)
+    tree.v8.factors.for_program(costly).turns_observed = 3
+    a = insert_v8(tree, range(1, cheapest_pages + 1), cheap)
+    b = insert_v8(tree, range(301, 601), costly)
+    tree.v8.begin(10, {cheap, costly})
+    assert tree.plan_v8(1, V8Protection()) is None
+    assert tree.stage_v8(1, V8Protection(protect_hot=False)) == ()
+    assert copies == [[block.block_id for block in reversed(a[-256:])]]
+    assert {block.block_id for block in b} <= tree.device.by_id.keys()
+    assert tree.device.free_uncached() - 1 == min(256, cheapest_pages) - 1
+
+
+def test_v8_cached_paths_follow_explicit_device_and_host_invalidation(cache):
+    configure_tree(cache)
+    a, b, c = insert_v8(cache, (71, 72, 73))
+    host_a, host_b, _ = backup(cache, [a, b, c])
+    context = V8Protection()
+    assert cache.plan_v8(1, context).discard == [c.block_id]
+    cache.device.pool.evict_blocks({a.block_id})
+    assert cache.plan_v8(1, context).discard == [c.block_id]
+    cache.host.pool.evict_blocks({host_b.block_id})
+    assert cache.plan_v8(1, context) is None
+    backup(cache, [b])
+    assert cache.plan_v8(1, context).discard == [c.block_id]
+    cache.host.pool.evict_blocks({host_a.block_id})
+    assert cache.plan_v8(1, context) is None
 
 
 def test_reclaim_padding_leaves_hot_running_and_shared_pages_on_device():

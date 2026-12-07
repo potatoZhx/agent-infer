@@ -20,6 +20,7 @@ from vllm.v1.request import Request, RequestStatus
 from agentinfer.agentcache.mori.connector import MoriCPUOffloadConnector
 from agentinfer.agentcache.mori.decision_trace import DecisionTrace
 from agentinfer.agentcache.mori.hiradix import LOAD_BACK_THRESHOLD, HiRadix, V8Protection
+from agentinfer.agentcache.mori.ipc import ATTEMPT_ARG
 from agentinfer.agentcache.mori.kv_cache_manager import MoriKVCacheManager
 from agentinfer.agentcache.mori.programs import request_program
 from agentinfer.agentcache.mori.schedule_batch import ScheduleBatch
@@ -36,6 +37,7 @@ from agentinfer.scheduling.clean_joint.v8 import (
     tail_preference,
     waiting_score,
 )
+from agentinfer.scheduling.domain import ProgramRef
 
 logger = init_logger("vllm.agentinfer.mori.scheduler")
 
@@ -1233,18 +1235,21 @@ class MoriScheduler(Scheduler):
                     self.policy_trace.blocked(request, "resident_resource_exhausted")
                 break
 
-    def _schedule_v8(self, chunked, decode, waiting, holding, throttle_prefills):
-        tree = self.tree_cache
-        index = tree.v8
-        selected = ScheduleBatch(self, throttle_prefills)
-        batch = PrefillBatch()
+    def _v8_running_refs(self, index):
         running_refs = set()
         for request in self.running:
             ref = request_program(request)
             program = index.factors.for_program(ref)
             if program is not None and program.acting_since is None and not request.is_finished():
                 running_refs.add(ref)
-        index.begin(selected.timestamp, running_refs)
+        return running_refs
+
+    def _schedule_v8(self, chunked, decode, waiting, holding, throttle_prefills):
+        tree = self.tree_cache
+        index = tree.v8
+        selected = ScheduleBatch(self, throttle_prefills)
+        batch = PrefillBatch()
+        index.begin(selected.timestamp, self._v8_running_refs(index))
         pool = tree.device.pool
         free, unused = pool.get_num_free_blocks(), tree.device.free_uncached()
         hot = index.hot_count(free, unused, pool.num_gpu_blocks - 1)
@@ -1445,16 +1450,18 @@ class MoriScheduler(Scheduler):
         return pending
 
     def update_from_output(self, scheduler_output, model_runner_output):
+        index = self.tree_cache.v8
         previous_outputs = {
-            request_id: request.num_output_tokens
+            request_id: (request, request.num_output_tokens, request_program(request) if index else None)
             for request_id in model_runner_output.req_ids
-            if (request := self.requests.get(request_id)) is not None
+            if (request := self.requests.get(request_id)) is not None and not request.is_finished()
         }
         outputs = super().update_from_output(scheduler_output, model_runner_output)
         if self.policy_trace is not None:
             self.policy_trace.completed(scheduler_output)
         self._finish_failed_decodes(outputs)
-        for request_id, previous_output_tokens in previous_outputs.items():
+        completed = {}
+        for request_id, (prior, previous_output_tokens, ref) in previous_outputs.items():
             request = self.requests.get(request_id)
             if request is not None and not request.is_finished():
                 confirmed = request.num_computed_tokens - request.num_in_flight_tokens
@@ -1463,6 +1470,25 @@ class MoriScheduler(Scheduler):
                     confirmed,
                     refresh_existing=previous_output_tokens == 0 and request.num_output_tokens > 0,
                 )
+            elif isinstance(ref, ProgramRef) and prior.status in (
+                RequestStatus.FINISHED_STOPPED,
+                RequestStatus.FINISHED_LENGTH_CAPPED,
+            ):
+                params = prior.sampling_params
+                attempt = (params.extra_args or {}).get(ATTEMPT_ARG) if params is not None else None
+                # Retain the Request through native removal to include the final
+                # accepted output tokens in the provisional context length.
+                if isinstance(attempt, str):
+                    completed[ref] = max(completed.get(ref, (0, "")), (prior.num_tokens, attempt))
+        if completed:
+            for request in self.requests.values():
+                if not request.is_finished():
+                    completed.pop(request_program(request), None)
+            if completed:
+                now = monotonic()
+                index.begin(now, self._v8_running_refs(index))
+                for ref, (total_tokens, attempt) in completed.items():
+                    index.note_native_completion(ref, attempt, total_tokens, now)
         if (trace := self.decision_trace) is not None:
             trace.emit(
                 "result",
