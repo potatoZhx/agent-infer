@@ -1,0 +1,7 @@
+已在 `clean-joint-20261204` 实现 CleanJoint V3。
+
+- **ACTING 保护**。成熟会话按前缀重建成本和已观测的工具返回率确定 2.5–8 秒 TTL，大前缀默认约 5 秒，未成熟会话为 1.5 秒。调度事件在截止时释放保护，冷请求立即重新参与准入。热请求仍可复用受保护页。保留了 48-token 解码余量和等待 180 秒后的线性 aging。[TTL 策略](/data/zx/agent-kvc/.worktrees/clean-joint-20261204/agentinfer/scheduling/clean_joint/core.py:199) [准入逻辑](/data/zx/agent-kvc/.worktrees/clean-joint-20261204/agentinfer/agentcache/mori/clean_joint_scheduler.py:198)
+- **零空转覆盖**。无运行请求且无待恢复请求时，按返回 hazard 和 ACTING 起始时间选择受保护的牺牲页。必要时直接回收无 DRAM 副本的空闲缓存，后续命中缺失时重算。[回收逻辑](/data/zx/agent-kvc/.worktrees/clean-joint-20261204/agentinfer/agentcache/mori/clean_joint.py:284) [同步与异步回归](/data/zx/agent-kvc/.worktrees/clean-joint-20261204/tests/agentcache/mori/test_clean_joint_native.py:1083)
+- **热路径**。`ready()` 只更新 owner 计数和该 owner 的叶节点，移除了逐块哈希遍历。低压准入复用已有的 HBM 匹配结果。[owner 更新](/data/zx/agent-kvc/.worktrees/clean-joint-20261204/agentinfer/agentcache/mori/clean_joint.py:58) [低压回归](/data/zx/agent-kvc/.worktrees/clean-joint-20261204/tests/agentcache/mori/test_clean_joint_native.py:104)
+
+CPU pytest **451 通过，1 项取消选择**。取消项依赖历史模拟器产物。回归覆盖精确到期、冷热准入、零空转和 `future_oracle_reads == 0`。`ruff check`、`ruff format --check` 和 `git diff --check` 均通过。GPU 命中率和步时未实测。[CPU 日志](/data/zx/agent-kvc/.worktrees/clean-joint-20261204/.pytest_cache/clean-joint-v3-pytest.log:35) [静态检查](/data/zx/agent-kvc/.worktrees/clean-joint-20261204/.pytest_cache/clean-joint-v3-static.log:1)

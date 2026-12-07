@@ -1,0 +1,1 @@
+{"backends":{"vllm-local":{"cache_config":{"total_tokens_capacity":1940000,"cpu_total_tokens_capacity":1940016}}}}

@@ -1,0 +1,262 @@
+{
+  "schema_version": "1",
+  "run_id": "replay",
+  "tasks": {
+    "completed": 32,
+    "failed": 0,
+    "with_patch": 0,
+    "duration_seconds": {
+      "mean": 891.2935191667057,
+      "p50": 704.2976776007563,
+      "p95": 1801.4803670590743,
+      "p99": 2237.882314648871
+    }
+  },
+  "requests": {
+    "requests": 2435,
+    "successful_requests": 2435,
+    "failed_requests": 0,
+    "input_tokens": 82395698,
+    "output_tokens": 452852,
+    "cache_creation_input_tokens": null,
+    "cached_input_tokens": 71905840,
+    "prefix_cache_hit_rate": null,
+    "latency_seconds": {
+      "mean": 6.854583884914859,
+      "p50": 1.8016653396189213,
+      "p95": 26.514736876450428,
+      "p99": 123.94173077587038
+    },
+    "ttft_seconds": {
+      "mean": 5.322681802215181,
+      "p50": 0.32647999189794064,
+      "p95": 23.691314267180836,
+      "p99": 123.10370041236281
+    }
+  },
+  "router": {
+    "applicable": false,
+    "events": {}
+  },
+  "vllm": {
+    "available": true,
+    "reason": null,
+    "counter_reset_detected": false,
+    "lifecycle_verified": true,
+    "latency_breakdown_seconds": {
+      "queue_time": {
+        "count": 2435,
+        "sum": 11909.426628101617,
+        "mean": 4.890934960206003
+      },
+      "prefill_time": {
+        "count": 2435,
+        "sum": 744.123559685424,
+        "mean": 0.3055948910412419
+      },
+      "decode_time": {
+        "count": 2435,
+        "sum": 3740.899528171867,
+        "mean": 1.5363037076681179
+      },
+      "inference_time": {
+        "count": 2435,
+        "sum": 4485.023087857291,
+        "mean": 1.84189859870936
+      },
+      "ttft": {
+        "count": 2435,
+        "sum": 12886.735414981842,
+        "mean": 5.292293804920674
+      },
+      "e2e_latency": {
+        "count": 2435,
+        "sum": 16626.436492443085,
+        "mean": 6.828105335705579
+      }
+    },
+    "counters": {
+      "vllm:prefix_cache_hits_total": 51396384.0,
+      "vllm:prefix_cache_queries_total": 82395698.0,
+      "vllm:prompt_tokens_total": 82395698.0,
+      "vllm:prompt_tokens_cached_total": 71905840.0
+    },
+    "request_finished_by_reason": {
+      "stop": 0,
+      "length": 2435,
+      "abort": 0,
+      "error": 0,
+      "repetition": 0
+    },
+    "prefix_cache_hit_rate": 0.6237750907820454,
+    "prompt_token_hit_rate": 0.8726892513247476
+  },
+  "correctness": {
+    "available": false,
+    "reason": "not applicable to Replay",
+    "metadata": {}
+  },
+  "source_health": {
+    "available": 7,
+    "unavailable": 0,
+    "not_applicable": 0,
+    "reasons": [],
+    "sources": {
+      "request_trace": [
+        {
+          "source": "request_trace",
+          "path": "/data/zx/agent-kvc/results/clean-joint-20261203/stage_a_v4/gpu_ab_20261206T085857Z_3427664/pair-01/swe/clean_joint/replay/requests.jsonl",
+          "available": true,
+          "reason": null,
+          "metadata": {},
+          "applicable": true
+        }
+      ],
+      "replay_source_analysis": [
+        {
+          "source": "replay_source_analysis",
+          "path": "/data/zx/agent-kvc/results/clean-joint-20261203/stage_a_v4/gpu_ab_20261206T085857Z_3427664/pair-01/swe/clean_joint/replay/replay-source-analysis.json",
+          "available": true,
+          "reason": null,
+          "metadata": {},
+          "applicable": true
+        }
+      ],
+      "replay_plan": [
+        {
+          "source": "replay_plan",
+          "path": "/data/zx/agent-kvc/results/clean-joint-20261203/stage_a_v4/gpu_ab_20261206T085857Z_3427664/pair-01/swe/clean_joint/replay/replay-plan.json",
+          "available": true,
+          "reason": null,
+          "metadata": {},
+          "applicable": true
+        }
+      ],
+      "replay_preparation": [
+        {
+          "source": "replay_preparation",
+          "path": "/data/zx/agent-kvc/results/clean-joint-20261203/stage_a_v4/gpu_ab_20261206T085857Z_3427664/pair-01/swe/clean_joint/replay/evidence/replay_preparation.json",
+          "available": true,
+          "reason": null,
+          "metadata": {},
+          "applicable": true
+        }
+      ],
+      "vllm_start": [
+        {
+          "source": "vllm_start",
+          "path": "/data/zx/agent-kvc/results/clean-joint-20261203/stage_a_v4/gpu_ab_20261206T085857Z_3427664/pair-01/swe/clean_joint/replay/evidence/vllm_metrics_start.prom",
+          "available": true,
+          "reason": null,
+          "metadata": {},
+          "applicable": true
+        }
+      ],
+      "replay_execution": [
+        {
+          "source": "replay_execution",
+          "path": "/data/zx/agent-kvc/results/clean-joint-20261203/stage_a_v4/gpu_ab_20261206T085857Z_3427664/pair-01/swe/clean_joint/replay/replay-execution.json",
+          "available": true,
+          "reason": null,
+          "metadata": {},
+          "applicable": true
+        }
+      ],
+      "vllm_end": [
+        {
+          "source": "vllm_end",
+          "path": "/data/zx/agent-kvc/results/clean-joint-20261203/stage_a_v4/gpu_ab_20261206T085857Z_3427664/pair-01/swe/clean_joint/replay/evidence/vllm_metrics_end.prom",
+          "available": true,
+          "reason": null,
+          "metadata": {},
+          "applicable": true
+        }
+      ]
+    }
+  },
+  "lifecycle": {
+    "status": "completed",
+    "error": null,
+    "finalization_errors": [],
+    "proxy_close": null
+  },
+  "run_wall_time_seconds": 2395.709686,
+  "request_throughput_per_second": 1.0164002818161164,
+  "input_token_throughput_per_second": 34393.022861452,
+  "output_token_throughput_per_second": 189.02624247268665,
+  "execution": {
+    "available": true,
+    "reason": null,
+    "metadata": {
+      "workload_fingerprint": "1f95cea9db1bba16243e9e38f6410b0d9fe7081cf5e619bbbe2552825c47a656",
+      "prompt_prepare_seconds": 261.5595022831112,
+      "max_prompt_prepare_seconds": 1.1492940913885832,
+      "max_scheduler_lag_seconds": 0.5819528941065073,
+      "planned_tasks": 32,
+      "completed_tasks": 32,
+      "failed_tasks": 0,
+      "planned_requests": 2435,
+      "source_zero_output_requests": 0,
+      "zero_output_requests_observed_one_token": 0,
+      "planned_timing_dependency_nodes": 0,
+      "materialized_request_nodes": 2435,
+      "attempted_requests": 2435,
+      "successful_requests": 2435,
+      "failed_requests": 0,
+      "pre_send_failed_requests": 0,
+      "dependency_skipped_requests": 0,
+      "timing_dependency_nodes": 0,
+      "lead_title_requests": 32,
+      "lead_name_requests": 28,
+      "lead_main_requests": 32,
+      "planned_context_modes": {
+        "none": 0,
+        "independent": 196,
+        "append": 2214,
+        "trim": 25,
+        "reset": 0
+      },
+      "prompt_calibration_adjustments": {
+        "pad": 2408,
+        "trim": 27,
+        "trim_and_pad": 0,
+        "reset": 0,
+        "reset_and_pad": 0
+      },
+      "prompt_calibration_exact_requests": 2435,
+      "prompt_calibration_tolerated_requests": 0,
+      "prompt_calibration_repair_attempts": 0,
+      "prompt_calibration_signed_residual_tokens": 0,
+      "prompt_calibration_absolute_residual_tokens": 0,
+      "prompt_calibration_max_absolute_residual_tokens": 0,
+      "prompt_calibration_mean_absolute_residual_tokens": 0.0,
+      "prompt_calibration_requests_over_tolerance": 0,
+      "requested_filler_tokens": 3843910,
+      "actual_prompt_token_gain": 3843910,
+      "trimmed_current_user_tokens": 0,
+      "trimmed_current_user_characters": 0,
+      "backend_input_checked_requests": 2435,
+      "backend_input_requests_over_tolerance": 0,
+      "backend_input_max_absolute_residual_tokens": 0,
+      "trimmed_filler_tokens": 857,
+      "source_prefix_tokens": 0,
+      "effective_prefix_tokens": 0,
+      "prefix_shortfall_tokens": 0,
+      "requests_with_prefix_shortfall": 0,
+      "cache_usage_coverage_requests": 2435,
+      "observed_cached_tokens": 71905840,
+      "snapshot_cache_usage_coverage": 0,
+      "snapshot_observed_cached_tokens": 0,
+      "first_request_cache_usage_coverage": 196,
+      "first_request_observed_cached_tokens": 202512,
+      "continuation_cache_usage_coverage": 2239,
+      "continuation_observed_cached_tokens": 71703328,
+      "setup_seconds": 0.4334745891392231,
+      "complete_replay": true
+    }
+  },
+  "cli": {
+    "entrypoint": "/data/zx/agent-kvc/results/mori-main-parity-20261124/round-11/replay_original_client.py",
+    "adapter": "Archived SGLang client Chat renderer with compatible AgentInfer vLLM engine"
+  }
+}

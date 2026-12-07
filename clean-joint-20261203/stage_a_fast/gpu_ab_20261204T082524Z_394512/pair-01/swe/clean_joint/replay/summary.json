@@ -1,0 +1,222 @@
+{
+  "schema_version": "1",
+  "run_id": "replay",
+  "tasks": {
+    "completed": 3,
+    "failed": 29,
+    "with_patch": 0,
+    "duration_seconds": {
+      "mean": 2374.383640200773,
+      "p50": 1049.8053024224937,
+      "p95": 5197.893260723632,
+      "p99": 5198.174806782659
+    }
+  },
+  "requests": {
+    "requests": 884,
+    "successful_requests": 839,
+    "failed_requests": 45,
+    "input_tokens": 21203670,
+    "output_tokens": 133464,
+    "cache_creation_input_tokens": null,
+    "cached_input_tokens": 8335888,
+    "prefix_cache_hit_rate": null,
+    "latency_seconds": {
+      "mean": 82.68318426920253,
+      "p50": 6.531309202313423,
+      "p95": 120.21419853204681,
+      "p99": 3602.509264764711
+    },
+    "ttft_seconds": {
+      "mean": 4.979003206484204,
+      "p50": 1.681541807949543,
+      "p95": 10.160373887978494,
+      "p99": 79.99042511824518
+    }
+  },
+  "router": {
+    "applicable": false,
+    "events": {}
+  },
+  "vllm": {
+    "available": false,
+    "reason": "metrics_capture_failed: All connection attempts failed",
+    "counter_reset_detected": false,
+    "lifecycle_verified": false,
+    "latency_breakdown_seconds": {},
+    "counters": {},
+    "request_finished_by_reason": {},
+    "prefix_cache_hit_rate": null,
+    "prompt_token_hit_rate": null
+  },
+  "correctness": {
+    "available": false,
+    "reason": "not applicable to Replay",
+    "metadata": {}
+  },
+  "source_health": {
+    "available": 6,
+    "unavailable": 1,
+    "not_applicable": 0,
+    "reasons": [
+      "All connection attempts failed"
+    ],
+    "sources": {
+      "request_trace": [
+        {
+          "source": "request_trace",
+          "path": "/data/zx/agent-kvc/results/clean-joint-20261203/stage_a_fast/gpu_ab_20261204T082524Z_394512/pair-01/swe/clean_joint/replay/requests.jsonl",
+          "available": true,
+          "reason": null,
+          "metadata": {},
+          "applicable": true
+        }
+      ],
+      "replay_source_analysis": [
+        {
+          "source": "replay_source_analysis",
+          "path": "/data/zx/agent-kvc/results/clean-joint-20261203/stage_a_fast/gpu_ab_20261204T082524Z_394512/pair-01/swe/clean_joint/replay/replay-source-analysis.json",
+          "available": true,
+          "reason": null,
+          "metadata": {},
+          "applicable": true
+        }
+      ],
+      "replay_plan": [
+        {
+          "source": "replay_plan",
+          "path": "/data/zx/agent-kvc/results/clean-joint-20261203/stage_a_fast/gpu_ab_20261204T082524Z_394512/pair-01/swe/clean_joint/replay/replay-plan.json",
+          "available": true,
+          "reason": null,
+          "metadata": {},
+          "applicable": true
+        }
+      ],
+      "replay_preparation": [
+        {
+          "source": "replay_preparation",
+          "path": "/data/zx/agent-kvc/results/clean-joint-20261203/stage_a_fast/gpu_ab_20261204T082524Z_394512/pair-01/swe/clean_joint/replay/evidence/replay_preparation.json",
+          "available": true,
+          "reason": null,
+          "metadata": {},
+          "applicable": true
+        }
+      ],
+      "vllm_start": [
+        {
+          "source": "vllm_start",
+          "path": "/data/zx/agent-kvc/results/clean-joint-20261203/stage_a_fast/gpu_ab_20261204T082524Z_394512/pair-01/swe/clean_joint/replay/evidence/vllm_metrics_start.prom",
+          "available": true,
+          "reason": null,
+          "metadata": {},
+          "applicable": true
+        }
+      ],
+      "replay_execution": [
+        {
+          "source": "replay_execution",
+          "path": "/data/zx/agent-kvc/results/clean-joint-20261203/stage_a_fast/gpu_ab_20261204T082524Z_394512/pair-01/swe/clean_joint/replay/replay-execution.json",
+          "available": true,
+          "reason": null,
+          "metadata": {},
+          "applicable": true
+        }
+      ],
+      "vllm_end": [
+        {
+          "source": "vllm_end",
+          "path": "/data/zx/agent-kvc/results/clean-joint-20261203/stage_a_fast/gpu_ab_20261204T082524Z_394512/pair-01/swe/clean_joint/replay/evidence/vllm_metrics_end.prom",
+          "available": false,
+          "reason": "All connection attempts failed",
+          "metadata": {},
+          "applicable": true
+        }
+      ]
+    }
+  },
+  "lifecycle": {
+    "status": "failed",
+    "error": "Replay did not complete all planned requests",
+    "finalization_errors": [],
+    "proxy_close": null
+  },
+  "run_wall_time_seconds": 5198.195179,
+  "request_throughput_per_second": 0.17005902424965486,
+  "input_token_throughput_per_second": 4079.044604877465,
+  "output_token_throughput_per_second": 25.675065172461466,
+  "execution": {
+    "available": true,
+    "reason": null,
+    "metadata": {
+      "workload_fingerprint": "1f95cea9db1bba16243e9e38f6410b0d9fe7081cf5e619bbbe2552825c47a656",
+      "prompt_prepare_seconds": 138.14199050329626,
+      "max_prompt_prepare_seconds": 1.191105468198657,
+      "max_scheduler_lag_seconds": 0.4015689007937908,
+      "planned_tasks": 32,
+      "completed_tasks": 3,
+      "failed_tasks": 29,
+      "planned_requests": 2435,
+      "source_zero_output_requests": 0,
+      "zero_output_requests_observed_one_token": 0,
+      "planned_timing_dependency_nodes": 0,
+      "materialized_request_nodes": 2435,
+      "attempted_requests": 884,
+      "successful_requests": 839,
+      "failed_requests": 45,
+      "pre_send_failed_requests": 83,
+      "dependency_skipped_requests": 1468,
+      "timing_dependency_nodes": 0,
+      "lead_title_requests": 32,
+      "lead_name_requests": 28,
+      "lead_main_requests": 32,
+      "planned_context_modes": {
+        "none": 0,
+        "independent": 196,
+        "append": 2214,
+        "trim": 25,
+        "reset": 0
+      },
+      "prompt_calibration_adjustments": {
+        "pad": 873,
+        "trim": 11,
+        "trim_and_pad": 0,
+        "reset": 0,
+        "reset_and_pad": 0
+      },
+      "prompt_calibration_exact_requests": 884,
+      "prompt_calibration_tolerated_requests": 0,
+      "prompt_calibration_repair_attempts": 0,
+      "prompt_calibration_signed_residual_tokens": 0,
+      "prompt_calibration_absolute_residual_tokens": 0,
+      "prompt_calibration_max_absolute_residual_tokens": 0,
+      "prompt_calibration_mean_absolute_residual_tokens": 0.0,
+      "prompt_calibration_requests_over_tolerance": 0,
+      "requested_filler_tokens": 1518395,
+      "actual_prompt_token_gain": 1518395,
+      "trimmed_current_user_tokens": 0,
+      "trimmed_current_user_characters": 0,
+      "backend_input_checked_requests": 852,
+      "backend_input_requests_over_tolerance": 0,
+      "backend_input_max_absolute_residual_tokens": 0,
+      "trimmed_filler_tokens": 339,
+      "source_prefix_tokens": 0,
+      "effective_prefix_tokens": 0,
+      "prefix_shortfall_tokens": 0,
+      "requests_with_prefix_shortfall": 0,
+      "cache_usage_coverage_requests": 852,
+      "observed_cached_tokens": 8451424,
+      "snapshot_cache_usage_coverage": 0,
+      "snapshot_observed_cached_tokens": 0,
+      "first_request_cache_usage_coverage": 92,
+      "first_request_observed_cached_tokens": 51952,
+      "continuation_cache_usage_coverage": 760,
+      "continuation_observed_cached_tokens": 8399472,
+      "setup_seconds": 0.4380820970982313,
+      "complete_replay": false
+    }
+  },
+  "cli": {
+    "entrypoint": "/data/zx/agent-kvc/results/mori-main-parity-20261124/round-11/replay_original_client.py",
+    "adapter": "Archived SGLang client Chat renderer with compatible AgentInfer vLLM engine"
+  }
+}

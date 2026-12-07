@@ -1,0 +1,5 @@
+**V7 未达到 6%–15% 的突破目标。** 最快的 V7-B 相对 V6 将模拟 MK 降低 **5.98%**，Slot Mean JCT 和 Common Mean JCT 只降低 **0.20%** 和 **1.52%**。同时守住两个对照的 `replay-15` 和 TTFT P99 时，最大 MK 收益为 **5.00%**。 [结果判定](/data/zx/agent-kvc/results/clean-joint-20261203/v7_ws_sweep/diagnosis.json:35)
+
+建议**保留 V6 为默认**。若只选一个 L20X 实验臂，选 **V7-B，α=0.90、β=1.05、min_cohort=6、LIFO**。CPU 对照复现了 V6 的 MK 和平均 JCT 优势，但 V6 模拟 prefill 为 **12.812M**，实机为 **9.812M**，重新拟合仍未通过联合校准。 [基线与实现公式](/data/zx/agent-kvc/results/clean-joint-20261203/v7_ws_sweep/v7_ws_sweep_report.md:5)
+
+145 场 CPU 回放均通过审计，每场完成 2,435 个请求和 196 次终轮释放，`future_oracle_reads == 0`。未运行 GPU。为遵守写入白名单，报告保存在 `v7_ws_sweep/` 内。 [中文报告](/data/zx/agent-kvc/results/clean-joint-20261203/v7_ws_sweep/v7_ws_sweep_report.md:1) · [完整对比 CSV](/data/zx/agent-kvc/results/clean-joint-20261203/v7_ws_sweep/comparison.csv:1) · [验证日志](/data/zx/agent-kvc/results/clean-joint-20261203/v7_ws_sweep/validation.log:1) · [重拟合日志](/data/zx/agent-kvc/results/clean-joint-20261203/v7_ws_sweep/calibration_check.log:10)
