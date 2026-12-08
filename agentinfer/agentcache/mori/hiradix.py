@@ -78,6 +78,7 @@ class _EvictionPlan:
     discard: list[int] = field(default_factory=list)
     stores: list[int] = field(default_factory=list)
     host_victims: list[int] = field(default_factory=list)
+    cold: set[int] = field(default_factory=set)
 
 
 class _V8Index:
@@ -112,6 +113,7 @@ class _V8Index:
         self.drain_cohort = None
         self.decode_due = False
         self.capped = set()
+        self.v9 = None
 
     def note_native_completion(self, ref, attempt, total_tokens, now):
         self.factors.global_factors.note_native_completion(
@@ -152,6 +154,9 @@ class _V8Index:
                 stack.extend(node.children.values())
 
     def changed(self, ref, program):
+        if self.v9 is not None:
+            self.v9.changed(ref, program)
+            return
         self.densities.clear()
         self.last_no_admit_state = None
         for scale in range(2):
@@ -292,6 +297,8 @@ class _V8Index:
         )
 
     def _retention(self, bucket, host):
+        if self.v9 is not None:
+            return self.v9.retention(bucket, host)
         retention = 1
         density = 0.0
         live = 0
@@ -377,6 +384,10 @@ class HiRadix:
         if self.v8 is not None or self.pages or self.placement.current_ref is None:
             raise RuntimeError("CleanJoint V8 requires a fresh tree with an exact-generation resolver")
         self.v8 = _V8Index(self, factors, config)
+        if config.version == "v9":
+            from agentinfer.agentcache.mori.clean_joint_v9 import NativeV9
+
+            self.v8.v9 = NativeV9(self, self.v8)
         factors.global_factors.changed = self.v8.changed
 
     def unbind_v8(self) -> None:
@@ -507,7 +518,12 @@ class HiRadix:
         # Native load ownership can outlive the tree projection after cancel.
         controller = self.cache_controller
         return controller is not None and bool(
-            controller._reqs_to_load or controller._pending_finished_stores or controller.has_pending_evictions()
+            controller._reqs_to_load
+            or controller._pending_finished_stores
+            or controller.has_pending_evictions()
+            or self.v8 is not None
+            and self.v8.v9 is not None
+            and controller._in_flight_store_gpu_blocks
         )
 
     def eviction_blocks_pending(self, blocks: tuple[int, ...]) -> bool:
@@ -781,6 +797,7 @@ class HiRadix:
         batch_start = shortage
         padding_owner = None
         padding_parent = None
+        pending_backing = set()
         while heap and shortage > -extra_batch:
             priority, page, ids, backed, host_revision, owner = heappop(heap)
             if host_revision != len(host_removed):
@@ -834,9 +851,20 @@ class HiRadix:
                         host_held.add(backed)
                     else:
                         mandatory = len(ids) <= shortage
-                        if controller is not None and not host_free:
+                        if (
+                            index.v9 is not None
+                            and not page.host
+                            and all(not child.host for child in page.children.values())
+                        ):
+                            plan.cold.update(ids)
+                            plan.discard.extend(ids)
+                            shortage -= len(ids)
+                            ids = []
+                        elif controller is not None and not host_free:
                             host_free += host_victim(cold_only=context.protect_hot and not mandatory)
-                        if controller is None or not host_free:
+                        if not ids:
+                            pass
+                        elif controller is None or not host_free:
                             if mandatory:
                                 continue
                             # Keep the last replica when padding would need another
@@ -844,9 +872,12 @@ class HiRadix:
                             plan.discard.extend(ids[:-1])
                             shortage -= len(ids) - 1
                             break
-                        host_free -= 1
-                        plan.stores.append(ids.pop())
-                        shortage -= 1
+                        else:
+                            host_free -= 1
+                            plan.stores.append(ids.pop())
+                            if index.v9 is not None:
+                                pending_backing.add(page)
+                            shortage -= 1
             plan.discard.extend(ids)
             shortage -= len(ids)
             if can_pad:
@@ -863,9 +894,12 @@ class HiRadix:
                         heappush(heap, candidate)
         return plan if shortage <= 0 else None
 
-    def stage_v8(self, shortage: int, context: V8Protection) -> tuple[int, ...] | None:
-        extra_batch = 0 if context.hbm_return else max(0, V8_RECLAIM_BATCH_PAGES - shortage)
-        plan = self.plan_v8(shortage, context, extra_batch=extra_batch)
+    def stage_v8(self, shortage: int, context: V8Protection, *, plan=None) -> tuple[int, ...] | None:
+        if plan is None:
+            extra_batch = (
+                0 if context.hbm_return or self.v8.v9 is not None else max(0, V8_RECLAIM_BATCH_PAGES - shortage)
+            )
+            plan = self.plan_v8(shortage, context, extra_batch=extra_batch)
         if plan is None:
             if self.policy_trace is not None:
                 self.policy_trace.emit("v8_writeback", status="blocked", shortfall=shortage)
@@ -1576,6 +1610,8 @@ class _TierIndex:
         replicas = self.replicas(page)
         del replicas[block_id]
         if index is not None and not replicas:
+            if index.v9 is not None:
+                index.v9.removed(page, "dram" if self.host else "hbm")
             index.invalidate_path(page, index.paths)
         if not self.host:
             # Explicit invalidation can remove even a pinned canonical replica.

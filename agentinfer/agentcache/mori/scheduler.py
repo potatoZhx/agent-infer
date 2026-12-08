@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from time import monotonic
+from time import monotonic, perf_counter_ns
 
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
@@ -754,7 +754,7 @@ class MoriScheduler(Scheduler):
         )
         return offer, None
 
-    def _v8_fit(self, offer, resident, *, released=frozenset(), guaranteed_private=0):
+    def _v8_fit(self, offer, resident, *, released=frozenset(), guaranteed_private=0, check_reclaim=True):
         tree = self.tree_cache
         context = offer.protection
         pool = tree.device.pool
@@ -793,7 +793,7 @@ class MoriScheduler(Scheduler):
                 return "native_full_isl", deficit, overlap
         shortage = resident + offer.demand + offer.watermark - unused
         if shortage > free - unused or (
-            shortage > 0 and tree.plan_v8(shortage, context, released_pins=released) is None
+            check_reclaim and shortage > 0 and tree.plan_v8(shortage, context, released_pins=released) is None
         ):
             return "reclaim_unavailable", deficit, overlap
         return None, deficit, overlap
@@ -821,7 +821,7 @@ class MoriScheduler(Scheduler):
         free = pool.get_num_free_blocks()
         unused = tree.device.free_uncached()
         hot = tree.v8.hot_count(free, unused, pool.num_gpu_blocks - 1)
-        tree.v8.protection = V8Protection(protect_hot=outstanding + hot <= free)
+        tree.v8.protection = V8Protection(protect_hot=tree.v8.v9 is None and outstanding + hot <= free)
         try:
             limit = selected.remaining(self._prefill_step_budget())
             if prefill:
@@ -1263,6 +1263,8 @@ class MoriScheduler(Scheduler):
     def _schedule_v8(self, chunked, decode, waiting, holding, throttle_prefills):
         tree = self.tree_cache
         index = tree.v8
+        v9 = index.v9
+        step_started = perf_counter_ns() if v9 is not None else 0
         selected = ScheduleBatch(self, throttle_prefills)
         batch = PrefillBatch()
         index.begin(selected.timestamp, self._v8_running_refs(index))
@@ -1281,7 +1283,13 @@ class MoriScheduler(Scheduler):
                 if not selected.tokens and not selected.defer_prefills:
                     self._v8_resident(selected, chunked, ledger, batch, prefill=True)
                     if self.pause_state == PauseState.UNPAUSED and (waiting or holding):
-                        admissions_skipped = not self._v8_admissions(selected, waiting, holding, ledger, batch)
+                        admissions_skipped = not (
+                            self._v8_admissions(selected, waiting, holding, ledger, batch)
+                            if v9 is None
+                            else v9.admissions(self, selected, waiting, holding, ledger, batch)
+                        )
+                    if v9 is not None and batch.tokens and not tree.evictions_pending():
+                        self._v8_resident(selected, decode, ledger, batch, prefill=False)
                     _, outstanding = self.get_request_counts()
                     self.prefill_capacity_bound = outstanding > len(self.deferred_waiting)
                 if not selected.tokens:
@@ -1308,6 +1316,8 @@ class MoriScheduler(Scheduler):
             index.protection = None
             tree.finish_native_schedule()
             tree.release_unused_hits()
+            if v9 is not None:
+                v9.step_ns.observe(perf_counter_ns() - step_started)
 
     def _schedule_batch(self, chunked, decode, waiting, holding, throttle_prefills):
         tree = self.tree_cache
@@ -1496,6 +1506,8 @@ class MoriScheduler(Scheduler):
                 # accepted output tokens in the provisional context length.
                 if isinstance(attempt, str):
                     completed[ref] = max(completed.get(ref, (0, "")), (prior.num_tokens, attempt))
+                    if index.v9 is not None:
+                        index.v9.note_completion(ref, prior, monotonic())
         if completed:
             for request in self.requests.values():
                 if not request.is_finished():

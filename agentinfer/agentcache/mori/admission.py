@@ -111,9 +111,9 @@ class MoriProgramAdmissionController:
         self.observation = cache.observe_backend()
         self._backend = self._backend_pool()
         self.clean_joint = isinstance(config, CleanJointConfig)
-        self.v8 = self.clean_joint and config.version == "v8"
+        self.v8 = self.clean_joint and config.version in ("v8", "v9")
         strategy = "clean_joint" if self.clean_joint else "mori"
-        self.policy_trace = PolicyTrace.from_environment("clean_joint_v8" if self.v8 else strategy)
+        self.policy_trace = PolicyTrace.from_environment(f"clean_joint_{config.version}" if self.v8 else strategy)
         _, builder = PROGRAM_STRATEGIES[strategy]
         components = builder(config)
         self.runtime = ProgramScheduler(

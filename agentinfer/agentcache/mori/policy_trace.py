@@ -58,8 +58,12 @@ class PolicyTrace:
     @classmethod
     def from_environment(cls, strategy):
         path = environ.get(TRACE_ENV)
-        if path and strategy in {"mori", "clean_joint", "clean_joint_v8"}:
-            return cls(path, strategy, extended=strategy == "clean_joint_v8" or environ.get(TRACE_VERSION_ENV) == "2")
+        if path and strategy in {"mori", "clean_joint", "clean_joint_v8", "clean_joint_v9"}:
+            return cls(
+                path,
+                strategy,
+                extended=strategy in {"clean_joint_v8", "clean_joint_v9"} or environ.get(TRACE_VERSION_ENV) == "2",
+            )
         return None
 
     def __init__(self, path, strategy, *, extended=True):
@@ -79,20 +83,20 @@ class PolicyTrace:
         self.page_bytes = None
         self.owner = None
         self.dma_timer = None
-        if strategy == "clean_joint_v8":
+        if strategy in {"clean_joint_v8", "clean_joint_v9"}:
             self.v8_candidates = []
             self._v8_signature = frozenset()
             self._v8_drain = None
         self.emit(
             "start",
-            schema=3 if strategy == "clean_joint_v8" else 2 if extended else 1,
+            schema=3 if strategy in {"clean_joint_v8", "clean_joint_v9"} else 2 if extended else 1,
             strategy=strategy,
             wall_time_ns=time_ns(),
         )
 
     def emit(self, event, **fields):
         self.sequence += 1
-        if self.strategy == "clean_joint_v8":
+        if self.strategy in {"clean_joint_v8", "clean_joint_v9"}:
             fields.setdefault("schema", 3)
         self.stream.write(
             dumps({"seq": self.sequence, "t_ns": monotonic_ns(), "event": event, **fields}, separators=(",", ":"))
@@ -332,7 +336,7 @@ class PolicyTrace:
         )
 
     def observe(self, admission, boundary, snapshot=None):
-        if self.strategy == "clean_joint_v8":
+        if self.strategy in {"clean_joint_v8", "clean_joint_v9"}:
             self._observe_v8(admission, boundary)
             return
         runtime = admission.runtime
@@ -670,8 +674,10 @@ class PolicyTrace:
             "gpu_inflight": len(self.forward),
             "native": self._pool(),
         }
-        if self.strategy in {"clean_joint", "clean_joint_v8"}:
+        if self.strategy in {"clean_joint", "clean_joint_v8", "clean_joint_v9"}:
             row["future_oracle_reads"] = admission.runtime.strategy_factors.global_factors.future_oracle_reads
+        if self.strategy == "clean_joint_v9" and self.owner is not None:
+            row["v9"] = self.owner.tree_cache.v8.v9.report(self.page_bytes)
         self.emit("summary", **row)
         self.stream.flush()
         return row

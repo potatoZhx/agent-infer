@@ -124,13 +124,14 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
     def writeback_inflight(self, gpu_id: int) -> bool:
         return gpu_id in self._in_flight_store_gpu_blocks
 
-    def queue_writeback(self, gpu_ids: list[int], cpu_blocks: list[KVCacheBlock]) -> None:
+    def queue_writeback(self, gpu_ids: list[int], cpu_blocks: list[KVCacheBlock], *, retire: bool = True) -> None:
         assert len(gpu_ids) == len(cpu_blocks)
         pool = self._gpu_block_pool
         assert pool is not None
         pool.touch([pool.blocks[block_id] for block_id in gpu_ids])
         self._in_flight_store_gpu_blocks.update(gpu_ids)
-        self._eviction_store_gpu_ids.update(gpu_ids)
+        if retire:
+            self._eviction_store_gpu_ids.update(gpu_ids)
         self._pending_finished_stores.append(
             TransferMeta(
                 gpu_ids,

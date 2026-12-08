@@ -112,7 +112,7 @@ def make_owner(cls, capacity, *, threads=128, budget=8192, version="v8", host_pa
         HiRadixProgramCache(tree), CleanJointConfig(version=version)
     )
     tree.placement.current_ref = owner.program_admission.runtime.registry.current_ref
-    if version == "v8":
+    if version in ("v8", "v9"):
         tree.bind_v8(owner.program_admission.v8_factors, owner.program_admission.config)
     owner.scheduler_config = SimpleNamespace(max_num_batched_tokens=budget, enable_chunked_prefill=True)
     owner.kv_cache_config = config
@@ -1230,3 +1230,88 @@ def test_inline_writeback_publishes_backing_before_reusing_source(cache):
     assert not cache.evictions_pending()
     assert [next(iter(cache.pages[key(number)].host.values())).block_hash for number in (17, 18)] == hashes
     assert not cache.device.by_id
+
+
+def test_v9_causal_native_decisions_under_future_suffix_perturbation(cpu_worker, monkeypatch):
+    class Unobservable:
+        def __getattribute__(self, name):
+            raise AssertionError(f"future or injected metadata was read: {name}")
+
+    now = 100.0
+    ticks = iter(range(0, 1_000_000_000, 10))
+    monkeypatch.setattr("agentinfer.agentcache.mori.clean_joint_v9.perf_counter_ns", lambda: next(ticks))
+    monkeypatch.setattr("agentinfer.agentcache.mori.schedule_batch.monotonic", lambda: now)
+
+    def history(suffix, names):
+        nonlocal now
+        now = 100.0
+        owner = make_owner(MoriSyncSchedulerBridge, 64, budget=64, version="v9")
+        for (rid, tokens), program in zip((("a", 17), ("b", 33), ("c", 63)), names, strict=True):
+            child = _request(rid, (), tokens)
+            child.future_outputs = suffix
+            child.future_arrivals = Unobservable()
+            child.agent_role = Unobservable()
+            add_request(owner, child, rid, program=program)
+        decisions = []
+        for _ in range(3):
+            decisions.append(owner.schedule().num_scheduled_tokens)
+            for request in owner.running:
+                if not request.is_prefill_chunk:
+                    request.append_output_token_ids(1)
+            now += 0.01
+        assert owner.tree_cache.v8.v9.report(1)["future_oracle_reads"] == 0
+        return decisions
+
+    assert history([Unobservable()], ("opaque", "root", "child")) == history(
+        [Unobservable(), Unobservable()], ("some:deep/role", "opaque-cold", "root:terminal")
+    )
+
+
+def test_v9_constant_time_admission_miss_under_active_drain(cpu_worker, monkeypatch):
+    now = 1000.0
+    monkeypatch.setattr("agentinfer.agentcache.mori.schedule_batch.monotonic", lambda: now)
+    owner = make_owner(MoriSyncSchedulerBridge, 64, budget=1024, version="v9")
+    tree = owner.tree_cache
+    index = tree.v8
+    v9 = index.v9
+    running = _request("blocker", (), 320, max_tokens=128)
+    add_request(owner, running, "blocker")
+    assert owner.schedule().num_scheduled_tokens == {"blocker": 320}
+    for request in (_request("tail", (), 799), _request("younger", (), 319)):
+        add_request(owner, request)
+    v9.head = "tail"
+    v9.overtaken = 8
+
+    def decode():
+        running.append_output_token_ids(1)
+        return owner.schedule().num_scheduled_tokens
+
+    assert decode() == {"blocker": 1}
+    assert index.drain == DrainWitness("tail", frozenset({"blocker"}))
+    replans = v9.replans
+    with monkeypatch.context() as miss_check:
+        miss_check.setattr(owner, "_v8_ready", lambda *_: pytest.fail("steady miss walked the ready queue"))
+        for _ in range(49):
+            now += 0.005
+            assert decode() == {"blocker": 1}
+    assert v9.replans == replans and v9.miss_hits == 49
+    owner.running.remove(running)
+    running.status = RequestStatus.FINISHED_ABORTED
+    owner.kv_cache_manager.free(running)
+    assert "tail" in owner.schedule().num_scheduled_tokens
+
+
+def test_v9_release_strips_only_live_owner_and_preserves_anonymous_hit(cpu_worker):
+    owner = make_owner(MoriSyncSchedulerBridge, 64, version="v9")
+    child = _request("first", (), 49)
+    add_request(owner, child, "attempt", program="owner")
+    tree = owner.tree_cache
+    ref = owner.program_admission.runtime.registry.current_ref("owner")
+    state = tree.v8.v9
+    blocks = insert_v8(tree, (1, 2, 3), ref)
+    bucket = tree.v8.by_node[tree.pages[key(3)]]
+    assert state.retention(bucket, False)[0] == 1
+    assert owner.program_admission.release("owner")
+    assert state.retention(bucket, False) == (0, 0)
+    assert [tree.device.by_id[block.block_id].key for block in blocks] == [key(1), key(2), key(3)]
+    assert tree.v8.hot_count(63, 60, 64) == 0

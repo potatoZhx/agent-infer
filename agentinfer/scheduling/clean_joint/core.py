@@ -564,6 +564,10 @@ class CleanJointComponents:
 
 
 def build_clean_joint_strategy(config: CleanJointConfig | None = None) -> CleanJointComponents | CleanJointV8Components:
+    if config is not None and config.version == "v9":
+        from agentinfer.scheduling.clean_joint.v9 import build_v9_strategy
+
+        return build_v9_strategy(config)
     if config is not None and config.version == "v8":
         from agentinfer.scheduling.clean_joint.v8 import build_v8_strategy
 
