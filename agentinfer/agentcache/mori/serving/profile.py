@@ -18,6 +18,7 @@ from agentinfer.scheduling.mori.config import parse_mori_program_config
 
 _MORI_BRIDGE = "agentinfer.agentcache.mori.runtime.bridge"
 _MORI_CONNECTOR = "agentinfer.agentcache.mori.engine.connector"
+_MORI_HYBRID_CONNECTOR = "agentinfer.agentcache.mori.engine.hybrid"
 _MORI_MIDDLEWARE = "agentinfer.agentcache.mori.serving.admission_api.MoriSchedulingMiddleware"
 
 
@@ -48,20 +49,25 @@ def embedded_runtime():
         yield
 
 
-def _configure_kv(namespace: Namespace) -> None:
+def _configure_kv(namespace: Namespace, *, hybrid_p0: bool = False) -> None:
     namespace.enable_prefix_caching = True
     namespace.enable_prompt_tokens_details = True
 
     transfer = getattr(namespace, "kv_transfer_config", None)
+    connectors = ("SimpleCPUOffloadConnector", "MoriCPUOffloadConnector")
+    if hybrid_p0:
+        connectors += ("MoriHybridCPUOffloadConnector",)
     if (
         transfer is None
-        or transfer.kv_connector not in ("SimpleCPUOffloadConnector", "MoriCPUOffloadConnector")
+        or transfer.kv_connector not in connectors
         or transfer.kv_role != "kv_both"
         or transfer.kv_connector_extra_config.get("kv_offload_backend", "cpu") != "cpu"
     ):
         raise AgentInferServeError("MORI requires a RAM CPU offload --kv-transfer-config with kv_role=kv_both")
     namespace.kv_transfer_config = replace(
-        transfer, kv_connector="MoriCPUOffloadConnector", kv_connector_module_path=_MORI_CONNECTOR
+        transfer,
+        kv_connector="MoriHybridCPUOffloadConnector" if hybrid_p0 else "MoriCPUOffloadConnector",
+        kv_connector_module_path=_MORI_HYBRID_CONNECTOR if hybrid_p0 else _MORI_CONNECTOR,
     )
 
 
@@ -76,12 +82,19 @@ def configure_embedded(namespace: Namespace) -> ServeProfile:
         "sglang_unseeded_chat",
         "sglang_text_chat",
         "max_prefill_tokens",
+        "hybrid_p0",
     }
+    if settings.get("hybrid_p0") is True:
+        supported.add("remote_parking_cap")
     if unknown := set(settings) - supported:
         raise AgentInferServeError(f"Unknown agentcache.mori settings: {sorted(unknown)}")
-    for key in ("joint_flashinfer_sampling", "sglang_unseeded_chat", "sglang_text_chat"):
+    for key in ("joint_flashinfer_sampling", "sglang_unseeded_chat", "sglang_text_chat", "hybrid_p0"):
         if key in settings and type(settings[key]) is not bool:
             raise AgentInferServeError(f"agentcache.mori.{key} must be a boolean")
+    hybrid_p0 = settings.get("hybrid_p0", False)
+    cap = settings.get("remote_parking_cap")
+    if cap is not None and (type(cap) is not int or cap < 1):
+        raise AgentInferServeError("agentcache.mori.remote_parking_cap must be null or a positive integer")
     program_options = {
         "interval_seconds": settings.get("interval_seconds", settings.get("scheduler_interval", 5)),
         "policy": settings.get("policy", "safe"),
@@ -91,7 +104,10 @@ def configure_embedded(namespace: Namespace) -> ServeProfile:
         parse_mori_program_config(program_options)
     except ValueError as exc:
         raise AgentInferServeError(str(exc)) from exc
-    _configure_kv(namespace)
+    if hybrid_p0:
+        _configure_kv(namespace, hybrid_p0=True)
+    else:
+        _configure_kv(namespace)
     # vLLM exposes this parsed Namespace to its API workers as app.state.args.
     namespace.agentinfer_mori_chat_mode = next(
         (key for key in ("sglang_unseeded_chat", "sglang_text_chat") if settings.get(key)), None
@@ -109,11 +125,16 @@ def configure_embedded(namespace: Namespace) -> ServeProfile:
         "strategy": "mori",
         "mori": program_options,
     }
+    if hybrid_p0:
+        agentcache["mori_hybrid_p0"] = True
+        if cap is not None:
+            agentcache["mori_remote_parking_cap"] = cap
     config = _coerce_additional_config(namespace.additional_config)
     namespace.additional_config = {**config, "agentcache": agentcache}
+    scheduler_prefix = "MoriHybrid" if hybrid_p0 else "Mori"
     return ServeProfile(
-        async_scheduler_cls=f"{_MORI_BRIDGE}.MoriAsyncSchedulerBridge",
-        sync_scheduler_cls=f"{_MORI_BRIDGE}.MoriSyncSchedulerBridge",
+        async_scheduler_cls=f"{_MORI_BRIDGE}.{scheduler_prefix}AsyncSchedulerBridge",
+        sync_scheduler_cls=f"{_MORI_BRIDGE}.{scheduler_prefix}SyncSchedulerBridge",
         middlewares=(_MORI_MIDDLEWARE,),
         agentcache_config=agentcache,
     )

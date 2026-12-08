@@ -8,10 +8,45 @@ from typing import Literal
 
 
 @dataclass(frozen=True)
+class MoriHybridKVLayout:
+    """Resolved KV groups sharing one physical block pool per tier."""
+
+    block_size: int
+    full_groups: int
+    swa_window_blocks: tuple[int, ...]
+    mamba_active_blocks: tuple[int, ...]
+    buffer_blocks: int = 1
+
+    def sequence_blocks(self, tokens: int) -> int:
+        return (max(tokens, 0) + self.block_size - 1) // self.block_size
+
+    def full_blocks_for_tokens(self, tokens: int) -> int:
+        return self.full_groups * self.sequence_blocks(tokens)
+
+    def hbm_working_set_blocks(self, prompt_tokens: int, decode_horizon: int = 1) -> int:
+        pages = self.sequence_blocks(prompt_tokens + decode_horizon)
+        return pages * self.full_groups + sum(
+            min(pages, bound) for bound in (*self.swa_window_blocks, *self.mamba_active_blocks)
+        )
+
+    def dram_resident_blocks(self, prompt_tokens: int, decode_horizon: int = 0) -> int:
+        # The CPU LRU can retain historical window pages and aligned state
+        # checkpoints after they have rotated out of a live GPU block table.
+        groups = self.full_groups + len(self.swa_window_blocks) + len(self.mamba_active_blocks)
+        return self.sequence_blocks(prompt_tokens + decode_horizon) * groups
+
+    def shared_prefix_blocks(self, prefix_tokens: int) -> int:
+        # A common prefix length alone proves neither overlapping SWA windows
+        # nor a shared Mamba state at the active sequence boundary.
+        return max(prefix_tokens, 0) // self.block_size * self.full_groups
+
+
+@dataclass(frozen=True)
 class MoriConfig:
     interval_seconds: float = 5.0
     policy: Literal["mori", "safe"] = "mori"
     aging_threshold_s: float | None = None
+    kv_layout: MoriHybridKVLayout | None = None
 
     @property
     def relief_enabled(self) -> bool:

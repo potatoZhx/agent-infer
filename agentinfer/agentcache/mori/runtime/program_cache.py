@@ -7,6 +7,7 @@ from vllm.utils.math_utils import round_up
 from agentinfer.agentcache.mori.engine.kv.hiradix import HiRadix
 from agentinfer.agentcache.mori.runtime.controller import BackendObservation, ProgramOperation
 from agentinfer.scheduling.domain import ProgramRef
+from agentinfer.scheduling.transitions import ProgramPlacement
 
 
 class HiRadixProgramCache:
@@ -69,4 +70,50 @@ class HiRadixProgramCache:
                 for ref, row in sorted(owners.items())
             ],
             "page_size": self.tree.page_size,
+        }
+
+
+class HybridProgramCache:
+    """Track logical placement while native group pools own prefix residency."""
+
+    def __init__(self, scheduler, kv_layout):
+        self.scheduler = scheduler
+        self.kv_layout = kv_layout
+        self.placements: dict[ProgramRef, ProgramPlacement] = {}
+
+    def first_step_blocks(self, request) -> int:
+        from agentinfer.agentcache.mori.engine.hybrid import conservative_request_blocks
+
+        return conservative_request_blocks(self.scheduler.kv_cache_manager, self.kv_layout, request)
+
+    def first_step_tokens(self, request) -> int:
+        # The Program event field retains its historical name.
+        return self.first_step_blocks(request)
+
+    def observe_backend(self) -> BackendObservation:
+        gpu = self.scheduler.kv_cache_manager.block_pool
+        cpu = self.scheduler.hybrid_offload.cpu_block_pool
+        return BackendObservation(True, gpu.num_gpu_blocks - 1, cpu.num_gpu_blocks - 1)
+
+    def apply_program_ops(self, operations: tuple[ProgramOperation, ...]) -> None:
+        for operation in operations:
+            if operation.placement is None:
+                self.placements.pop(operation.program, None)
+            else:
+                self.placements[operation.program] = operation.placement
+
+    def apply_program_ops_atomic(self, operations: tuple[ProgramOperation, ...]) -> None:
+        if any(operation.placement is None for operation in operations):
+            raise ValueError("Atomic MORI placement cannot include a release")
+        self.apply_program_ops(operations)
+
+    def snapshot(self) -> dict:
+        return {
+            "placements": {ref.program_id: placement.value for ref, placement in self.placements.items()},
+            "block_size": self.kv_layout.block_size,
+            "counters": dict(self.scheduler.hybrid_counters),
+            "trace": [
+                {**entry, "holder": str(entry["holder"]) if entry["holder"] is not None else None}
+                for entry in self.scheduler.hybrid_trace
+            ],
         }

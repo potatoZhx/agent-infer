@@ -2,13 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AgentInfer project
 """ThunderAgent MORI Program rules for one embedded capacity domain."""
 
+from collections.abc import Callable
+
 from agentinfer.scheduling.admission_outcome import AdmissionDisposition, AdmissionOutcome
 from agentinfer.scheduling.domain import ProgramRef, ProgramStatus
 from agentinfer.scheduling.events import SchedulingEvent
 from agentinfer.scheduling.mori.config import MoriConfig
 from agentinfer.scheduling.mori.factors import MoriFactors, MoriGlobalFactors, MoriProgramFactors
-from agentinfer.scheduling.mori.ledger import MoriLedger
-from agentinfer.scheduling.mori.safe.relief import apply_placement_plan, displacement_plan, pressure_relief_plan
+from agentinfer.scheduling.mori.ledger import MoriHybridProgramFactors, MoriLedger
+from agentinfer.scheduling.mori.safe.relief import (
+    HYBRID_HOLDER_PEER,
+    apply_placement_plan,
+    displacement_plan,
+    pressure_relief_plan,
+)
 from agentinfer.scheduling.mori.safe.reservations import age_holder
 from agentinfer.scheduling.snapshot import SchedulingSnapshot
 from agentinfer.scheduling.strategy import SchedulingStrategy
@@ -24,22 +31,26 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
 
     def __init__(self, config: MoriConfig) -> None:
         self.config = config
+        self.holder_needs_peer: Callable[[ProgramRef], bool] | None = None
 
     def on_request_arrived(self, factors: MoriFactors, event: SchedulingEvent) -> None:
         """Port ThunderAgent update_program_before_request bookkeeping to an API arrival event."""
         ref = event.program
         program = factors.for_program(ref)
         if program is None:
-            program = MoriProgramFactors(prefix_group=str(event.field("prefix_group") or ""))
+            program_type = MoriHybridProgramFactors if self.config.kv_layout is not None else MoriProgramFactors
+            program = program_type(prefix_group=str(event.field("prefix_group") or ""))
             factors.set_program_factors(ref, program)
         program.steps += 1
         context_chars = event.field("context_chars")
         program.context_chars = int(context_chars or 0)
-        program.tokens = (
-            int(program.context_chars / factors.global_factors.char_to_token_ratio)
-            if context_chars is not None
-            else max(0, int(event.field("prompt_tokens")))
-        )
+        if self.config.kv_layout is not None:
+            existing = program.tokens if event.previous_status is ProgramStatus.REASONING else 0
+            program.tokens = max(existing, int(event.field("prompt_tokens")))
+        elif context_chars is None:
+            program.tokens = max(0, int(event.field("prompt_tokens")))
+        else:
+            program.tokens = int(program.context_chars / factors.global_factors.char_to_token_ratio)
         now = event.occurred_at_monotonic_s
         preparation_ns = event.field("frontend_preparation_ns")
         since = program.acting_since
@@ -56,15 +67,18 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
                 program.reasoning_since = ingress
         program.start_reasoning(now)
         state = factors.global_factors
-        if self.config.relief_enabled and ref not in state.active:
-            state.queued_since.setdefault(ref, event.occurred_at_monotonic_s)
+        if self.config.relief_enabled and (
+            ref not in state.active or (self.config.kv_layout is not None and ref == state.drain_holder)
+        ):
+            if ref not in state.active:
+                state.queued_since.setdefault(ref, event.occurred_at_monotonic_s)
             previous = state.first_step_tokens.get(ref, 0)
             state.first_step_tokens[ref] = max(previous, event.field("mori_safe_first_step_tokens") or 0)
 
     def on_request_progress(self, factors: MoriFactors, event: SchedulingEvent) -> None:
         """Port ThunderAgent update_program_tokens_streaming to the shared event stream."""
         program = factors.for_program(event.program)
-        if program is not None:
+        if self.config.kv_layout is None and program is not None:
             program.tokens += int(event.field("delta"))
 
     def on_request_finished(self, factors: MoriFactors, event: SchedulingEvent) -> None:
@@ -82,10 +96,11 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
         total = event.field("reported_total_tokens")
         if total is None:
             return
-        program.tokens = int(total)
+        if self.config.kv_layout is None:
+            program.tokens = int(total)
         prompt = int(event.field("prompt_tokens"))
         state = factors.global_factors
-        if prompt > 0 and program.context_chars > 0:
+        if self.config.kv_layout is None and prompt > 0 and program.context_chars > 0:
             sample = program.context_chars / prompt
             state.char_to_token_ratio = (
                 0.2 * sample + 0.8 * state.char_to_token_ratio if state.ratio_initialized else sample
@@ -126,7 +141,11 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
         state.waiting.pop(ref, None)
         program.future_credit = None
         if event.field("placement") == ProgramPlacement.ASYNC.value:
-            state.warm[ref] = program.tokens
+            state.warm[ref] = (
+                program.materialized_tokens
+                if self.config.kv_layout is not None and isinstance(program, MoriHybridProgramFactors)
+                else program.tokens
+            )
         else:
             state.waiting[ref] = None
 
@@ -169,8 +188,17 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
         The Runtime owns queue and admission state, so this hook requests typed
         transitions at the original decision points.
         """
-        ledger = MoriLedger(snapshot, factors)
+        ledger = MoriLedger(snapshot, factors, self.config.kv_layout)
         state = factors.global_factors
+        if (
+            ledger.kv_layout is not None
+            and self.config.relief_enabled
+            and snapshot.total_kv_tokens is not None
+            and snapshot.backend_healthy
+            and state.drain_holder is None
+        ):
+            ledger.update_shared_prefix(snapshot.observed_at_monotonic_s)
+            self._admit_hybrid_ready(ledger, transitions, extra=None if candidate in state.active else candidate)
         if (
             not self.config.relief_enabled
             or candidate in state.active
@@ -200,18 +228,19 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
         state = factors.global_factors
         program = factors.for_program(candidate)
         required = ledger.required(candidate)
+        need = required if ledger.kv_layout is None else ledger.safety_required(candidate)
         if candidate in state.active:
             if program.reasoning_since is None:
                 program.reasoning_since = snapshot.observed_at_monotonic_s
             return AdmissionOutcome(AdmissionDisposition.ADMITTED, "mori_active", required)
-        if candidate in state.warm and snapshot.total_kv_tokens is not None and ledger.hbm_room >= required:
+        if candidate in state.warm and snapshot.total_kv_tokens is not None and ledger.hbm_room >= need:
             self._resume(ledger, transitions, candidate, "mori_warm_arrival")
             return AdmissionOutcome(AdmissionDisposition.ADMITTED, "mori_warm_arrival", required)
         waiting_returner_fits = any(
             ref != candidate
             and ledger.is_reasoning(ref)
             and (ref in state.warm or factors.for_program(ref).steps > 1)
-            and ledger.required(ref) <= ledger.hbm_room
+            and (ledger.required(ref) if ledger.kv_layout is None else ledger.safety_required(ref)) <= ledger.hbm_room
             for ref in (*state.warm, *state.waiting)
         )
         if (
@@ -219,7 +248,7 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
             and candidate not in state.waiting
             and snapshot.backend_healthy
             and snapshot.total_kv_tokens is not None
-            and ledger.hbm_room >= required
+            and ledger.hbm_room >= need
             and not waiting_returner_fits
         ):
             self._apply(transitions, TransitionKind.ADMIT, candidate, "mori_new", snapshot.backend_id)
@@ -244,14 +273,16 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
 
     def handle_request_completion(self, snapshot, strategy_factors, transitions, completed) -> None:
         """Port ThunderAgent _clear_mark_and_pause and _place_off_gpu to Runtime transitions."""
-        ledger = MoriLedger(snapshot, strategy_factors)
+        ledger = MoriLedger(snapshot, strategy_factors, self.config.kv_layout)
         if not self.config.relief_enabled or snapshot.total_kv_tokens is None or not snapshot.backend_healthy:
             self._complete_marked(ledger, transitions, completed)
             return
 
+        if ledger.kv_layout is not None:
+            ledger.update_shared_prefix(snapshot.observed_at_monotonic_s)
         holder = age_holder(ledger, self.config.aging_threshold_s)
         program = strategy_factors.for_program(completed)
-        if holder and program.future_credit is not None and not ledger.is_reasoning(completed):
+        if holder and program.future_credit is not None and ledger.is_idle(completed):
             if not apply_placement_plan(ledger, transitions, displacement_plan(ledger, (completed,), holder)):
                 return
         else:
@@ -263,11 +294,11 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
 
     def _complete_marked(self, ledger: MoriLedger, transitions: TransitionController, completed: ProgramRef) -> None:
         program = ledger.factors.for_program(completed)
-        if program.future_credit is None or ledger.snapshot.program(completed).status is not ProgramStatus.ACTING:
+        if program.future_credit is None or not ledger.is_idle(completed):
             return
         self._apply(transitions, TransitionKind.CLEAR_PAUSE_MARK, completed, "mori_complete_mark")
         program.future_credit = None
-        if ledger.dram_room >= program.tokens:
+        if ledger.dram_room >= ledger.program_dram_blocks(completed):
             self._pause(transitions, completed, ProgramPlacement.ASYNC, "mori_complete_warm")
         else:
             room = ledger.hbm_room
@@ -279,11 +310,13 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
         """Port ThunderAgent _scheduled_check with one rank and local capacity observations."""
         if snapshot.total_kv_tokens is None:
             return
-        ledger = MoriLedger(snapshot, strategy_factors)
+        ledger = MoriLedger(snapshot, strategy_factors, self.config.kv_layout)
         now = snapshot.observed_at_monotonic_s
         self._refresh_ledger(ledger, now)
         if not self.config.relief_enabled or not snapshot.backend_healthy:
             self._run_tick(ledger, transitions, now)
+            return
+        if ledger.kv_layout is not None and self._admit_hybrid_ready(ledger, transitions):
             return
         if holder := age_holder(ledger, self.config.aging_threshold_s):
             self._drain(ledger, transitions, holder)
@@ -298,6 +331,8 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
 
     def _refresh_ledger(self, ledger, now):
         ledger.update_shared_prefix(now)
+        if ledger.kv_layout is not None:
+            return
         strategy_factors = ledger.factors
         state = strategy_factors.global_factors
         for ref in (*state.warm, *state.waiting):
@@ -320,7 +355,7 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
         candidates = []
         for ref in ledger.factors.global_factors.active:
             program = ledger.factors.for_program(ref)
-            if ledger.is_reasoning(ref) or program.acting_since is None or program.future_credit is not None:
+            if not ledger.is_idle(ref) or program.acting_since is None or program.future_credit is not None:
                 continue
             acting = max(0.0, now - program.acting_since)
             reasoning = program.reasoning_history[-1] if program.reasoning_history else 0.0
@@ -331,15 +366,32 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
         for ref, _ in sorted(candidates, key=lambda candidate: -candidate[1]):
             if quota == 0 or ledger.hbm_room >= need:
                 break
-            if ledger.dram_room >= ledger.factors.for_program(ref).tokens:
+            if ledger.dram_room >= ledger.program_dram_blocks(ref):
                 self._pause(transitions, ref, ProgramPlacement.ASYNC, "mori_idle_displacement")
                 quota -= 1
 
     def _admit_parked(self, ledger: MoriLedger, transitions: TransitionController, now: float) -> None:
         """Port the two ordered ThunderAgent WARM and WAITING admission phases."""
         for ref, reason in self._parked_order(ledger, now):
-            if ledger.hbm_room >= ledger.required(ref):
+            need = ledger.required(ref) if ledger.kv_layout is None else ledger.safety_required(ref)
+            if ledger.hbm_room >= need:
                 self._resume(ledger, transitions, ref, reason)
+
+    def _admit_hybrid_ready(self, ledger, transitions, *, extra=None) -> bool:
+        """Resume the whole ready queue when it fits with spare physical room."""
+        if ledger.factors.global_factors.drain_holder is not None:
+            return False
+        ready = self._parked_order(ledger, ledger.snapshot.observed_at_monotonic_s)
+        if not ready:
+            return False
+        need = sum(ledger.safety_required(ref) for ref, _ in ready)
+        if extra is not None and all(ref != extra for ref, _ in ready):
+            need += ledger.safety_required(extra)
+        if need >= ledger.hbm_room:
+            return False
+        for ref, reason in ready:
+            self._resume(ledger, transitions, ref, reason)
+        return True
 
     def _parked_order(self, ledger, now):
         state = ledger.factors.global_factors
@@ -363,7 +415,8 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
             candidates = [
                 ref
                 for ref in state.active
-                if not ledger.is_reasoning(ref) or ledger.factors.for_program(ref).future_credit is None
+                if ledger.is_idle(ref)
+                or (ledger.is_reasoning(ref) and ledger.factors.for_program(ref).future_credit is None)
             ]
             if not candidates:
                 break
@@ -374,9 +427,13 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
             program = ledger.factors.for_program(ref)
             if ledger.is_reasoning(ref):
                 self._apply(transitions, TransitionKind.MARK_FOR_PAUSE, ref, "mori_hbm_deferred")
-                program.future_credit = program.tokens
+                program.future_credit = program.tokens if ledger.kv_layout is None else ledger.required(ref)
                 continue
-            placement = ProgramPlacement.ASYNC if ledger.dram_room >= program.tokens else ProgramPlacement.INACTIVE
+            placement = (
+                ProgramPlacement.ASYNC
+                if ledger.dram_room >= ledger.program_dram_blocks(ref)
+                else ProgramPlacement.INACTIVE
+            )
             self._pause(transitions, ref, placement, "mori_hbm_overflow")
 
     def _repair_dram(self, ledger: MoriLedger, transitions: TransitionController, now: float) -> None:
@@ -391,14 +448,17 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
 
     def _parked_demand(self, ledger: MoriLedger) -> list[int]:
         state = ledger.factors.global_factors
-        return [ledger.required(ref) for ref in (*state.warm, *state.waiting) if ledger.is_reasoning(ref)]
+        need = ledger.required if ledger.kv_layout is None else ledger.safety_required
+        return [need(ref) for ref in (*state.warm, *state.waiting) if ledger.is_reasoning(ref)]
 
     def _emergency(self, ledger: MoriLedger, transitions: TransitionController, *, after_tick: bool = False) -> None:
         now = ledger.snapshot.observed_at_monotonic_s
         ready = self._parked_order(ledger, now)
         if not ready:
             return
-        empty = not any(ledger.is_reasoning(ref) for ref in ledger.factors.global_factors.active)
+        if ledger.kv_layout is not None and self._admit_hybrid_ready(ledger, transitions):
+            return
+        empty = all(ledger.is_idle(ref) for ref in ledger.factors.global_factors.active)
         if any(ledger.required(ref) <= ledger.hbm_room for ref, _ in ready):
             if empty and after_tick:
                 self._admit_parked(ledger, transitions, now)
@@ -412,6 +472,17 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
         now = ledger.snapshot.observed_at_monotonic_s
         ordered = self._parked_order(ledger, now)
         if state.holder_dispatched:
+            if ledger.kv_layout is not None:
+                if ordered and self.holder_needs_peer is not None and self.holder_needs_peer(holder):
+                    room = ledger.holder_peer_room(holder)
+                    for ref, _ in ordered:
+                        if ledger.safety_required(ref) <= room:
+                            self._resume(ledger, transitions, ref, HYBRID_HOLDER_PEER)
+                            return
+                    plan = pressure_relief_plan(ledger, ordered, force=True, holder=holder)
+                    if plan is not None:
+                        apply_placement_plan(ledger, transitions, plan)
+                return
             # The allocator owns the reservation until its first compute
             # commit. Other Programs can still use headroom charged after it.
             for ref, reason in ordered:

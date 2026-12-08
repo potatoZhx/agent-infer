@@ -8,6 +8,8 @@ from agentinfer.scheduling.domain import ProgramRef
 from agentinfer.scheduling.mori.ledger import MoriLedger
 from agentinfer.scheduling.transitions import ProgramPlacement, TransitionController, TransitionKind, TransitionRequest
 
+HYBRID_HOLDER_PEER = "mori_hybrid_holder_peer"
+
 
 def displacement_plan(
     ledger: MoriLedger, victims: tuple[ProgramRef, ...], target: ProgramRef
@@ -23,7 +25,7 @@ def displacement_plan(
     plan: list[TransitionRequest] = []
     index = 0
     for victim in victims:
-        size = ledger.factors.for_program(victim).tokens
+        size = ledger.program_dram_blocks(victim)
         probe = index
         room = dram
         while room < size and probe < len(warm):
@@ -32,7 +34,7 @@ def displacement_plan(
             # immediately be followed by a distinct safe admission.
             if ledger.is_reasoning(candidate):
                 break
-            room += state.warm[candidate]
+            room += ledger.warm_dram_blocks(candidate)
             probe += 1
         if room >= size:
             plan.extend(
@@ -55,12 +57,16 @@ def _acting_candidates(ledger: MoriLedger, force: bool) -> tuple[ProgramRef, ...
     candidates = []
     for ref in ledger.factors.global_factors.active:
         program = ledger.factors.for_program(ref)
-        if ledger.is_reasoning(ref) or (program.future_credit is not None and not force):
+        if not ledger.is_idle(ref) or (program.future_credit is not None and not force):
             continue
         elapsed = max(0.0, now - program.acting_since) if program.acting_since is not None else 0
         reasoning = program.reasoning_history[-1] if program.reasoning_history else 0
         ratio = elapsed / (elapsed + reasoning) if elapsed + reasoning > 0 else 0
-        if force or (program.acting_since is not None and ratio >= 0.5 and 0 <= ledger.dram_room < program.tokens):
+        if force or (
+            program.acting_since is not None
+            and ratio >= 0.5
+            and 0 <= ledger.dram_room < ledger.program_dram_blocks(ref)
+        ):
             candidates.append((ref, ratio))
     return tuple(ref for ref, _ in sorted(candidates, key=lambda row: -row[1]))
 
@@ -76,10 +82,20 @@ def pressure_relief_plan(
     room = ledger.hbm_room
     now = ledger.snapshot.observed_at_monotonic_s
     candidates = _acting_candidates(ledger, force)
+    backfill_holder = holder
+    reason = "mori_safe_protected_backfill" if holder is not None else "mori_safe_pressure_resume"
+    state = ledger.factors.global_factors
+    if holder is not None and ledger.kv_layout is not None and state.holder_dispatched and state.drain_holder == holder:
+        room = ledger.holder_peer_room(holder)
+        candidates = tuple(ref for ref in candidates if ref != holder)
+        backfill_holder = None
+        reason = HYBRID_HOLDER_PEER
     budgets = []
     for credit in ledger.release_prefixes(candidates, now):
         projected = room + credit
-        budgets.append(ledger.backfill_room(holder, room=projected) - 1 if holder is not None else projected)
+        budgets.append(
+            ledger.backfill_room(backfill_holder, room=projected) - 1 if backfill_holder is not None else projected
+        )
 
     for ref, _ in ordered:
         if ref == holder:
@@ -88,7 +104,6 @@ def pressure_relief_plan(
         for end, budget in enumerate(budgets, 1):
             if budget >= need:
                 plan = displacement_plan(ledger, candidates[:end], ref)
-                reason = "mori_safe_protected_backfill" if holder is not None else "mori_safe_pressure_resume"
                 plan.append(
                     TransitionRequest(
                         TransitionKind.RESUME, ref, reason, ledger.snapshot.backend_id, ProgramPlacement.INTERACTIVE
