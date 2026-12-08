@@ -83,13 +83,19 @@ class HybridHiRadix:
             for page_key, group in slot.aliases | old:
                 if (node := self.pages.get(page_key)) is not None:
                     self._discard_nominations(node, group, (slot.key,))
-        attribute = "device_groups" if slot.key.tier == "hbm" else "host_groups"
+        soft = getattr(self.occupancy, "soft_bundles", False)
+        tier = self.occupancy.tier_for(slot.key) if soft else slot.key.tier
+        attribute = "device_groups" if tier == "hbm" else "host_groups"
+        bid = slot.block.block_id if soft else slot.key.block_id
         for key, group in slot.aliases - old:
             node = self._node(key)
             replicas = getattr(node, attribute)[group]
-            replicas[slot.key.block_id] = slot.key
+            replicas[bid] = slot.key
             if group in self.full:
                 self._sync_full_ok(node)
+                if soft and tier == "hbm":
+                    tokens = slot.block.block_hash_num_tokens or self.block_size
+                    self.occupancy.depth_changed(slot.block, max(1, tokens // self.block_size))
             self._invalidate_publish(node, group)
             if not self.occupancy._reclaimable_slot(slot):
                 self._clear_pinned_swa_ancestors(node)
@@ -97,7 +103,7 @@ class HybridHiRadix:
             node = self.pages[key]
             groups = getattr(node, attribute)
             replicas = groups[group]
-            replicas.pop(slot.key.block_id, None)
+            replicas.pop(bid, None)
             if group in self.full:
                 self._sync_full_ok(node)
             self._discard_nominations(node, group, (slot.key,))
@@ -308,13 +314,14 @@ class HybridHiRadix:
 
     def _has(self, node, group, mixed, exclude=None):
         slots = self.occupancy.slots
+        valid = getattr(self.occupancy, "valid_replica", None)
         if replicas := node.device_groups.get(group):
             for key in replicas.values():
-                if key != exclude and key in slots:
+                if key != exclude and key in slots and (valid is None or valid(key, node.key, group)):
                     return True
         if mixed and (replicas := node.host_groups.get(group)):
             for key in replicas.values():
-                if key != exclude and key in slots:
+                if key != exclude and key in slots and (valid is None or valid(key, node.key, group)):
                     return True
         return False
 
@@ -325,11 +332,17 @@ class HybridHiRadix:
                 return i
         return len(nodes)
 
-    @staticmethod
-    def _has_lookup_groups(node, groups, mixed):
+    def _has_lookup_groups(self, node, groups, mixed):
         # Lookup runs after alias updates, when each group entry has a live replica.
         device = node.device_groups.keys()
-        return groups <= device or (mixed and groups <= device | node.host_groups.keys())
+        if groups <= device:
+            return True
+        if not mixed or not node.host_groups:
+            return False
+        if not getattr(self.occupancy, "soft_bundles", False):
+            return groups <= device | node.host_groups.keys()
+        missing = groups - device
+        return missing <= node.host_groups.keys() and all(self._has(node, group, True) for group in missing)
 
     def _cut(self, nodes, full, mixed):
         if self.mamba:
@@ -378,9 +391,10 @@ class HybridHiRadix:
         hbm = self._cut(nodes, full_hbm, False)
         mixed = hbm if hbm == full_mixed else self._cut(nodes, full_mixed, True)
         host = 0
-        for g in (*self.full, *self.swa, *self.mamba):
-            start = mixed - 1 if g in self.mamba else max(0, mixed - self.swa.get(g, mixed))
-            host += sum(not self._has(nodes[i], g, False) for i in range(max(0, start), mixed))
+        if mixed > hbm:
+            for g in (*self.full, *self.swa, *self.mamba):
+                start = mixed - 1 if g in self.mamba else max(0, mixed - self.swa.get(g, mixed))
+                host += sum(not self._has(nodes[i], g, False) for i in range(max(0, start), mixed))
         if touch and hbm:
             self._touch(nodes, hbm)
         if nominate:
@@ -471,7 +485,8 @@ class HybridHiRadix:
 
     def _has_equivalent(self, node, group, key):
         # A ready alternate on the same tier leaves both coverage modes intact.
-        groups = node.device_groups if key.tier == "hbm" else node.host_groups
+        tier = key.tier if not getattr(self.occupancy, "soft_bundles", False) else self.occupancy.tier_for(key)
+        groups = node.device_groups if tier == "hbm" else node.host_groups
         replicas = groups.get(group)
         return (
             replicas is not None

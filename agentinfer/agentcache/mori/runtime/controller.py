@@ -24,6 +24,7 @@ from agentinfer.scheduling.identity import AgentIdentity, JsonMapping
 from agentinfer.scheduling.mori import MoriConfig, build_mori_strategy
 from agentinfer.scheduling.mori.config import MoriHybridKVLayout, parse_mori_program_config
 from agentinfer.scheduling.mori.ledger import MoriHybridProgramFactors, MoriLedger
+from agentinfer.scheduling.mori.safe.fairness import PlainWaiter
 from agentinfer.scheduling.mori.safe.relief import HYBRID_HOLDER_PEER
 from agentinfer.scheduling.runtime import ProgramScheduler
 from agentinfer.scheduling.transitions import ProgramPlacement, TransitionKind, TransitionRequest
@@ -216,6 +217,8 @@ class MoriProgramAdmissionController:
         extra = (params.extra_args or {}) if params is not None else {}
         if ATTEMPT_ARG not in extra:
             request._mori_program_ref = None
+            if (fairness := self.runtime.strategy.fairness) is not None:
+                fairness.enqueue(PlainWaiter(request.request_id), time.monotonic())
             native_add(request)
             return
         attempt = extra[ATTEMPT_ARG]
@@ -472,8 +475,8 @@ class MoriProgramAdmissionController:
             for req_id in group.native_pending
         )
 
-    def _holder_needs_peer(self, holder: ProgramRef) -> bool:
-        children = self.holder_child_ids(holder)
+    def _holder_needs_peer(self, holder: ProgramRef | PlainWaiter) -> bool:
+        children = frozenset((holder.request_id,)) if isinstance(holder, PlainWaiter) else self.holder_child_ids(holder)
         if not children or self._native_holder_needs_peer is None or not self._native_holder_needs_peer(children):
             return False
         # A cache acknowledgement can delay publishing an admitted peer.
@@ -513,6 +516,11 @@ class MoriProgramAdmissionController:
                 ):
                     yield group.sibling_template
 
+    def _holder_fits(self, held, transaction) -> bool:
+        if isinstance(held, PlainWaiter):
+            return self.cache.plain_waiter_fits(held.request_id)
+        return transaction.fits(held)
+
     def _can_bind_turn(self, ref: ProgramRef, prompt: int, first_step: int, request) -> bool:
         program = self.runtime.registry.require(ref)
         if program.state is not ProgramState.ACTIVE:
@@ -522,18 +530,29 @@ class MoriProgramAdmissionController:
             if self._native_teardown_pending(ref):
                 return False
             fits = self.cache.can_dispatch(request)
-            hot = (
-                program.status is ProgramStatus.ACTING
-                and ref not in self._live_program_refs()
-                and self.cache.is_hot_return(ref, request)
-            )
+            idle = program.status is ProgramStatus.ACTING
+            live = self._live_program_refs() if idle else ()
+            hot = idle and ref not in live and self.cache.is_hot_return(ref, request)
+            if self.cache.soft_bundles:
+                request._mori_hot_return = hot
             if fits and (fairness is None or not fairness.blocks(ref)):
                 return True
-            if hot:
+            if hot and self.cache.soft_bundles and fits:
+                held = fairness.holding
+                if fairness.holds_dispatched(held):
+                    # A Runtime grant can be waiting for publication. Give the
+                    # holder its native queue position before binding hot retries.
+                    return held in live
+                transaction = self.cache.transaction(self.runtime.strategy_factors.global_factors.active)
+                if fairness.allow_hot_bypass(holder_fits=self._holder_fits(held, transaction)):
+                    return True
+            if hot and not self.cache.soft_bundles:
                 # A fitting held waiter takes its grant first. A dispatched
                 # waiter already has its physical continuation reserved.
                 if fits and fairness is not None and fairness.blocks(ref):
                     held = fairness.holding
+                    if isinstance(held, PlainWaiter):
+                        return not self.cache.plain_waiter_fits(held.request_id)
                     room = self.cache.admission_room(self.runtime.strategy_factors.global_factors.active)
                     need = self.cache.admission_need(held, self.runtime.strategy_factors.global_factors.active)
                     if fairness.holds_dispatched(held) or (need is not None and need > room):
@@ -541,11 +560,7 @@ class MoriProgramAdmissionController:
                 return False
             # An idle return can queue its own turn; unrelated hot Programs
             # never change placement to make room for this turn.
-            return (
-                program.status is ProgramStatus.ACTING
-                and ref not in self._live_program_refs()
-                and self._pause_idle_program(ref, "mori_hybrid_queue_return")
-            )
+            return idle and ref not in live and self._pause_idle_program(ref, "mori_hybrid_queue_return")
         holder, _ = self.safe_reservation()
         idle = program.status is ProgramStatus.ACTING
         if self._native_teardown_pending(ref) or (idle and ref in self._live_program_refs()):
@@ -576,16 +591,22 @@ class MoriProgramAdmissionController:
                 group.program, group.prompt_tokens, group.first_step_tokens or 0, next(iter(group.waiting.values()))[0]
             ):
                 del self._unbound_turns[attempt]
-                self._bind_turn(
-                    attempt,
-                    group.program.program_id,
-                    group.prompt_tokens,
-                    group.first_step_tokens,
-                    group.waiting,
-                    group.context_chars,
-                    group.prefix_group,
-                    group.preparation_ns,
-                )
+                if self.cache.soft_bundles:
+                    self._binding_request = (group.program.program_id, next(iter(group.waiting.values()))[0])
+                try:
+                    self._bind_turn(
+                        attempt,
+                        group.program.program_id,
+                        group.prompt_tokens,
+                        group.first_step_tokens,
+                        group.waiting,
+                        group.context_chars,
+                        group.prefix_group,
+                        group.preparation_ns,
+                    )
+                finally:
+                    if self.cache.soft_bundles:
+                        self._binding_request = None
 
     def _record_computed_tokens(self, group: _Admission, tokens: int) -> None:
         program = self.runtime.strategy_factors.for_program(group.program)
@@ -673,12 +694,15 @@ class MoriProgramAdmissionController:
         fairness = self.runtime.strategy.fairness
         if group.dispatched_child and fairness is not None and fairness.blocks(group.program):
             return False
+        hold = fairness.holding if fairness is not None else None
+        if isinstance(hold, PlainWaiter) and self.cache.dispatch_hold_peer(hold, request):
+            return True
         if self.cache.can_dispatch(request):
             return True
-        hold = fairness.holding if fairness is not None else None
         return (
             not group.dispatched_child
             and hold is not None
+            and not isinstance(hold, PlainWaiter)
             and hold != group.program
             and fairness.holds_dispatched(hold)
             and self.cache.dispatch_hold_peer(hold, request)
@@ -763,6 +787,31 @@ class MoriProgramAdmissionController:
         if aborted or completed_teardowns or (affected and (self._admitted or self._holder_peers)):
             self._flush_and_publish()
         self.on_native_step_complete(capacity_changed=True)
+
+    def on_native_plain_started(self, waiter: PlainWaiter) -> bool:
+        strategy = self.runtime.strategy
+        fairness = strategy.fairness
+        factors = self.runtime.strategy_factors
+        state = factors.global_factors
+        ledger = strategy.ledger(self.runtime._snapshot(), factors)
+        transaction = (
+            self.cache.transaction(state.active) if self.cache.soft_bundles and (state.warm or state.waiting) else None
+        )
+        if transaction is not None:
+            ledger = ledger.with_admission_transaction(transaction)
+        ready = (ref for ref in (*state.warm, *state.waiting) if ledger.is_reasoning(ref))
+        feasible = strategy._feasible_waiters(ledger, ready)
+        oldest = fairness.oldest(feasible)
+        fairness.admit(waiter, oldest, consumes_quota=True)
+        hold = fairness.held(oldest, feasible=feasible)
+        if (
+            transaction is not None
+            and hold is not None
+            and not isinstance(hold, PlainWaiter)
+            and hold not in state.active
+        ):
+            self.cache.cheapest_parked_blocks = transaction.free_threshold(hold)
+        return hold is not None
 
     def on_native_step_complete(
         self,

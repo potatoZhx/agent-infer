@@ -27,11 +27,13 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, SlidingWind
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.simple_kv_offload.manager import SimpleCPUOffloadScheduler, TransferMeta, _StoreAdmission
 
+from agentinfer.agentcache.mori.engine.hybrid_kv.block_pool import HybridMoriBlockPool
 from agentinfer.agentcache.mori.engine.hybrid_kv.budget import HybridKVAdmissionBudget
 from agentinfer.agentcache.mori.engine.hybrid_kv.hiradix import HybridHiRadix
 from agentinfer.agentcache.mori.engine.hybrid_kv.occupancy import HybridOccupancy
 from agentinfer.scheduling.domain import ProgramRef
 from agentinfer.scheduling.mori.config import MoriHybridKVLayout
+from agentinfer.scheduling.mori.safe.fairness import PlainWaiter
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -184,7 +186,16 @@ class MoriHybridOffloadScheduler(SimpleCPUOffloadScheduler):
     def _select_eager_blocks_to_store(self, state, block_ids_by_group):
         if self._store_credit is None:
             return super()._select_eager_blocks_to_store(state, block_ids_by_group)
+        soft = self.scheduler._use_soft_kv
+        if soft and not self.enable_kv_cache_events:
+            selected = self._select_budgeted_stores(state, block_ids_by_group)
+        else:
+            selected = self._select_stores_with_events(state, block_ids_by_group)
+        if soft and state.request.status in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED):
+            self._remember_finish_stores(state, block_ids_by_group, selected[1])
+        return selected
 
+    def _select_stores_with_events(self, state, block_ids_by_group):
         # Limit each positional scan where it first needs more runway. Native
         # still builds metadata and advances only over the prefix it saw.
         credit = self._store_credit
@@ -213,49 +224,150 @@ class MoriHybridOffloadScheduler(SimpleCPUOffloadScheduler):
         self._store_credit -= sum(self._store_cost(pool.blocks[bid]) for bid in selected[0])
         return selected
 
+    def _select_budgeted_stores(self, state, rows):
+        """Visit each confirmed eager position once, leaving deferred cursors in place."""
+        confirmed = state.request.num_computed_tokens - state.request.num_output_placeholders
+        hashes = state.request.block_hashes
+        pool = self._gpu_block_pool
+        capacity = self.cpu_block_pool.get_num_free_blocks()
+        selected = []
+        advances = [0] * len(rows)
+        credit = self._store_credit
+        for group, row in enumerate(rows):
+            manager = self.cpu_coordinator.single_type_managers[group]
+            if group not in self.prefix_cacheable_group_ids or not manager.has_positionally_stable_blocks:
+                continue
+            start = state.num_stored_blocks[group]
+            stop = min(len(row), confirmed // self.group_block_sizes[group])
+            for i in range(start, stop):
+                block = pool.blocks[row[i]]
+                if block.is_null:
+                    block = self._cached_gpu_block(hashes, i, group)
+                if block is not None and self._classify_store_candidate(block) is _StoreAdmission.READY:
+                    cost = self._store_cost(block)
+                    if len(selected) >= capacity or cost > credit:
+                        self.scheduler.hybrid_counters["d2h_capacity_deferrals"] += 1
+                        break
+                    selected.append(block.block_id)
+                    credit -= cost
+                advances[group] += 1
+        self._store_credit = credit
+        return selected, advances, None
+
+    def _remember_finish_stores(self, state, rows, advanced):
+        """Keep unvisited eager positions and resident non-positional checkpoints for retry."""
+        request = state.request
+        confirmed = request.num_computed_tokens - request.num_output_placeholders
+        pool = self._gpu_block_pool
+        resident = self.scheduler.hybrid_occupancy.child_groups(request.request_id)
+        for group, row in enumerate(rows):
+            if group not in self.prefix_cacheable_group_ids:
+                continue
+            manager = self.cpu_coordinator.single_type_managers[group]
+            if not manager.has_positionally_stable_blocks:
+                if resident:
+                    self.remember_store_sources(pool.blocks[bid] for bid in resident[group])
+                continue
+            first = state.num_stored_blocks[group] + advanced[group]
+            stop = min(len(row), confirmed // self.group_block_sizes[group])
+            for i in range(first, stop):
+                block = pool.blocks[row[i]]
+                if block.is_null:
+                    block = self._cached_gpu_block(request.block_hashes, i, group)
+                if block is not None:
+                    self.remember_store_sources((block,))
+
+    def _store_source_key(self, block_id):
+        occupancy = self.scheduler.hybrid_occupancy
+        if self.scheduler._use_soft_kv:
+            return block_id, occupancy.alloc_gen[block_id]
+        return occupancy.key_for(self._gpu_block_pool, block_id)
+
+    def _source_block_id(self, key):
+        return key[0] if self.scheduler._use_soft_kv else key.block_id
+
+    def _track_store(self, ids, delta, *, cpu_ids=()):
+        if ids and self.scheduler is not None and self.scheduler._use_soft_kv:
+            occupancy = self.scheduler.hybrid_occupancy
+            if delta > 0:
+                # Native has allocated CPU destinations and may have evicted old aliases.
+                occupancy.retire_host_blocks(cpu_ids)
+            occupancy.transfer(ids, delta, store=True)
+
+    def _process_store_event(self, event_idx):
+        if self.scheduler is None or not self.scheduler._use_soft_kv:
+            return super()._process_store_event(event_idx)
+        active = self._store_event_to_blocks.get(event_idx)
+        transfer = active or self._abandoned_store_event_to_blocks.get(event_idx)
+        if transfer is not None:
+            self._track_store(transfer.gpu_block_ids, -1)
+        super()._process_store_event(event_idx)
+        if active is not None:
+            self.scheduler.hybrid_occupancy.publish(
+                (self.cpu_block_pool.blocks[bid] for bid in active.cpu_block_ids), host=True
+            )
+
+    def _cleanup_load_request(self, req_id):
+        if self.scheduler is not None and self.scheduler._use_soft_kv:
+            load = self._reqs_to_load.get(req_id) or self._abandoned_reqs_to_load.get(req_id)
+            if load is not None:
+                self.scheduler.hybrid_occupancy.transfer(load.transfer_meta.gpu_block_ids, -1)
+        return super()._cleanup_load_request(req_id)
+
     def remember_store_sources(self, blocks):
         if self._lazy_mode:
             return
-        pool = self._gpu_block_pool
-        occupancy = self.scheduler.hybrid_occupancy
         for block in blocks:
             if self._classify_store_candidate(block) is _StoreAdmission.READY:
-                key = occupancy.key_for(pool, block.block_id)
+                key = self._store_source_key(block.block_id)
                 self._deferred_store_sources[key] = block.block_hash
 
     def _drain_store_sources(self):
-        pool = self._gpu_block_pool
-        occupancy = self.scheduler.hybrid_occupancy
         capacity = self.cpu_block_pool.get_num_free_blocks()
+        if not capacity or not self._deferred_store_sources:
+            return
         selected = []
-        for key, block_hash in tuple(self._deferred_store_sources.items()):
-            block = pool.blocks[key.block_id]
-            if (
-                occupancy.key_for(pool, block.block_id) != key
-                or block.block_hash != block_hash
-                or self._classify_store_candidate(block) is not _StoreAdmission.READY
-            ):
-                del self._deferred_store_sources[key]
+        retired = []
+        for key, block_hash in self._deferred_store_sources.items():
+            block = self._ready_store_source(key, block_hash)
+            if block is None:
+                retired.append(key)
                 continue
             cost = self._store_cost(block)
-            if cost > self._store_credit or len(selected) >= capacity:
+            if cost > self._store_credit:
                 self.scheduler.hybrid_counters["d2h_capacity_deferrals"] += 1
                 continue
             self._store_credit -= cost
             selected.append(block)
+            retired.append(key)
+            if len(selected) == capacity:
+                break
+        for key in retired:
             del self._deferred_store_sources[key]
         if selected:
             cpu = self.cpu_block_pool.get_new_blocks(len(selected))
             source_ids = [block.block_id for block in selected]
+            cpu_ids = [block.block_id for block in cpu]
             self._pending_finished_stores.append(
                 TransferMeta(
                     source_ids,
-                    [block.block_id for block in cpu],
+                    cpu_ids,
                     [{} for _ in selected] if self.enable_kv_cache_events else None,
                 )
             )
             self._in_flight_store_gpu_blocks.update(source_ids)
-            pool.touch(selected)
+            self._gpu_block_pool.touch(selected)
+            self._track_store(source_ids, 1, cpu_ids=cpu_ids)
+
+    def _ready_store_source(self, key, block_hash):
+        block = self._gpu_block_pool.blocks[self._source_block_id(key)]
+        if (
+            block.block_hash == block_hash
+            and self._store_source_key(block.block_id) == key
+            and self._classify_store_candidate(block) is _StoreAdmission.READY
+        ):
+            return block
+        return None
 
     def prepare_store_specs(self, scheduler_output):
         self._store_credit = self._store_headroom()
@@ -280,7 +392,9 @@ class MoriHybridOffloadScheduler(SimpleCPUOffloadScheduler):
                     )
                 self._drain_store_sources()
         try:
-            return super().prepare_store_specs(scheduler_output)
+            specs = super().prepare_store_specs(scheduler_output)
+            self._track_store(specs[0], 1, cpu_ids=specs[1])
+            return specs
         finally:
             self._store_credit = None
             self._target_free = target
@@ -295,21 +409,27 @@ class MoriHybridOffloadScheduler(SimpleCPUOffloadScheduler):
             return False
         credit = self._store_headroom()
         return credit is not None and any(
-            self.scheduler.hybrid_occupancy.key_for(self._gpu_block_pool, key.block_id) == key
-            and (block := self._gpu_block_pool.blocks[key.block_id]).block_hash == block_hash
-            and self._classify_store_candidate(block) is _StoreAdmission.READY
-            and self._store_cost(block) <= credit
+            (block := self._ready_store_source(key, block_hash)) is not None and self._store_cost(block) <= credit
             for key, block_hash in self._deferred_store_sources.items()
         )
 
     def reset(self):
         self._deferred_store_sources.clear()
-        return super().reset()
+        for transfer in self._pending_finished_stores:
+            self._track_store(transfer.gpu_block_ids, -1)
+        reset = super().reset()
+        if reset and self.scheduler is not None and self.scheduler._use_soft_kv:
+            self.scheduler.hybrid_occupancy.reset_host()
+        return reset
 
     def _queue_finished_eager_store(self, request, block_ids):
         self._store_credit = self._store_headroom()
+        before = len(self._pending_finished_stores)
         try:
             super()._queue_finished_eager_store(request, block_ids)
+            if len(self._pending_finished_stores) != before:
+                transfer = self._pending_finished_stores[-1]
+                self._track_store(transfer.gpu_block_ids, 1, cpu_ids=transfer.cpu_block_ids)
         finally:
             self._store_credit = None
 
@@ -373,7 +493,12 @@ class MoriHybridOffloadScheduler(SimpleCPUOffloadScheduler):
                 request.block_hashes, num_computed_tokens
             )
         local_pins = sum(not block.is_null and block.ref_cnt == 0 for group in local_blocks for block in group)
-        runway = self._conservative_continuation_blocks(request, destination, local_blocks)
+        if self.scheduler is not None and self.scheduler._use_soft_kv and self.scheduler.hybrid_budget_reserves:
+            budget = self.scheduler.hybrid_budget
+            quote = budget.continuation(request, self.gpu_cache_manager, local=local_blocks, computed=total_tokens)
+            runway = max(0, budget.aggregate((quote,)) - destination)
+        else:
+            runway = self._conservative_continuation_blocks(request, destination, local_blocks)
         reserved = self.outstanding_reserves(request)
         if self.scheduler is not None and self.scheduler.hybrid_budget_reserves is not None:
             reserved = max(reserved, self.scheduler.hybrid_budget_reserves(request))
@@ -421,6 +546,8 @@ class MoriHybridOffloadScheduler(SimpleCPUOffloadScheduler):
         else:
             self.discard_pending_hit(req_id)
         if blocks is not None and num_external_tokens > 0 and req_id in self._reqs_to_load:
+            if self.scheduler is not None and self.scheduler._use_soft_kv:
+                self.scheduler.hybrid_occupancy.transfer(self._reqs_to_load[req_id].transfer_meta.gpu_block_ids, 1)
             self.active_remote_lanes.add(req_id)
         elif blocks is None or not self.is_ack_ready(req_id):
             # An ACK-ready lane stays owned until schedule() sees positive
@@ -471,17 +598,21 @@ class MoriHybridOffloadScheduler(SimpleCPUOffloadScheduler):
 
     def update_connector_output(self, connector_output):
         connector_output = self.resolve_load_failures(connector_output)
-        self._bypass_remote_loads.update(self.active_remote_lanes.intersection(connector_output.failed_recving))
-        self._failed_remote_loads.difference_update(connector_output.finished_recving or ())
+        received = connector_output.finished_recving
+        if connector_output.failed_recving:
+            self._bypass_remote_loads.update(self.active_remote_lanes.intersection(connector_output.failed_recving))
+        if received:
+            self._failed_remote_loads.difference_update(received)
         super().update_connector_output(connector_output)
-        for req_id in connector_output.finished_recving or ():
+        for req_id in received or ():
             # The native request survives cancellation only to fence this copy.
             request = self.scheduler.requests.get(req_id) if self.scheduler is not None else None
             if req_id in connector_output.failed_recving or (request is not None and request.is_finished()):
                 self.release_remote_lane(req_id)
                 if request is not None and request.is_finished():
                     self._bypass_remote_loads.discard(req_id)
-        self._acked_remote_lanes.update(self.active_remote_lanes.intersection(connector_output.finished_recving or ()))
+            elif req_id in self.active_remote_lanes:
+                self._acked_remote_lanes.add(req_id)
 
 
 class MoriHybridCPUOffloadConnector(SimpleCPUOffloadConnector):
@@ -591,6 +722,7 @@ class _StepBudget:
 
 class _MoriHybridSchedulerMixin:
     program_admission = None
+    _use_soft_kv = True
 
     def __init__(
         self, vllm_config, kv_cache_config, structured_output_manager, block_size, hash_block_size=None, *args, **kwargs
@@ -612,21 +744,29 @@ class _MoriHybridSchedulerMixin:
         self.hybrid_offload.scheduler = self
         self._holder_step = None
         self._step_budget = None
+        self._last_peer_wake_key = None
         self._running_remote_reserve = 0
         self._remote_defer_steps: dict[str, int] = {}
         self._remote_cold_candidates: set[str] = set()
         self.hybrid_counters = Counter()
-        self.hybrid_occupancy = HybridOccupancy()
-        self.hybrid_tree = HybridHiRadix(
-            [group.kv_cache_spec for group in kv_cache_config.kv_cache_groups], self.hybrid_occupancy
+        specs = [group.kv_cache_spec for group in kv_cache_config.kv_cache_groups]
+        self._full_groups = frozenset(i for i, spec in enumerate(specs) if isinstance(spec, FullAttentionSpec))
+        pool = self.kv_cache_manager.block_pool
+        cpu = self.hybrid_offload.cpu_block_pool
+        if self._use_soft_kv:
+            self.hybrid_occupancy = HybridMoriBlockPool(pool, cpu, self._full_groups)
+        else:
+            self.hybrid_occupancy = HybridOccupancy()
+            self.hybrid_occupancy.observe_pool(pool, "hbm")
+            self.hybrid_occupancy.observe_pool(cpu, "dram")
+        self.hybrid_tree = HybridHiRadix(specs, self.hybrid_occupancy)
+        self.hybrid_budget = HybridKVAdmissionBudget(
+            self.kv_layout, self.hybrid_occupancy, vllm_config.max_in_flight_tokens
         )
-        self.hybrid_budget = HybridKVAdmissionBudget(self.kv_layout, self.hybrid_occupancy)
-        self.hybrid_occupancy.observe_pool(self.kv_cache_manager.block_pool, "hbm")
-        self.hybrid_occupancy.observe_pool(self.hybrid_offload.cpu_block_pool, "dram")
         self.hybrid_budget_reserves = None
         self.hybrid_can_start = None
-        self._full_groups = frozenset(self.hybrid_tree.full)
         self._cow_fences = {}
+        self._cow_retirements = {}
         self._deferred_children = {}
         self._observed_loads = set()
         self._install_ownership_observers()
@@ -645,7 +785,9 @@ class _MoriHybridSchedulerMixin:
         def pop_request(request):
             blocks = pop(request)
             # The native deferred free retains its pool references through the fence.
-            if blocks:
+            if self._use_soft_kv:
+                self.hybrid_occupancy.forget_child(request.request_id)
+            elif blocks:
                 self._deferred_children[request.request_id] = id(blocks)
             else:
                 self.hybrid_occupancy.forget_child(request.request_id)
@@ -654,11 +796,41 @@ class _MoriHybridSchedulerMixin:
         def owner_for(req_id):
             return getattr(self.requests.get(req_id), "_mori_program_ref", None)
 
-        self.hybrid_occupancy.observe_tables(cache.coordinator.single_type_managers, owner_for)
+        if self._use_soft_kv:
+            self._install_radix_publication(cache.coordinator)
+        else:
+            self.hybrid_occupancy.observe_tables(cache.coordinator.single_type_managers, owner_for)
         cache.free = free_request
         cache.pop_blocks_for_free = pop_request
 
+    def _install_radix_publication(self, coordinator):
+        occupancy = self.hybrid_occupancy
+        managers = coordinator.single_type_managers
+        occupancy.observe_tables(managers)
+        native_cache = coordinator.cache_blocks
+
+        def cache_blocks(request, num_computed_tokens):
+            req_id = request.request_id
+            starts = tuple(manager.num_cached_block.get(req_id, 0) for manager in managers)
+            native_cache(request, num_computed_tokens)
+            ends = tuple(manager.num_cached_block.get(req_id, 0) for manager in managers)
+            if starts != ends:
+                self.hybrid_tree.track_request(req_id, request.block_hashes)
+                for manager, start, end in zip(managers, starts, ends, strict=True):
+                    if end > start:
+                        occupancy.publish(manager.req_to_blocks[req_id][start:end])
+
+        coordinator.cache_blocks = cache_blocks
+
     def _observe_fences(self):
+        admission = self.program_admission
+        runtime = getattr(admission, "runtime", None)
+        if runtime is not None and (fairness := runtime.strategy.fairness) is not None:
+            self.hybrid_counters["bypass_holds"] = fairness.bypass_holds
+        if self._use_soft_kv:
+            if self.hybrid_trace.maxlen:
+                self.hybrid_occupancy.reconcile()
+            return
         offload = self.hybrid_offload
         gpu = self.kv_cache_manager.block_pool
         cpu = offload.cpu_block_pool
@@ -710,31 +882,50 @@ class _MoriHybridSchedulerMixin:
         self.hybrid_counters["row_reconciliation_drift"] = occupancy.row_reconciliation_drift
         self.hybrid_counters["p0_garbage_nominations"] = self.hybrid_tree.p0_garbage_nominations
         self.hybrid_counters["shadow_cut_mismatches"] = self.hybrid_tree.shadow_cut_mismatches
-        admission = self.program_admission
-        runtime = getattr(admission, "runtime", None)
-        if runtime is not None and (fairness := runtime.strategy.fairness) is not None:
-            self.hybrid_counters["bypass_holds"] = fairness.bypass_holds
 
     def _free_cow_retained_blocks(self, blocks, fence_seq):
+        if self._use_soft_kv:
+            before = len(self.deferred_frees)
+            super()._free_cow_retained_blocks(blocks, fence_seq)
+            if len(self.deferred_frees) != before:
+                _, retained = self.deferred_frees[-1]
+                self._cow_retirements[id(retained)] = retained
+                for block in retained:
+                    self.hybrid_occupancy.cow_fence[block.block_id] += 1
+            return
         self._cow_fences.update(
             (self.hybrid_occupancy.key_for(self.kv_cache_manager.block_pool, block.block_id), fence_seq)
             for block in blocks
         )
         super()._free_cow_retained_blocks(blocks, fence_seq)
 
+    def _drain_deferred_frees(self):
+        if self._use_soft_kv and self._cow_retirements:
+            for fence, blocks in self.deferred_frees:
+                if fence > self.processed_step_seq:
+                    break
+                if self._cow_retirements.pop(id(blocks), None) is not None:
+                    for block in blocks:
+                        self.hybrid_occupancy.cow_fence[block.block_id] -= 1
+        super()._drain_deferred_frees()
+
     def add_request(self, request):
         super().add_request(request)
-        if (resident := self.requests.get(request.request_id)) is not None:
+        if not self._use_soft_kv and (resident := self.requests.get(request.request_id)) is not None:
             self.hybrid_tree.track_request(resident.request_id, resident.block_hashes)
 
     def is_sparse_block(self, block_id):
         occupancy = self.hybrid_occupancy
+        if self._use_soft_kv:
+            return occupancy.is_sparse(block_id)
         key = occupancy.key_for(self.kv_cache_manager.block_pool, block_id)
         slot = occupancy.slots.get(key)
         return slot is not None and not slot.group_ids <= self._full_groups
 
     def d2h_runway(self):
         occupancy = self.hybrid_occupancy
+        if self._use_soft_kv:
+            return occupancy.d2h_runway
         pool = self.kv_cache_manager.block_pool
         # Rotated-out sources already reduce the real free count.
         return sum(
@@ -749,11 +940,20 @@ class _MoriHybridSchedulerMixin:
             RequestStatus.FINISHED_LENGTH_CAPPED,
         ):
             cache = self.kv_cache_manager
+            owner = getattr(request, "_mori_program_ref", None)
+            admission_cache = self.program_admission.cache
+            if self._use_soft_kv:
+                if owner in admission_cache.placements and not admission_cache.is_borrowing_peer(request):
+                    groups = self.hybrid_occupancy.child_groups(request.request_id)
+                    if groups:
+                        pool = cache.block_pool
+                        self.hybrid_occupancy.protect_bundle(
+                            owner, pool, (pool.blocks[bid] for g in self._full_groups for bid in groups[g])
+                        )
+                return result
             hits, tokens, _ = cache.coordinator.find_longest_cache_hit(request.block_hashes, request.num_tokens - 1)
             blocks = {block.block_id: block for group in hits for block in group if not block.is_null}
             self.hybrid_offload.remember_store_sources(blocks.values())
-            owner = getattr(request, "_mori_program_ref", None)
-            admission_cache = self.program_admission.cache
             if owner not in admission_cache.placements or admission_cache.is_borrowing_peer(request):
                 return result
             # Native can find an older checkpoint in reclaimable cache.
@@ -768,6 +968,8 @@ class _MoriHybridSchedulerMixin:
         return result
 
     def _runway(self, request):
+        if self._use_soft_kv and self.hybrid_budget_reserves is not None:
+            return self.program_admission.cache.reserve_blocks(request)
         return conservative_request_blocks(self.kv_cache_manager, self.kv_layout, request)
 
     def _outstanding_remote_reserves(self, request, *, include_holder=True):
@@ -775,11 +977,15 @@ class _MoriHybridSchedulerMixin:
         other = set(self.running)
         other.update(self.requests[req_id] for req_id in lanes if req_id in self.requests)
         other.discard(request)
-        reserve = sum(
-            self._runway(incumbent)
-            + (self.hybrid_offload.promotion_margin_blocks if incumbent.request_id in lanes else 0)
-            for incumbent in other
-        )
+        if self._use_soft_kv and self.hybrid_budget_reserves is not None:
+            reserve = self.hybrid_budget_reserves(request)
+            reserve += self.hybrid_offload.promotion_margin_blocks * sum(r.request_id in lanes for r in other)
+        else:
+            reserve = sum(
+                self._runway(incumbent)
+                + (self.hybrid_offload.promotion_margin_blocks if incumbent.request_id in lanes else 0)
+                for incumbent in other
+            )
         holder = self._holder_step
         if (
             include_holder
@@ -973,7 +1179,7 @@ class _MoriHybridSchedulerMixin:
 
     def _get_local_prefix_cache_hit(self, request):
         hit = super()._get_local_prefix_cache_hit(request)
-        if not request.skip_reading_prefix_cache and not hit[3]:
+        if (not self._use_soft_kv or self.hybrid_trace.maxlen) and not request.skip_reading_prefix_cache and not hit[3]:
             self.hybrid_tree.observe_native(request, hit[1])
         return hit
 
@@ -1026,7 +1232,20 @@ class _MoriHybridSchedulerMixin:
             if selected:
                 holder.deferred = True
             return False
+        was_grammar = request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
         ready = super()._handle_blocked_waiting_request(request)
+        if (
+            ready
+            and was_grammar
+            and self.hybrid_can_start is not None
+            and request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            and not any(self.hybrid_occupancy.child_groups(request.request_id))
+            and not self.hybrid_offload.has_active_remote_lane(request.request_id)
+            and not self.hybrid_can_start(request)
+        ):
+            if selected:
+                holder.deferred = True
+            return False
         if selected and (not ready or (request.num_stale_output_tokens and not request.drop_stale_output)):
             holder.deferred = True
         return ready and (selected or not self._defer_remote_hit(request))
@@ -1241,7 +1460,7 @@ class _MoriHybridSchedulerMixin:
                 else:
                     coordinator.get_num_blocks_to_allocate = previous_estimate
 
-        if trace:
+        if trace and not self._use_soft_kv:
             self.hybrid_occupancy.reconcile_child(
                 request.request_id, cache.coordinator.get_blocks(request.request_id), cache.block_pool
             )
@@ -1265,14 +1484,91 @@ class _MoriHybridSchedulerMixin:
                 )
         else:
             if self._step_budget is not None and not kwargs.get("delay_cache_blocks"):
-                if enforce and not running and (owner := getattr(request, "_mori_program_ref", None)) is not None:
+                if (
+                    enforce
+                    and not running
+                    and not self._use_soft_kv
+                    and (owner := getattr(request, "_mori_program_ref", None)) is not None
+                ):
                     self.hybrid_occupancy.protect_bundle(owner, cache.block_pool, ())
                 # Waiting replays spend input budget even when they reuse slots.
                 step = self._step_budget
                 step.remaining -= num_new_tokens if running else step.waiting_tokens
+            if (
+                not running
+                and getattr(request, "_mori_program_ref", None) is None
+                and (fairness := self._plain_fairness()) is not None
+            ):
+                self._mark_plain_started(fairness, PlainWaiter(request.request_id))
         return blocks
 
+    def _plain_fairness(self):
+        cache = getattr(self.program_admission, "cache", None)
+        fairness = getattr(cache, "fairness", None)
+        return fairness if fairness is not None and fairness.has_plain_waiters is True else None
+
+    def _mark_plain_started(self, fairness, waiter):
+        entry = fairness.waiters.get(waiter)
+        if entry is None or entry.dispatched:
+            return False
+        if fairness.holding is None:
+            return self.program_admission.on_native_plain_started(waiter)
+        entry.dispatched = True
+        return False
+
+    def _plain_first_steps(self, fairness, scheduled):
+        changed = False
+        for req_id, tokens in scheduled.items():
+            if tokens <= 0 or getattr(self.requests[req_id], "_mori_program_ref", None) is not None:
+                continue
+            waiter = PlainWaiter(req_id)
+            # A cache hit may have reached compute without calling allocate_slots.
+            changed |= self._mark_plain_started(fairness, waiter)
+            changed |= fairness.first_compute(waiter)
+        return changed
+
+    def _forget_plain_waiters(self, request_ids):
+        released = False
+        if (fairness := self._plain_fairness()) is not None:
+            for req_id in request_ids:
+                released |= fairness.first_compute(PlainWaiter(req_id))
+        return released
+
     def schedule(self, throttle_prefills=False):
+        if (
+            not self.scheduler_config.enable_chunked_prefill
+            and self.hybrid_can_start is not None
+            and self.program_admission is not None
+            and not self.running
+            and len(self.waiting) + len(self.kv_holding_waiting) == 1
+        ):
+            runtime = self.program_admission.runtime
+            fairness = runtime.strategy.fairness
+            factors = runtime.strategy_factors.global_factors
+            if fairness is None or fairness.holding is None:
+                self._last_peer_wake_key = None
+            elif factors.waiting or factors.warm:
+                hold = fairness.holding
+                key = (hold, tuple(factors.waiting), tuple(factors.warm), self._free_for_admission())
+                if key != self._last_peer_wake_key and self.program_admission._holder_needs_peer(hold):
+                    self._last_peer_wake_key = key
+                    self.program_admission.tick()
+        else:
+            self._last_peer_wake_key = None
+        plain_fairness = self._plain_fairness()
+        plain_hold = plain_fairness.holding if plain_fairness is not None else None
+        plain = None
+        if isinstance(plain_hold, PlainWaiter):
+            plain = self.requests.get(plain_hold.request_id)
+            if (
+                plain is None
+                or (plain not in self.waiting and plain not in self.kv_holding_waiting)
+                or not self.program_admission.cache.plain_waiter_eligible(plain)
+            ):
+                plain_fairness.release_hold(plain_hold)
+                self.program_admission.on_native_step_complete(capacity_changed=True)
+                plain_hold = plain_fairness.holding
+                plain = self.requests.get(plain_hold.request_id) if isinstance(plain_hold, PlainWaiter) else None
         step_budget = self._max_step_tokens()
         self._step_budget = _StepBudget(step_budget, self._long_prefill_cap())
         holder = self._holder_snapshot()
@@ -1286,7 +1582,7 @@ class _MoriHybridSchedulerMixin:
         cache = self.kv_cache_manager
         allocate = cache.allocate_slots
         previous_allocate = vars(cache).get("allocate_slots")
-        free_before = cache.block_pool.get_num_free_blocks()
+        free_before = self._free_for_admission()
         if holder is not None:
             self.hybrid_counters["holder_pending_steps"] += 1
             self.hybrid_counters["holder_blocked_steps"] += holder.selected is None
@@ -1299,6 +1595,8 @@ class _MoriHybridSchedulerMixin:
             )
         else:
             priority = ()
+        if plain is not None:
+            priority = (plain, *(request for request in priority if request is not plain))
         tagged_first = ()
         if (
             self.hybrid_can_start is not None
@@ -1357,6 +1655,9 @@ class _MoriHybridSchedulerMixin:
             self.hybrid_offload.release_remote_lane(req_id)
         admission = self.program_admission
         if admission is not None:
+            if plain_fairness is not None:
+                released |= plain_fairness.holding is not None and plain_fairness.holding != plain_hold
+                released |= self._plain_first_steps(plain_fairness, output.num_scheduled_tokens)
             holder_committed = (
                 holder is not None
                 and admission.safe_reservation()[0] == holder.ref
@@ -1373,9 +1674,20 @@ class _MoriHybridSchedulerMixin:
             admission.on_native_step_complete(
                 committed,
                 computed_tokens={req_id: self.requests[req_id].num_computed_tokens for req_id in committed},
-                capacity_changed=released or holder_committed or cache.block_pool.get_num_free_blocks() > free_before,
+                capacity_changed=released
+                or holder_committed
+                or self._capacity_increased(free_before, self._free_for_admission()),
             )
         return output
+
+    def _capacity_increased(self, before, after):
+        if not self._use_soft_kv or self.hybrid_budget_reserves is None:
+            return after > before
+        return self.program_admission.cache.capacity_crossed(before, after)
+
+    def _free_for_admission(self):
+        free = self.kv_cache_manager.block_pool.get_num_free_blocks()
+        return free - self.d2h_runway() if self._use_soft_kv and self.hybrid_budget_reserves is not None else free
 
     def finish_requests(self, request_ids, finished_status):
         finished = super().finish_requests(request_ids, finished_status)
@@ -1399,8 +1711,11 @@ class _MoriHybridSchedulerMixin:
                     removed.append(req_id)
             if awaiting_ack:
                 self.program_admission.on_native_requests_aborting(awaiting_ack)
+            released = self._forget_plain_waiters(request.request_id for request in finished)
             if removed:
                 self.program_admission.on_native_requests_finished(removed, aborted=True)
+            elif released:
+                self.program_admission.on_native_step_complete(capacity_changed=True)
         return finished
 
     def update_from_output(self, scheduler_output, model_runner_output):
@@ -1410,11 +1725,12 @@ class _MoriHybridSchedulerMixin:
             if resolved is not connector_output:
                 model_runner_output = replace(model_runner_output, kv_connector_output=resolved)
                 connector_output = resolved
-        pool = self.kv_cache_manager.block_pool
-        free_before = pool.get_num_free_blocks()
-        scheduled = [
-            self.requests[req_id] for req_id in scheduler_output.num_scheduled_tokens if req_id in self.requests
-        ]
+        free_before = self._free_for_admission()
+        scheduled = ()
+        if not self._use_soft_kv:
+            scheduled = [
+                self.requests[req_id] for req_id in scheduler_output.num_scheduled_tokens if req_id in self.requests
+            ]
         result = super().update_from_output(scheduler_output, model_runner_output)
         for request in scheduled:
             if request.request_id in self.requests:
@@ -1422,27 +1738,28 @@ class _MoriHybridSchedulerMixin:
             else:
                 self.hybrid_tree.forget_request(request.request_id)
         self._observe_fences()
-        if self.program_admission is not None:
-            completed = [
-                entry.request_id
-                for batch in result.values()
-                for entry in batch.outputs
-                if entry.finish_reason is not None and entry.request_id not in self.requests
-            ]
-            acknowledged = set()
-            if connector_output is not None:
-                acknowledged.update(connector_output.finished_recving or ())
-                acknowledged.update(connector_output.finished_sending or ())
-                # Canceled restores may disappear without emitting another response.
-                completed.extend(acknowledged - self.requests.keys() - set(completed))
-            for req_id in acknowledged - self.requests.keys():
+        completed = [
+            entry.request_id
+            for batch in result.values()
+            for entry in batch.outputs
+            if entry.finish_reason is not None and entry.request_id not in self.requests
+        ]
+        acknowledged = set()
+        if connector_output is not None:
+            acknowledged.update(connector_output.finished_recving or ())
+            acknowledged.update(connector_output.finished_sending or ())
+            # Canceled restores may disappear without emitting another response.
+            removed = acknowledged - self.requests.keys()
+            for req_id in removed:
                 self.hybrid_offload.release_remote_lane(req_id)
-                self.hybrid_tree.forget_request(req_id)
+            completed.extend(removed.difference(completed))
+        for req_id in completed:
+            self.hybrid_tree.forget_request(req_id)
+        if self.program_admission is not None:
+            self._forget_plain_waiters(completed)
             if completed or acknowledged or (connector_output and connector_output.failed_recving):
-                for req_id in completed:
-                    self.hybrid_tree.forget_request(req_id)
                 self.program_admission.on_native_requests_finished(completed)
-            elif pool.get_num_free_blocks() > free_before:
+            elif self._capacity_increased(free_before, self._free_for_admission()):
                 self.program_admission.on_native_step_complete(capacity_changed=True)
         return result
 

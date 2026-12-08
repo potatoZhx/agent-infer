@@ -3,6 +3,7 @@
 """Exercise P2 against the native hybrid pools, coordinator and Runtime."""
 
 import asyncio
+import gc
 from argparse import Namespace
 from collections import Counter, deque
 from concurrent.futures import Future
@@ -51,13 +52,17 @@ from tests.helpers.marks import test_marks
 pytestmark = test_marks(hardware="cpu", ci="ready")
 
 
-def scheduler_for(kind="gemma", *, quota=8, lazy_offload=False, **options):
+class _P2SchedulerBridge(MoriHybridAsyncSchedulerBridge):
+    # Historical P2 regressions exercise the hard-lease observer explicitly.
+    _use_soft_kv = False
+
+
+def scheduler_for(kind="gemma", *, quota=8, lazy_offload=False, p3_core=False, **options):
     config, kv = native_configs(kind, **options)
     config.additional_config["agentcache"]["mori"]["hybrid_bypass_quota"] = quota
     config.kv_transfer_config.kv_connector_extra_config["lazy_offload"] = lazy_offload
-    return MoriHybridAsyncSchedulerBridge(
-        config, kv, SimpleNamespace(accept_tokens=lambda *_: True), config.cache_config.block_size
-    )
+    bridge = MoriHybridAsyncSchedulerBridge if p3_core else _P2SchedulerBridge
+    return bridge(config, kv, SimpleNamespace(accept_tokens=lambda *_: True), config.cache_config.block_size)
 
 
 def apply_step(scheduler, step, *, stop=()):
@@ -294,8 +299,9 @@ def test_gemma_cell_b_admission_replay_finishes_all_six():
         scheduler.shutdown()
 
 
-def test_qwen_async_three_state_peak_and_reconciliation():
-    scheduler = scheduler_for("qwen", step_blocks=10, gpu_blocks=64)
+@pytest.mark.parametrize("p3_core", [False, True])
+def test_qwen_async_three_state_peak_and_reconciliation(p3_core):
+    scheduler = scheduler_for("qwen", step_blocks=10, gpu_blocks=64, p3_core=p3_core)
     try:
         size = scheduler.block_size
         request = program_child("qwen", "p", "turn", 30 * size + 1, hashes=range(30))
@@ -310,7 +316,10 @@ def test_qwen_async_three_state_peak_and_reconciliation():
         groups = scheduler.kv_cache_manager.coordinator.get_blocks("qwen")
         for state in groups[1:]:
             assert [i for i, block in enumerate(state) if not block.is_null] == [9, 19, 29]
-        assert scheduler.hybrid_occupancy.active_union_blocks["hbm"] == 39
+        if p3_core:
+            assert sum(map(len, scheduler.hybrid_occupancy.child_groups("qwen"))) == 39
+        else:
+            assert scheduler.hybrid_occupancy.active_union_blocks["hbm"] == 39
         apply_step(scheduler, second)
         apply_step(scheduler, third)
         tail = scheduler.schedule()
@@ -405,8 +414,9 @@ def test_aborted_remote_restore_keeps_native_pins_until_ack():
         ("gemma", 66, 2, 30, False, 13),
     ],
 )
-def test_native_batch_queue_with_delayed_store_acks(kind, usable, step_blocks, pages, tagged, ack_delay):
-    scheduler = scheduler_for(kind, gpu_blocks=usable + 1, step_blocks=step_blocks)
+@pytest.mark.parametrize("p3_core", [False, True])
+def test_native_batch_queue_with_delayed_store_acks(kind, usable, step_blocks, pages, tagged, ack_delay, p3_core):
+    scheduler = scheduler_for(kind, gpu_blocks=usable + 1, step_blocks=step_blocks, p3_core=p3_core)
     try:
         length = pages * scheduler.block_size + 1
         request = (
@@ -466,10 +476,16 @@ def test_native_batch_queue_with_delayed_store_acks(kind, usable, step_blocks, p
         assert progress == length and overlapped_store
         assert scheduler.hybrid_counters["d2h_capacity_deferrals"] > 0
         assert scheduler.hybrid_counters["allocation_failures"] == scheduler.hybrid_counters["preemptions"] == 0
-        assert not any(
-            scheduler.hybrid_occupancy.reconcile_slots(pool)
-            for pool in (scheduler.kv_cache_manager.block_pool, scheduler.hybrid_offload.cpu_block_pool)
-        )
+        if p3_core:
+            policy = scheduler.hybrid_occupancy
+            policy.reconcile()
+            assert policy.reconciliation_drift == policy.d2h_runway == 0
+            assert not any(policy.dma_pins)
+        else:
+            assert not any(
+                scheduler.hybrid_occupancy.reconcile_slots(pool)
+                for pool in (scheduler.kv_cache_manager.block_pool, scheduler.hybrid_offload.cpu_block_pool)
+            )
         admission = scheduler.program_admission
         if tagged:
             admission.finish("long", length + 1, length, 0)
@@ -1262,8 +1278,11 @@ def test_finished_bundle_leaves_room_for_runtime_queued_sampling_sibling(usable,
 @pytest.mark.parametrize("usable", [24, 29])
 @pytest.mark.parametrize("ack_delay", [0, 4])
 @pytest.mark.parametrize("early_stop", [False, True])
-def test_finished_bundle_leaves_room_for_late_declared_sampling_sibling(usable, ack_delay, early_stop, monkeypatch):
-    scheduler = scheduler_for(gpu_blocks=usable + 1, step_blocks=2)
+@pytest.mark.parametrize("p3_core", [False, True])
+def test_finished_bundle_leaves_room_for_late_declared_sampling_sibling(
+    usable, ack_delay, early_stop, p3_core, monkeypatch
+):
+    scheduler = scheduler_for(gpu_blocks=usable + 1, step_blocks=2, p3_core=p3_core)
     try:
         first, second = sampling_siblings(scheduler, monkeypatch)
         scheduler.add_request(first)
@@ -1277,7 +1296,8 @@ def test_finished_bundle_leaves_room_for_late_declared_sampling_sibling(usable, 
         assert first.status is first_status
         assert first.num_output_tokens == first_tokens
         assert len(group.seen) == 1 and not group.waiting
-        assert not scheduler.hybrid_occupancy.bundle(group.program)
+        bundle = scheduler.hybrid_occupancy.bundle(group.program)
+        assert len(bundle) == (2 if p3_core and not early_stop else 0)
         if not early_stop:
             assert first.block_hashes
             assert not group.sibling_template.block_hashes
@@ -1291,7 +1311,7 @@ def test_finished_bundle_leaves_room_for_late_declared_sampling_sibling(usable, 
         assert second.status is RequestStatus.FINISHED_LENGTH_CAPPED
         assert second.num_output_tokens == 47
         assert len(group.seen) == group.child_count
-        assert len(scheduler.hybrid_occupancy.bundle(group.program)) == 12
+        assert len(scheduler.hybrid_occupancy.bundle(group.program)) == (2 if p3_core else 12)
         assert scheduler.hybrid_counters["d2h_batches"] > 0
         assert scheduler.hybrid_counters["allocation_failures"] == scheduler.hybrid_counters["preemptions"] == 0
     finally:
@@ -1404,8 +1424,9 @@ def test_full_hole_repair_keeps_full_leaf_nominated_when_swa_window_is_incomplet
 
 
 @pytest.mark.parametrize("release_while_running", [False, True])
-def test_chat_add_rejects_late_child_after_program_generation_release(release_while_running, monkeypatch):
-    scheduler = scheduler_for(gpu_blocks=30, step_blocks=4)
+@pytest.mark.parametrize("p3_core", [False, True])
+def test_chat_add_rejects_late_child_after_program_generation_release(release_while_running, p3_core, monkeypatch):
+    scheduler = scheduler_for(gpu_blocks=30, step_blocks=4, p3_core=p3_core)
     monkeypatch.setattr(kv_cache_utils, "NONE_HASH", sha256("released-sampling"), raising=False)
     hasher = get_request_block_hasher(scheduler.block_size, sha256)
     submitted = {}
@@ -1451,7 +1472,7 @@ def test_chat_add_rejects_late_child_after_program_generation_release(release_wh
 
         keeper = finish_turn(scheduler, "keeper", "keeper", 32, (101, 102))
         bundle = scheduler.hybrid_occupancy.bundle(keeper).copy()
-        assert len(bundle) == 12
+        assert len(bundle) == (2 if p3_core else 12)
         new = copy(first)
         new.request_id = "new-child"
         new.sampling_params = SamplingParams(max_tokens=1)
@@ -1623,6 +1644,7 @@ def test_long_gemma_prefix_ranking_and_nomination_are_fast_and_exact(monkeypatch
         parked = {ProgramRef(f"parked-{i}", 0): _request(f"parked-{i}", range(1, pages + 1), tokens) for i in range(20)}
         monkeypatch.setattr(cache, "pending_requests", lambda ref, **_: (parked[ref],))
 
+        gc.collect()
         started = perf_counter()
         cut = tree.observe_native(request, 0)
         assert (cut.hbm, cut.mixed, cut.full_hbm) == (0, 0, pages * size)
@@ -1795,20 +1817,28 @@ def test_qwen_nomination_preserves_full_trunk_before_dram_checkpoint_behind_hole
         scheduler.shutdown()
 
 
-def test_single_token_swa_window_requires_a_cached_block_like_native(monkeypatch):
+@pytest.mark.parametrize("p3_core", [False, True])
+def test_single_token_swa_window_requires_a_cached_block_like_native(p3_core, monkeypatch):
     config, kv = native_configs("gemma")
     group = kv.kv_cache_groups[1]
     kv.kv_cache_groups[1] = replace(group, kv_cache_spec=replace(group.kv_cache_spec, sliding_window=1))
-    scheduler = MoriHybridAsyncSchedulerBridge(config, kv, SimpleNamespace(accept_tokens=lambda *_: True), 16)
+    cls = MoriHybridAsyncSchedulerBridge if p3_core else _P2SchedulerBridge
+    scheduler = cls(config, kv, SimpleNamespace(accept_tokens=lambda *_: True), 16)
     try:
         tree = scheduler.hybrid_tree
         cache = scheduler.kv_cache_manager
         program_cache = scheduler.program_admission.cache
         cold = _request("cold", (1, 2), 33)
         hot = _request("hot", (3, 4), 33)
+
+        def seed(request, groups):
+            blocks = publish(cache.block_pool, request, groups, 16)
+            if p3_core:
+                scheduler.hybrid_occupancy.publish(blocks.values())
+
         for request in (cold, hot):
-            publish(cache.block_pool, request, dict.fromkeys((0, 2, 3, 4, 5), (0, 1)), 16)
-        publish(cache.block_pool, hot, {1: (1,)}, 16)
+            seed(request, dict.fromkeys((0, 2, 3, 4, 5), (0, 1)))
+        seed(hot, {1: (1,)})
 
         cold_ref, hot_ref = ProgramRef("cold", 0), ProgramRef("hot", 0)
         pending = {cold_ref: (cold,), hot_ref: (hot,)}
@@ -1823,7 +1853,7 @@ def test_single_token_swa_window_requires_a_cached_block_like_native(monkeypatch
         assert program_cache.admission_rank(hot_ref) == (-32, -32, 0)
         assert program_cache.admission_rank(cold_ref) == (0, 0, 0)
 
-        publish(cache.block_pool, cold, {1: (1,)}, 16)
+        seed(cold, {1: (1,)})
         _, native, _ = cache.coordinator.find_longest_cache_hit(cold.block_hashes, 32)
         cut = tree.compare_native(cold, cache.coordinator)
         assert native == cut.hbm == cut.mixed == 32

@@ -3,7 +3,7 @@
 """MORI budget derived from Program estimates and effective host capacities."""
 
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from agentinfer.scheduling.domain import ProgramRef, ProgramStatus
 from agentinfer.scheduling.mori.config import MoriHybridKVLayout
@@ -29,6 +29,9 @@ class MoriLedger:
     kv_layout: MoriHybridKVLayout | None = None
     physical_room: Callable[[dict], int] | None = None
     physical_need: Callable[[ProgramRef], int | None] | None = None
+
+    def with_admission_transaction(self, transaction):
+        return replace(self, physical_room=lambda _: transaction.room(), physical_need=transaction.need)
 
     @property
     def hbm_room(self) -> int | float:

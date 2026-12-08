@@ -191,6 +191,8 @@ def native_configs(
 class _LegacyHybridBridge(MoriHybridAsyncSchedulerBridge):
     """Exercise P0 Runtime lifecycle and holder regressions without a serving profile."""
 
+    _use_soft_kv = False
+
     def _install_program_admission(self, settings, backend_id):
         config = parse_mori_program_config(settings["mori"])
         legacy = replace(config, kv_layout=self.kv_layout, aging_threshold_s=None)
