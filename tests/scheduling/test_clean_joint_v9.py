@@ -103,3 +103,23 @@ def test_waste_requires_actual_admission_and_classifies_all_four_outcomes():
         "diverged_lcp": 128,
         "never_returned_or_terminal": 256,
     }
+
+
+def test_disjoint_native_cover_never_scans_slot_sets_in_comparator():
+    class Slots(frozenset):
+        readable = True
+
+        def __iter__(self):
+            assert self.readable, "the comparator scanned a materialized physical-slot set"
+            return super().__iter__()
+
+        def __sub__(self, other):
+            pytest.fail("the comparator copied a materialized physical-slot set")
+
+    supplies = (Slots(range(10_000)), Slots(range(10_000, 22_000)))
+    quotes = []
+    for slots in supplies:
+        unit = closure(slots, 1)
+        quotes.append(Closure(unit.victims, slots))
+        slots.readable = False
+    assert best_action(quotes, 10_001, ((1.0, 3, (quotes[0],)),), disjoint=True)[1] == (quotes[1],)

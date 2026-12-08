@@ -1530,6 +1530,8 @@ class _TierIndex:
             assert page.parent is not None
             page.parent.device_children += 1
             self.leaves.discard(page.parent)
+            if self.tree.v8 is not None and self.tree.v8.v9 is not None:
+                self.tree.v8.v9.device_leaves.pop(page.parent, None)
         self.by_id[block_id] = page
         self.unused.pop(block_id, None)
         self.replicas(page)[block_id] = block
@@ -1555,8 +1557,12 @@ class _TierIndex:
             and any(block_id in self.ready for block_id in replicas)
         ):
             self.leaves.add(page)
+            if not self.host and self.tree.v8 is not None and self.tree.v8.v9 is not None:
+                self.tree.v8.v9.device_leaves.setdefault(page, None)
         else:
             self.leaves.discard(page)
+            if not self.host and self.tree.v8 is not None and self.tree.v8.v9 is not None:
+                self.tree.v8.v9.device_leaves.pop(page, None)
 
     def discard_released_replicas(self, blocks: list[KVCacheBlock]) -> None:
         """A released second allocation no longer needs its own cache record."""

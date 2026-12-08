@@ -39,6 +39,9 @@ from agentinfer.scheduling.clean_joint.v9 import (
 
 _MAX_RELEASE_EVENTS = 3
 _MAX_LEAVES = 16
+_MAX_COMPLETE_COVERS = 3
+_MAX_PRESSURE_QUOTES = 4
+_PLAN_CHECKPOINT_NS = 850_000
 _REPLAN_INTERVAL_S = 0.125
 
 
@@ -92,6 +95,7 @@ class NativeV9:
         self.boundaries = {}
         self.foregone = {}
         self.boundary_refs = {}
+        self.device_leaves = {}
 
     def changed(self, ref, program):
         self.miss = None
@@ -258,17 +262,21 @@ class NativeV9:
         unavailable = context.device | (controller._in_flight_store_gpu_blocks if controller else set())
         quotes, risk = [], {}
         leaves = sorted(
-            islice(tree.device.leaves, _MAX_LEAVES),
+            islice(self.device_leaves, _MAX_LEAVES),
             key=lambda page: (self.retention(self.index.by_node.get(page), False), page.accessed, page.key),
         )
-        # Bound read-only topology work independently of the comparator.
-        # An oversized or branching cover can be certified by the allocator.
-        deadline = perf_counter_ns() + PLAN_BUDGET_NS
+        # Materialize at most a few chunks of physical slots. Stopping an
+        # unfinished walk by wall clock would repeatedly fall through to a
+        # full native-tree quote for long prefixes.
+        remaining = _MAX_COMPLETE_COVERS * needed
         for leaf in leaves:
+            if remaining <= 0:
+                break
             page = leaf
             discard, unbacked, victims = [], [], []
             removed = set()
-            while page is not tree.root and perf_counter_ns() < deadline:
+            while page is not tree.root and remaining > 0:
+                remaining -= 1
                 ids = page.device.keys()
                 if not ids or not ids.isdisjoint(unavailable) or not ids <= tree.device.ready or page in tree._loading:
                     break
@@ -314,8 +322,6 @@ class NativeV9:
                         tuple(unbacked),
                     )
                 )
-            if perf_counter_ns() >= deadline:
-                break
         return quotes
 
     def _native_quote(self, offer, needed, room, finishes):
@@ -350,32 +356,41 @@ class NativeV9:
             tuple(plan.cold),
         )
 
-    def _calendar(self, scheduler, ledger, offer, forecasts, room):
+    def _calendar(self, ledger, offer, forecasts, room, needed):
         tree = self.tree
-        events, retired, seen = [], [], set()
+        events, seen = [], set()
+        held = offer.protection.device
+        pool = tree.device.pool
         (manager,) = ledger.manager.coordinator.single_type_managers
         for delay, rid in forecasts:
-            retired.append(rid)
-            releasable = scheduler._v8_project_release(ledger, retired, offer.protection.device)
-            blocks = releasable - seen
-            seen.update(blocks)
             request = ledger.requests[rid]
             ref = request_program(request)
-            # Predict which acquired pages can be hashed by the finish
-            # event. Published blocks always return as priced holders.
-            projected_depth = request.num_prompt_tokens + max(request.num_output_tokens, self.output_estimate)
-            projected_tokens = min(request.num_prompt_tokens + request.max_tokens, ceil(projected_depth))
-            projected_depth = projected_tokens // tree.page_size
-            tail = {
-                block.block_id
-                for block in manager.req_to_blocks.get(rid, ())[projected_depth:]
-                if not block.is_null and block.block_hash is None
-            }
-            garbage = blocks & tail
-            priced = blocks - garbage
+            projected = request.num_prompt_tokens + max(request.num_output_tokens, self.output_estimate)
+            tokens = min(request.num_prompt_tokens + request.max_tokens, ceil(projected))
+            depth = tokens // tree.page_size
+            attached = manager.req_to_blocks.get(rid, ())
+            priced, garbage = set(), set()
+            # Only a demand-sized suffix can contribute to this cover. A pin
+            # or surviving branch terminates the quote, so it never creates
+            # fictitious free slots for shared ancestors.
+            stop = max(-1, len(attached) - needed - 1)
+            for position in range(len(attached) - 1, stop, -1):
+                block = attached[position]
+                slot = block.block_id
+                if block.is_null or slot in seen:
+                    continue
+                if block.ref_cnt != 1 or slot in held or slot in pool._reuse_watchers:
+                    break
+                if position >= depth and block.block_hash is None:
+                    garbage.add(slot)
+                else:
+                    priced.add(slot)
+                seen.add(slot)
             loss = self._quotes((ref,), "cold", room, offer.demand + offer.repins, (), tokens_now=request.num_tokens)
-            fresh = (Closure(tuple(Victim(("hbm", block), loss) for block in priced), priced),) if priced else ()
-            events.append(Release(delay, frozenset({rid}), ledger.outstanding[rid], garbage, fresh))
+            fresh = (
+                (Closure(tuple(Victim(("hbm", block), loss) for block in priced), frozenset(priced)),) if priced else ()
+            )
+            events.append(Release(delay, frozenset({rid}), ledger.outstanding[rid], frozenset(garbage), fresh))
         controller = tree.cache_controller
         if tree.v8_transfers_pending():
             ack = frozenset(controller._eviction_store_gpu_ids) - offer.protection.device
@@ -397,7 +412,9 @@ class NativeV9:
                 break
             if room + event.unused_reserve + len(event.garbage) + sum(len(unit.supply) for unit in event.fresh) < 0:
                 continue
-            residual = best_residual((*units, *event.fresh), need - len(event.garbage), event.delay, expired=expired)
+            residual = best_residual(
+                (*units, *event.fresh), need - len(event.garbage), event.delay, disjoint=True, expired=expired
+            )
             if residual is None:
                 if event.ack:
                     alternatives.append((event.delay, -inf, ()))
@@ -405,7 +422,9 @@ class NativeV9:
             later = service_seconds(prompt, matched, offer.tokens, max(0, width - len(event.children)))
             gain = decision_gain(event.delay, service, later, interference)
             alternatives.append((event.delay, gain, residual))
-        action = best_action(units, need, alternatives, expired=expired)
+        if expired():
+            return None, alternatives, service
+        action = best_action(units, need, alternatives, disjoint=True, expired=expired)
         if action is None:
             return None, alternatives, service
         return action, alternatives, service
@@ -502,7 +521,7 @@ class NativeV9:
             index.drain = DrainWitness(head, frozenset(ledger.requests))
 
         plan_elapsed = 0
-        offers_quoted = 0
+        offers_quoted = pressure_quotes = 0
         forecasts = self._project_finishes(scheduler, ledger)
         cumulative, finishes = 0, []
         for delay, rid in forecasts:
@@ -510,7 +529,7 @@ class NativeV9:
             finishes.append((delay, cumulative))
         best, deferred = None, None
         for request in ready:
-            if (plan_elapsed >= PLAN_BUDGET_NS and (best is not None or ledger.requests)) or (
+            if (plan_elapsed >= _PLAN_CHECKPOINT_NS and (best is not None or ledger.requests)) or (
                 best is not None and offers_quoted >= 8
             ):
                 break
@@ -537,17 +556,22 @@ class NativeV9:
             if reason:
                 continue
             for trial in self._chunks(scheduler, request, ledger, offer, limit):
+                if plan_elapsed >= _PLAN_CHECKPOINT_NS and (best is not None or ledger.requests):
+                    break
                 need = max(0, trial.issue - trial.repins - unused)
+                if need and pressure_quotes >= _MAX_PRESSURE_QUOTES and (best is not None or ledger.requests):
+                    continue
+                pressure_quotes += bool(need)
                 now_room = room - trial.demand - trial.repins - trial.watermark
                 quote_start = perf_counter_ns()
                 quotes = self._physical_quotes(trial, need, room, finishes)
                 if need and sum(len(row.closure.supply) for row in quotes) < need:
                     native = self._native_quote(trial, need, room, finishes)
                     quotes = [native] if native else []
-                calendar = tuple(self._calendar(scheduler, ledger, trial, forecasts, now_room)) if need else ()
+                calendar = tuple(self._calendar(ledger, trial, forecasts, now_room, need)) if need else ()
                 self.native_quote_ns.observe(perf_counter_ns() - quote_start)
                 started = perf_counter_ns()
-                deadline = started + max(0, PLAN_BUDGET_NS - plan_elapsed)
+                deadline = started + max(0, _PLAN_CHECKPOINT_NS - plan_elapsed)
 
                 def expired(deadline=deadline):
                     return perf_counter_ns() >= deadline

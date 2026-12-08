@@ -1330,7 +1330,7 @@ def test_v9_release_calendar_uses_integral_page_boundary_for_fractional_median(c
     ledger = _V8Commitments(owner, [], [running], [])
     offer, reason = owner._v8_offer(waiter, ledger, 128, bypass=True)
     assert offer is not None and reason is None
-    (event,) = v9._calendar(owner, ledger, offer, [(0.01, "resident")], room=10)
+    (event,) = v9._calendar(ledger, offer, [(0.01, "resident")], room=10, needed=3)
     assert event.children == {"resident"}
     assert event.unused_reserve == ledger.outstanding["resident"]
     assert not event.garbage

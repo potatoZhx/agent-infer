@@ -1386,8 +1386,11 @@ class MoriScheduler(Scheduler):
                     self.kv_cache_manager.stash_hiradix_chunk(
                         request, latest_forward=request.last_sched_seq == self.sched_step_seq
                     )
-        waiting = list(self.waiting)
-        holding = list(self.kv_holding_waiting)
+        v9 = tree.v8 is not None and tree.v8.v9 is not None
+        if v9 and not self.finished_recving_kv_req_ids:
+            waiting, holding = self.waiting, self.kv_holding_waiting
+        else:
+            waiting, holding = list(self.waiting), list(self.kv_holding_waiting)
         if self.finished_recving_kv_req_ids:
             # Complete native ACK handling before LPM and batch budgeting.
             for request in (*holding, *waiting):

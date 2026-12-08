@@ -159,6 +159,7 @@ class Closure:
     supply: frozenset[int]
     groups: tuple = field(init=False, compare=False, repr=False)
     slots: frozenset[tuple[str, int]] = field(init=False, compare=False, repr=False)
+    first_slot: int = field(init=False, compare=False, repr=False)
 
     def __post_init__(self):
         groups = {}
@@ -169,12 +170,13 @@ class Closure:
             rates[key] = victim.quotes
         object.__setattr__(self, "groups", tuple((count, rates[key]) for key, count in groups.items()))
         object.__setattr__(self, "slots", frozenset(victim.slot for victim in self.victims))
+        object.__setattr__(self, "first_slot", min(self.supply, default=-1))
 
     def cost(self, delay, residual):
         return sum(count * Victim(("", -1), rates).cost(delay, residual) for count, rates in self.groups)
 
 
-def cover_options(closures, deficit, cost, *, expired=lambda: False):
+def cover_options(closures, deficit, cost, *, disjoint=False, expired=lambda: False):
     """Density prefix and cheapest residual-completing unit at each prefix.
 
     Evaluate unions on physical slots. The standard disjoint-unit 2-approximation
@@ -189,19 +191,28 @@ def cover_options(closures, deficit, cost, *, expired=lambda: False):
             break
         if unit.supply:
             available.append((unit, cost(unit)))
-    available.sort(key=lambda row: (row[1] / len(row[0].supply), row[1], min(row[0].supply)))
-    supply, prefix, options = set(), [], []
+    available.sort(key=lambda row: (row[1] / len(row[0].supply), row[1], row[0].first_slot))
+    supply, selected, prefix, options = set(), set(), [], []
+    covered = 0
     for unit, _ in available:
         if expired():
             break
-        residual = deficit - len(supply)
-        completions = (row for row in available if len(row[0].supply - supply) >= residual)
+        residual = deficit - covered
+        if disjoint:
+            completions = (row for row in available if id(row[0]) not in selected and len(row[0].supply) >= residual)
+        else:
+            completions = (row for row in available if len(row[0].supply - supply) >= residual)
         single = min(completions, key=lambda row: (row[1], -len(row[0].supply)), default=None)
         if single is not None:
             options.append((*prefix, single[0]))
-        supply.update(unit.supply)
+        if disjoint:
+            covered += len(unit.supply)
+            selected.add(id(unit))
+        else:
+            supply.update(unit.supply)
+            covered = len(supply)
         prefix.append(unit)
-        if len(supply) >= deficit:
+        if covered >= deficit:
             options.append(tuple(prefix))
             break
     return tuple(options)
@@ -211,10 +222,13 @@ def union_victims(cover):
     return {victim.slot: victim for unit in cover for victim in unit.victims}
 
 
-def cover_loss(cover, residual, event_s):
+def cover_loss(cover, residual, event_s, *, disjoint=False):
     later_ids = {id(unit) for unit in residual}
-    # Independent leaf suffixes are the common native case. The slow union
-    # handles shared physical slots between alternative closure boundaries.
+    # The engine enumerates independent leaf suffixes and projected pinned
+    # pages. When physical independence is certified, the closure ID serves
+    # as the exact intersection key without scanning large slot sets.
+    if disjoint:
+        return sum(unit.cost(event_s, id(unit) in later_ids) for unit in cover)
     if all(
         one.slots.isdisjoint(other.slots)
         for i, one in enumerate(cover)
@@ -351,30 +365,32 @@ def build_v9_strategy(config):
     return CleanJointV8Components(CleanJointV9Strategy(config), StrategyFactors(CleanJointV9State()))
 
 
-def best_residual(units, deficit, delay, *, expired=lambda: False):
+def best_residual(units, deficit, delay, *, disjoint=False, expired=lambda: False):
     return min(
-        cover_options(units, deficit, lambda unit: cover_loss((unit,), (unit,), delay), expired=expired),
-        key=lambda cover: cover_loss(cover, cover, delay),
+        cover_options(units, deficit, lambda unit: unit.cost(delay, True), disjoint=disjoint, expired=expired),
+        key=lambda cover: cover_loss(cover, cover, delay, disjoint=disjoint),
         default=None,
     )
 
 
-def best_action(units, deficit, alternatives, *, expired=lambda: False):
+def best_action(units, deficit, alternatives, *, disjoint=False, expired=lambda: False):
     """Maximize the worst contrast against the short funded calendar."""
     alternatives = tuple(alternatives)
     horizon = alternatives[0][0] if alternatives else inf
 
     def rank(cover):
         if alternatives:
-            return min(gain - cover_loss(cover, residual, delay) for delay, gain, residual in alternatives)
-        return -cover_loss(cover, (), horizon)
+            return min(
+                gain - cover_loss(cover, residual, delay, disjoint=disjoint) for delay, gain, residual in alternatives
+            )
+        return -cover_loss(cover, (), horizon, disjoint=disjoint)
 
     def layout_cost(unit):
         if not alternatives:
             return unit.cost(horizon, False)
-        return max(cover_loss((unit,), residual, delay) for delay, _, residual in alternatives)
+        return max(cover_loss((unit,), residual, delay, disjoint=disjoint) for delay, _, residual in alternatives)
 
-    covers = cover_options(units, deficit, layout_cost, expired=expired)
+    covers = cover_options(units, deficit, layout_cost, disjoint=disjoint, expired=expired)
     best = None
     for cover in covers:
         if best is not None and expired():
