@@ -1315,3 +1315,23 @@ def test_v9_release_strips_only_live_owner_and_preserves_anonymous_hit(cpu_worke
     assert state.retention(bucket, False) == (0, 0)
     assert [tree.device.by_id[block.block_id].key for block in blocks] == [key(1), key(2), key(3)]
     assert tree.v8.hot_count(63, 60, 64) == 0
+
+
+def test_v9_release_calendar_uses_integral_page_boundary_for_fractional_median(cpu_worker):
+    owner = make_owner(MoriSyncSchedulerBridge, 32, version="v9")
+    tree = owner.tree_cache
+    running = _request("resident", (), 81, max_tokens=32)
+    add_request(owner, running, "resident")
+    assert owner.schedule().num_scheduled_tokens == {"resident": 81}
+    v9 = tree.v8.v9
+    v9.output_estimate = 20.5
+    waiter = _request("queued", (), 97)
+    add_request(owner, waiter, "queued")
+    ledger = _V8Commitments(owner, [], [running], [])
+    offer, reason = owner._v8_offer(waiter, ledger, 128, bypass=True)
+    assert offer is not None and reason is None
+    (event,) = v9._calendar(owner, ledger, offer, [(0.01, "resident")], room=10)
+    assert event.children == {"resident"}
+    assert event.unused_reserve == ledger.outstanding["resident"]
+    assert not event.garbage
+    assert event.fresh[0].supply

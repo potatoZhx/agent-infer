@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from itertools import islice
-from math import inf
+from math import ceil, inf
 from statistics import median
 from time import monotonic, perf_counter_ns
 
@@ -364,7 +364,8 @@ class NativeV9:
             # Predict which acquired pages can be hashed by the finish
             # event. Published blocks always return as priced holders.
             projected_depth = request.num_prompt_tokens + max(request.num_output_tokens, self.output_estimate)
-            projected_depth = min(request.num_prompt_tokens + request.max_tokens, projected_depth) // tree.page_size
+            projected_tokens = min(request.num_prompt_tokens + request.max_tokens, ceil(projected_depth))
+            projected_depth = projected_tokens // tree.page_size
             tail = {
                 block.block_id
                 for block in manager.req_to_blocks.get(rid, ())[projected_depth:]
