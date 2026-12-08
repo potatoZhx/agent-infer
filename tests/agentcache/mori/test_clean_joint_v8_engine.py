@@ -1495,3 +1495,25 @@ def test_v91_non_retiring_store_defers_resident_exhaustion(cpu_worker, monkeypat
     controller._in_flight_store_gpu_blocks.clear()
     owner._v8_exhausted_resident([], [resident], selected)
     assert "resident" in owner.failed_decodes
+
+
+def test_v91_idle_quote_resumes_until_large_feasible_prefill_can_commit(cpu_worker, monkeypatch):
+    ticks = iter(range(0, 1_000_000_000, 5_000))
+    monkeypatch.setattr("agentinfer.agentcache.mori.clean_joint_v9.perf_counter_ns", lambda: next(ticks))
+    owner = make_owner(MoriSyncSchedulerBridge, 1024, budget=8192, version="v9")
+    tree = owner.tree_cache
+    for start in range(1, 1001, 100):
+        insert_v8(tree, range(start, start + 100))
+    add_request(owner, _request("long-idle-prompt", (), 8000, max_tokens=128))
+    revision = tree.v8.revision
+    assert not owner.schedule().num_scheduled_tokens
+    assert tree.device.free_uncached() == 24
+    assert tree.v8.revision == revision
+    for _ in range(19):
+        output = owner.schedule()
+        if output.num_scheduled_tokens:
+            break
+        assert tree.v8.revision == revision
+    assert output.num_scheduled_tokens == {"long-idle-prompt": 8000}
+    assert tree.v8.v9.idle_resumes > 0
+    assert not owner.failed_decodes

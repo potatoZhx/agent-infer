@@ -254,6 +254,14 @@ class ReleaseCover:
         return cost
 
 
+@dataclass(slots=True)
+class IdleQuote:
+    key: tuple
+    request_id: str
+    source: object
+    plan: object
+
+
 class NativeV9:
     def __init__(self, tree, index):
         self.tree = tree
@@ -271,6 +279,9 @@ class NativeV9:
         self.page_transfers = None
         self.quote_plans = {}
         self.base_actions = None
+        self.idle_quote = None
+        self.idle_expired = None
+        self.idle_resumes = 0
         self.quote_revision = None
         self.backlog = 0.0
         self.plan_ns = Latency()
@@ -373,6 +384,7 @@ class NativeV9:
         self.page_transfers = None
         self.quote_plans.clear()
         self.base_actions = None
+        self.idle_quote = None
         self.victims.base.clear()
         if program is None:
             self.state.open_gaps.pop(ref, None)
@@ -466,6 +478,7 @@ class NativeV9:
             "miss_cache_hits": self.miss_hits,
             "replans": self.replans,
             "anytime_budget_stops": self.budget_stops,
+            "idle_quote_resumes": self.idle_resumes,
             "survival": fits,
             "turnover_horizon_s": {"hbm": self.h_hbm, "dram": self.h_as},
             "calibration": {
@@ -565,7 +578,7 @@ class NativeV9:
     def retention(self, bucket, host):
         return int(bool(self._owners(bucket))), self.bucket_cost(bucket, "host" if host else "backed")
 
-    def _actions(self, context, released_pins, expired):
+    def _actions(self, context, released_pins, expired, *, pausable=False):
         tree = self.tree
         controller = tree.cache_controller
         inflight = controller._in_flight_store_gpu_blocks if controller else set()
@@ -599,7 +612,12 @@ class NativeV9:
         def peek_host():
             nonlocal host_candidate, host_head
             if host_candidate is None:
-                while not expired():
+                while True:
+                    if expired():
+                        if not pausable:
+                            return None
+                        yield None
+                        continue
                     victim, host_head = ordered_next(host_leaves, host_promoted, host_head, True)
                     if victim is None:
                         break
@@ -628,7 +646,12 @@ class NativeV9:
                 heappush(host_promoted, (rank(parent, True), next(order), parent))
 
         head = host_head = None
-        while not expired():
+        while True:
+            if expired():
+                if not pausable:
+                    break
+                yield None
+                continue
             page, head = ordered_next(leaves, promoted, head)
             if page is None:
                 break
@@ -672,7 +695,9 @@ class NativeV9:
                         )
                         can_store = bool(controller) and not page.host
                         if can_store and not host_free:
-                            destination = peek_host()
+                            destination = yield from peek_host()
+                            if not pausable and expired():
+                                break
                             can_store = destination is not None and destination[0] is not page.parent
                         store_cost = price.cost("store") + (destination[2].cost("host") if destination else 0.0)
                         if can_store and (not can_cold or store_cost < price.cost("cold")):
@@ -717,6 +742,51 @@ class NativeV9:
             yield reclaim
 
     @staticmethod
+    def _add_action(plan, action):
+        plan.actions.append(action)
+        plan.discard.extend(action.discard)
+        plan.stores.extend(action.stores)
+        plan.cold.update(action.cold)
+        plan.host_victims.extend(action.host)
+
+    def _idle_quote(self, offer, immediate, needed, expired):
+        """Resume proposal-only work while the idle physical snapshot holds."""
+        from agentinfer.agentcache.mori.hiradix import _EvictionPlan
+
+        self.pressured = True
+        self.idle_expired = expired
+        context = offer.protection
+        key = (
+            self.index.revision,
+            self.state.revision,
+            self.state.fitted_at,
+            self.tree.device.free_uncached(),
+            self.tree.host.free_uncached(),
+            needed,
+            context.device,
+            context.host,
+        )
+        cursor = self.idle_quote
+        if cursor is None or cursor.key != key:
+            source = self._actions(context, frozenset(), lambda: self.idle_expired(), pausable=True)
+            cursor = self.idle_quote = IdleQuote(key, offer.request.request_id, source, _EvictionPlan())
+        else:
+            self.idle_resumes += 1
+        plan = cursor.plan
+        remaining = needed - len(plan.discard) - len(plan.stores)
+        if remaining <= 0:
+            return plan
+        for action in cursor.source:
+            if action is None:
+                return None
+            self._add_action(plan, action)
+            remaining -= action.pages
+            if remaining <= 0:
+                return plan
+        self.idle_quote = None
+        return self._take_plan(plan.actions, immediate) if needed > immediate else None
+
+    @staticmethod
     def _take_plan(actions, shortage, extra_batch=0):
         from agentinfer.agentcache.mori.hiradix import _EvictionPlan
 
@@ -729,11 +799,7 @@ class NativeV9:
                 break
             if first_cost is None:
                 first_cost = action.cost() / action.pages
-            plan.actions.append(action)
-            plan.discard.extend(action.discard)
-            plan.stores.extend(action.stores)
-            plan.cold.update(action.cold)
-            plan.host_victims.extend(action.host)
+            NativeV9._add_action(plan, action)
             shortage -= action.pages
             if shortage <= -extra_batch:
                 break
@@ -1127,6 +1193,14 @@ class NativeV9:
                 candidates.remove(head_request)
             if head_request not in candidates:
                 candidates.insert(0, head_request)
+        if self.idle_quote is not None:
+            if ledger.requests or tree.v8_transfers_pending() or tree.has_inflight_stores() or scheduler.deferred_frees:
+                self.idle_quote = None
+            else:
+                resuming = next((row for row in candidates if row.request_id == self.idle_quote.request_id), None)
+                if resuming is not None:
+                    candidates.remove(resuming)
+                    candidates.insert(0, resuming)
         admitted = False
         failures = []
         deferred = None
@@ -1195,11 +1269,10 @@ class NativeV9:
                     # During decode, preserve part of the measured native commit
                     # time for installing an eligible pressured action.
                     quote_headroom = min(200_000, self.commit_cpu_ns // 2) if need and busy else 0
-                    plan = self._native_quote(trial, need, expired=expired)
-                    if plan is None and not busy and not expired():
-                        plan = self._native_quote(trial, immediate, expired=expired)
-                        if plan is not None:
-                            expected = (*expected[:3], immediate)
+                    if need and not busy:
+                        plan = self._idle_quote(trial, immediate, need, expired)
+                    else:
+                        plan = self._native_quote(trial, need, expired=expired)
                     if plan is None:
                         quote_headroom = 0
                         continue
@@ -1243,6 +1316,7 @@ class NativeV9:
                 break
             self.quote_plans.clear()
             self.base_actions = None
+            self.idle_quote = None
             queue = scheduler.kv_holding_waiting if is_holding else scheduler.waiting
             blocked = scheduler._v8_try(selected, queue, request, offer, ledger, batch, holding=is_holding)
             if immediate:
