@@ -82,6 +82,9 @@ class _MoriHybridProgramAdmissionMixin(_MoriProgramAdmissionMixin):
             holder_needs_peer=self.holder_needs_peer,
             native_program_refs=self.native_program_refs,
         )
+        if self.program_admission.config.hybrid_admission in ("physical", "fair"):
+            self.hybrid_budget_reserves = self.program_admission.cache.native_reserves
+            self.hybrid_can_start = self.program_admission.cache.can_start
 
     def _detach_program_admission(self):
         # Native pools have no Program ownership callback to detach.

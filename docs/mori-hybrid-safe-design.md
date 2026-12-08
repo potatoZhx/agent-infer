@@ -1,7 +1,7 @@
 # MORI Safe 混合注意力适配架构设计规范（分—总）
 
-- **Version**: `v1.0`
-- **Date**: `2026-12-08`
+- **Version**: `v1.1`
+- **Date**: `2026-12-09`
 - **Base Dense Commit**: `acf04ca7f3e060cf558c74ff23227b026c4c1593`
 - **Worktree / Branch / HEAD at Design**: `/data/zx/agent-kvc/.worktrees/mori-hybrid-safe` · `local/mori-hybrid-safe`
   (`72f55a8ce680b6cb702a844d127c427c52d7a7f9`)
@@ -21,7 +21,8 @@
 | --- | --- | --- | --- |
 | `v0.1` | 2026-12-07 | `df654630` (P0) | 初版 P0：验证 Gemma 3（Full+SWA）与 Qwen3.8（Full+Mamba `align`）双分支恢复 100% token 一致性与三单元 0 抢占；暴露 SWA `1089×5=5445` 幻影扣费、Qwen `remote_parking_cap=1` 丢 20.53M CPU 命中、P0 1,538 次超车尾延迟、以及未接 `HiRadix` 导致 `ProgramPlacement` 空转等问题。 |
 | `v0.2` | 2026-12-08 | `72f55a8c` (P1) | P1 尝试引入 `ACTING` 稳态 SWA 扣费、默认开启 `aging_threshold_s=60.0` + `20s/40s` 软老化插队、`remote_parking_cap=4` 与 64 步延迟；实测确认 `aging=60s` + 冷请求倒挂插队在 Gemma A/B 与 Qwen3.8 上均导致热 HBM 命中塌方、Makespan/P50 显著恶化，从而确立 `aging_threshold_s=None` 硬约束。 |
-| `v1.0` | 2026-12-08 | `docs v1.0` (收敛版) | 完成 Codex Sol + Codex Astra + 独立架构评审三方收敛：废除 Prefill/Decode 阶段拆分，改用 vLLM 双不等式真实物理峰值 + `HybridOccupancy` 反向索引；确认 `HybridHiRadix`（单页节点 + `boundary` 压缩边 + 多组副本集）与三向遍历（P2 自顶向下 / P3 双闭包 $O(\log L)$ + SWA/Mamba 从尾到头 + Priority-0 安全证明）；确定 P2 → P3 演进与发布门禁。 |
+| `v1.0` | 2026-12-08 | `968cf303` (Design) | 完成 Codex Sol + Codex Astra + 独立架构评审三方收敛：废除 Prefill/Decode 阶段拆分，改用 vLLM 双不等式真实物理峰值 + `HybridOccupancy` 反向索引；确认 `HybridHiRadix`（单页节点 + `boundary` 压缩边 + 多组副本集）与三向遍历（P2 自顶向下 / P3 双闭包 $O(\log L)$ + SWA/Mamba 从尾到头 + Priority-0 安全证明）；确定 P2 → P3 演进与发布门禁。 |
+| `v1.1` | 2026-12-09 | `P2` (CPU GO) | 完成 P2 物理真相账本与无损公平调度实现：`HybridOccupancy`（物理反向索引 + D2H/adoption 通知）、`HybridKVAdmissionBudget`（双不等式 + 多分支共享去重 + 未到达采样兄弟 `_UnbornSibling` 预留）、`HybridHiRadix`（影子观测 + 精确重验证 `_revalidate_node`）、`HybridAdmissionQueue`（`aging_threshold_s=None` + 有界超车 + `_admit_hybrid_ready` 部分放行），以及已释放代际 `TERMINATED` 晚到子请求拦截。验证：P0/P2 CPU pytest `198 passed`、全量 CPU pytest `2442 passed, 46 skipped, 48 deselected`、`pre-commit` 全通过、Dense `acf04ca7` 零 diff，Codex Astra 第 7 轮审计给出 **GO**（允许进入 GPU 探针与 AgentX 基准；同时记录 2 项 P3 前需修复的 Minor：`Pinning the only ready alternate leaves stale Full nomination` 与 `direct Core ADD reopening cancelled attempt`）。 |
 
 ---
 

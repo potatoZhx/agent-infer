@@ -188,6 +188,23 @@ def native_configs(
     return config, kv
 
 
+class _LegacyHybridBridge(MoriHybridAsyncSchedulerBridge):
+    """Exercise P0 Runtime lifecycle and holder regressions without a serving profile."""
+
+    def _install_program_admission(self, settings, backend_id):
+        config = parse_mori_program_config(settings["mori"])
+        legacy = replace(config, kv_layout=self.kv_layout, aging_threshold_s=None)
+        # Only this historical fixture drives the retired hybrid holder path.
+        object.__setattr__(legacy, "aging_threshold_s", config.aging_threshold_s)
+        self.program_admission = MoriProgramAdmissionController(
+            HybridProgramCache(self, self.kv_layout),
+            legacy,
+            backend_id,
+            holder_needs_peer=self.holder_needs_peer,
+            native_program_refs=self.native_program_refs,
+        )
+
+
 def native_scheduler(kind="gemma", cls=MoriHybridAsyncScheduler, **options):
     config, kv = native_configs(kind, **options)
     grammar = SimpleNamespace(accept_tokens=lambda *_: True)
@@ -220,7 +237,7 @@ def ledger_inputs(tokens=96):
     return snapshot, factors, a, b, warm, holder
 
 
-@pytest.mark.parametrize(("kind", "size", "count", "bound"), [("gemma", 16, 5, 7), ("qwen", 784, 3, 2)])
+@pytest.mark.parametrize(("kind", "size", "count", "bound"), [("gemma", 16, 5, 7), ("qwen", 784, 3, 3)])
 def test_layout_ledger_and_relief_in_physical_blocks(kind, size, count, bound):
     config, kv = native_configs(kind)
     layout = validate_hybrid_kv_layout(config, kv)
@@ -335,7 +352,7 @@ def test_swa_budget_tracks_acting_and_pending_native_teardown():
 def test_gemma_cell_b_long_prefills_wait_for_admission_swa_capacity():
     scheduler = native_scheduler(
         "gemma",
-        cls=MoriHybridAsyncSchedulerBridge,
+        cls=_LegacyHybridBridge,
         gpu_blocks=49_153,
         step_blocks=512,
         swa_window_blocks=64,
@@ -404,7 +421,7 @@ def test_gemma_cell_b_long_prefills_wait_for_admission_swa_capacity():
 
 
 def test_program_prefill_quote_uses_admission_swa_and_only_credits_pinned_full_attention():
-    scheduler = native_scheduler("gemma", cls=MoriHybridAsyncSchedulerBridge)
+    scheduler = native_scheduler("gemma", cls=_LegacyHybridBridge)
     try:
         request = _request("long-prompt", (1, 2), 160)
         cache = scheduler.program_admission.cache
@@ -512,23 +529,27 @@ def test_profile_routes_only_explicit_hybrid_p0(value):
     assert args.kv_transfer_config.kv_connector_module_path.endswith(".hybrid" if value else ".connector")
     assert profile.agentcache_config.get("mori_hybrid_p0") is (True if value else None)
     assert profile.agentcache_config.get("mori_remote_parking_cap") == (2 if value else None)
-    assert profile.agentcache_config["mori"]["aging_threshold_s"] == (60.0 if value else None)
+    assert profile.agentcache_config["mori"]["aging_threshold_s"] is None
 
 
 @pytest.mark.parametrize(
     "settings,expected",
     [({"aging_threshold_s": None}, None), ({"aging_threshold_s": 10}, 10), ({"policy": "mori"}, None)],
 )
-def test_hybrid_profile_respects_explicit_aging_and_legacy_policy(settings, expected):
+def test_hybrid_profile_requires_disabled_aging(settings, expected):
     args = Namespace(
         additional_config={"agentcache": {"mori": {"hybrid_p0": True, **settings}}},
         kv_transfer_config=KVTransferConfig(kv_connector="SimpleCPUOffloadConnector", kv_role="kv_both"),
     )
-    assert configure_embedded(args).agentcache_config["mori"]["aging_threshold_s"] == expected
+    if expected is not None:
+        with pytest.raises(AgentInferServeError, match="aging_threshold_s=None"):
+            configure_embedded(args)
+    else:
+        assert configure_embedded(args).agentcache_config["mori"]["aging_threshold_s"] is None
 
 
 @pytest.mark.parametrize("threshold", [None, 60, 20, 0])
-def test_hybrid_parked_order_prioritizes_urgent_new_and_preserves_returner_order(threshold):
+def test_hybrid_parked_order_preserves_returner_priority(threshold):
     now = 100.0
     state = MoriGlobalFactors()
     factors = MoriFactors(state)
@@ -556,7 +577,7 @@ def test_hybrid_parked_order_prioritizes_urgent_new_and_preserves_returner_order
             state.queued_since[ref] = now - waited
     snapshot = SchedulingSnapshot(now, "cpu-test", 500, tuple(views), tuple(view.ref for view in views))
     layout = MoriHybridKVLayout(16, 1, (), (2,))
-    strategy = MoriStrategy(MoriConfig(policy="safe", aging_threshold_s=threshold, kv_layout=layout))
+    strategy = MoriStrategy(MoriConfig(policy="safe", aging_threshold_s=threshold))
     order = strategy._parked_order(MoriLedger(snapshot, factors, layout), now)
     legacy = [
         "warm-fresh",
@@ -570,14 +591,7 @@ def test_hybrid_parked_order_prioritizes_urgent_new_and_preserves_returner_order
         "aged-b",
         "urgent-b",
     ]
-    expected = ["urgent-b", "urgent-a"]
-    if threshold == 20:
-        expected += ["aged-b", "aged-a"]
-    expected += ["warm-aged", "return-aged", "warm-fresh", "return-fresh"]
-    if threshold != 20:
-        expected += ["aged-b", "aged-a"]
-    expected += ["fresh-small", "fresh-large"]
-    assert [ref.program_id for ref, _ in order] == (legacy if threshold == 0 else expected)
+    assert [ref.program_id for ref, _ in order] == legacy
     assert [ref.program_id for ref, _ in strategy._parked_order(MoriLedger(snapshot, factors), now)] == legacy
 
 
@@ -1364,7 +1378,7 @@ def holder_peer_scheduler(request):
     config.scheduler_config.long_prefill_token_threshold = 8
     config.scheduler_config.max_num_active_seqs = 1
     grammar = SimpleNamespace(accept_tokens=lambda *_: True)
-    scheduler = MoriHybridAsyncSchedulerBridge(config, kv, grammar, 16)
+    scheduler = _LegacyHybridBridge(config, kv, grammar, 16)
     yield scheduler
     scheduler.shutdown()
 
@@ -1638,7 +1652,7 @@ def test_smaller_overlapping_holder_turn_preserves_live_hbm_charge(holder_peer_s
 
 
 def test_overlapping_turn_rechecks_hbm_without_a_holder():
-    scheduler = native_scheduler("gemma", cls=MoriHybridAsyncSchedulerBridge, gpu_blocks=33)
+    scheduler = native_scheduler("gemma", cls=_LegacyHybridBridge, gpu_blocks=33)
     try:
         admission = scheduler.program_admission
         runtime = admission.runtime
@@ -1671,7 +1685,7 @@ def test_idle_return_displaces_other_idle_program_without_a_holder(overlap, monk
         meta = step.kv_connector_metadata
         return SimpleCPUOffloadWorkerMetadata({meta.store_event: 1}) if meta.store_gpu_blocks else None
 
-    scheduler = native_scheduler("gemma", cls=MoriHybridAsyncSchedulerBridge, gpu_blocks=33, step_blocks=4)
+    scheduler = native_scheduler("gemma", cls=_LegacyHybridBridge, gpu_blocks=33, step_blocks=4)
     try:
         admission = scheduler.program_admission
         runtime = admission.runtime
@@ -1749,7 +1763,7 @@ def test_idle_return_displaces_other_idle_program_without_a_holder(overlap, monk
 
 
 def test_cancellation_keeps_native_charge_until_teardown():
-    scheduler = native_scheduler("gemma", cls=MoriHybridAsyncSchedulerBridge, gpu_blocks=33)
+    scheduler = native_scheduler("gemma", cls=_LegacyHybridBridge, gpu_blocks=33)
     try:
         admission = scheduler.program_admission
         runtime = admission.runtime
@@ -1784,7 +1798,7 @@ def test_cancellation_keeps_native_charge_until_teardown():
     "utility_cancel", [None, "before", "after"], ids=["native-only", "utility-first", "utility-last"]
 )
 def test_mid_h2d_abort_keeps_program_charge_until_native_ack(utility_cancel):
-    scheduler = native_scheduler("gemma", cls=MoriHybridAsyncSchedulerBridge, gpu_blocks=33)
+    scheduler = native_scheduler("gemma", cls=_LegacyHybridBridge, gpu_blocks=33)
     try:
         admission = scheduler.program_admission
         runtime = admission.runtime
@@ -2023,7 +2037,7 @@ def test_holder_peer_admission_protects_safety_delta_and_waits_for_ack(holder_pe
 
 @pytest.mark.parametrize("child_count", [None, 2])
 def test_last_native_abort_clears_dispatched_holder_and_wakes_other_program(child_count):
-    scheduler = native_scheduler("qwen", cls=MoriHybridAsyncSchedulerBridge, gpu_blocks=19)
+    scheduler = native_scheduler("qwen", cls=_LegacyHybridBridge, gpu_blocks=19)
     admission = scheduler.program_admission
     first = program_child("a-first", "a", "a1", 3136)
     if child_count is not None:
@@ -2051,7 +2065,7 @@ def test_last_native_abort_clears_dispatched_holder_and_wakes_other_program(chil
 
 
 def test_native_abort_leaves_attempt_live_while_a_started_sibling_remains():
-    scheduler = native_scheduler("qwen", cls=MoriHybridAsyncSchedulerBridge)
+    scheduler = native_scheduler("qwen", cls=_LegacyHybridBridge)
     admission = scheduler.program_admission
     for name in ("first", "second"):
         child = program_child(name, "p", "attempt", 8)
@@ -2090,7 +2104,7 @@ def test_hybrid_arrival_refresh_and_usage_keep_exact_tokenized_lengths():
 
 
 def test_exact_generation_and_attempt_children_and_read_only_first_step(monkeypatch):
-    scheduler = native_scheduler("qwen", cls=MoriHybridAsyncSchedulerBridge)
+    scheduler = native_scheduler("qwen", cls=_LegacyHybridBridge)
     admission = scheduler.program_admission
     old = program_child("old-child", "same", "old", 8)
     scheduler.add_request(old)

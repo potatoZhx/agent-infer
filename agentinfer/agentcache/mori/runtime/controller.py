@@ -72,6 +72,20 @@ class ProgramCacheAdapter(Protocol):
     def apply_program_ops_atomic(self, operations: tuple[ProgramOperation, ...]) -> None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class _UnbornSibling:
+    request_id: str
+    num_prompt_tokens: int
+    num_tokens: int
+    max_tokens: int | None
+    num_computed_tokens: int
+    skip_reading_prefix_cache: bool
+    block_hashes: tuple
+
+    def is_finished(self) -> bool:
+        return False
+
+
 @dataclass
 class _Admission:
     """One Chat arrival and its native sampling children, all on the Core owner."""
@@ -91,7 +105,9 @@ class _Admission:
     native_live: set[str] = field(default_factory=set)
     native_aborting: set[str] = field(default_factory=set)
     admitted: bool = False
+    dispatched_child: bool = False
     cancelled: bool = False
+    sibling_template: _UnbornSibling | None = None
 
 
 class MoriProgramAdmissionController:
@@ -119,9 +135,14 @@ class MoriProgramAdmissionController:
         self._native_program_refs = native_program_refs
         self._native_holder_needs_peer = holder_needs_peer
         self._holder_peers: dict[ProgramRef, ProgramRef] = {}
+        self._binding_request: tuple[str, Request] | None = None
         self.observation = cache.observe_backend()
         self._backend = self._backend_pool()
         components = build_mori_strategy(config)
+        if config.kv_layout is not None and config.hybrid_admission is not None:
+            components.strategy.hybrid_cache = cache
+            cache.pending_requests = self._pending_requests
+            cache.fairness = components.strategy.fairness
         if config.kv_layout is not None and holder_needs_peer is not None:
             components.strategy.holder_needs_peer = self._holder_needs_peer
         self.runtime = ProgramScheduler(
@@ -146,7 +167,14 @@ class MoriProgramAdmissionController:
         strategy = settings.get("strategy", "mori")
         if strategy != "mori":
             raise ValueError(f"Unknown MORI bridge Program strategy {strategy!r}")
-        config = parse_mori_program_config(settings.get("mori", {}))
+        options = settings.get("mori", {})
+        if kv_layout is not None and isinstance(options, dict):
+            options = {**options, "hybrid_admission": options.get("hybrid_admission", "fair")}
+            if options["hybrid_admission"] is None:
+                raise ValueError("Hybrid MORI requires a hybrid_admission mode")
+        config = parse_mori_program_config(options)
+        if kv_layout is None and config.hybrid_admission is not None:
+            raise ValueError("hybrid_admission requires a hybrid KV layout")
         return cls(
             cache,
             replace(config, kv_layout=kv_layout) if kv_layout is not None else config,
@@ -186,8 +214,8 @@ class MoriProgramAdmissionController:
     def add_request(self, request: Request, native_add: Callable[[Request], None]) -> None:
         params = request.sampling_params
         extra = (params.extra_args or {}) if params is not None else {}
-        request._mori_program_ref = None
         if ATTEMPT_ARG not in extra:
+            request._mori_program_ref = None
             native_add(request)
             return
         attempt = extra[ATTEMPT_ARG]
@@ -214,22 +242,49 @@ class MoriProgramAdmissionController:
         if group is None:
             waiting: dict[str, tuple[Request, Callable[[Request], None]]] = {}
             prompt = request.num_prompt_tokens
+            sibling_template = None
+            if child_count is not None and child_count > 1:
+                raw_hashes = tuple(getattr(request, "block_hashes", ()))
+                layout = self.config.kv_layout
+                sibling_template = _UnbornSibling(
+                    request_id=f"__mori_unborn__{attempt}",
+                    num_prompt_tokens=prompt,
+                    num_tokens=prompt,
+                    max_tokens=getattr(request, "max_tokens", None),
+                    num_computed_tokens=0,
+                    skip_reading_prefix_cache=getattr(request, "skip_reading_prefix_cache", False),
+                    block_hashes=raw_hashes[: prompt // layout.block_size] if layout is not None else raw_hashes,
+                )
             first_step = (
                 self.cache.first_step_tokens(request)
                 if self.config.relief_enabled or self.config.kv_layout is not None
                 else None
             )
             ref = self.runtime.registry.current_ref(program_id) if self.config.kv_layout is not None else None
-            if ref is not None and not self._can_bind_turn(ref, prompt, first_step or 0):
+            if ref is not None:
+                request._mori_program_ref = ref
+            if ref is not None and not self._can_bind_turn(ref, prompt, first_step or 0, request):
                 self._unbound_turns[attempt] = None
             else:
-                self._bind_turn(
-                    attempt, program_id, prompt, first_step, waiting, context_chars, prefix_group, preparation_ns
-                )
+                self._binding_request = (program_id, request)
+                try:
+                    self._bind_turn(
+                        attempt, program_id, prompt, first_step, waiting, context_chars, prefix_group, preparation_ns
+                    )
+                finally:
+                    self._binding_request = None
                 ref = self.runtime.registry.current_ref(program_id)
             assert ref is not None
             group = self._attempts[attempt] = _Admission(
-                ref, context_chars, prefix_group, child_count, preparation_ns, waiting, prompt, first_step
+                ref,
+                context_chars,
+                prefix_group,
+                child_count,
+                preparation_ns,
+                waiting,
+                prompt,
+                first_step,
+                sibling_template=sibling_template,
             )
         elif (
             group.program.program_id != program_id
@@ -242,14 +297,20 @@ class MoriProgramAdmissionController:
         ):
             raise InvalidMoriAdmission("Inconsistent or duplicate MORI sampling child")
 
-        group.seen.add(request.request_id)
         if group.cancelled:
             raise InvalidMoriAdmission("MORI sampling group was cancelled before admission")
+        if self.config.kv_layout is not None and (
+            (program := self.runtime.registry.get(group.program)) is None or program.state is ProgramState.TERMINATED
+        ):
+            raise InvalidMoriAdmission("MORI Program generation was released before child admission")
+        request._mori_program_ref = group.program
+        group.seen.add(request.request_id)
         if group.admitted:
             if self.config.kv_layout is None or (
                 not group.waiting
                 and self.safe_reservation()[0] is None
                 and not self._native_teardown_pending(group.program)
+                and self._can_dispatch_child(group, request)
             ):
                 self._dispatch_child(attempt, group, request, native_add)
                 return
@@ -349,6 +410,8 @@ class MoriProgramAdmissionController:
 
     def tick(self) -> bool:
         self._pause_idle_holder_peers()
+        if self._unbound_turns and self.config.hybrid_admission is not None:
+            self._retry_unbound_turns()
         prior = self._flush_operations()
         if prior is None:
             return False
@@ -397,7 +460,10 @@ class MoriProgramAdmissionController:
         return (holder, factors.first_step_tokens.get(holder, 0)) if holder is not None else (None, 0)
 
     def holder_child_ids(self, holder_ref: ProgramRef) -> frozenset[str]:
-        if self.config.kv_layout is None or self.safe_reservation()[0] != holder_ref:
+        if self.config.kv_layout is None:
+            return frozenset()
+        fairness = self.runtime.strategy.fairness
+        if self.safe_reservation()[0] != holder_ref and (fairness is None or not fairness.holds_dispatched(holder_ref)):
             return frozenset()
         return frozenset(
             req_id
@@ -426,10 +492,60 @@ class MoriProgramAdmissionController:
         program = self.runtime.strategy_factors.for_program(ref)
         return isinstance(program, MoriHybridProgramFactors) and program.native_teardown_pending
 
-    def _can_bind_turn(self, ref: ProgramRef, prompt: int, first_step: int) -> bool:
+    def _pending_requests(self, ref: ProgramRef | None, *, grants_only=False, include_unborn=False):
+        """With no Program filter, include all waiters, even turns waiting to bind."""
+        if self._binding_request is not None and (ref is None or self._binding_request[0] == ref.program_id):
+            yield self._binding_request[1]
+        for attempt, group in self._attempts.items():
+            if (
+                not group.cancelled
+                and (ref is None or (group.program == ref and attempt not in self._unbound_turns))
+                and (not grants_only or not group.admitted)
+            ):
+                yield from (request for request, _ in group.waiting.values())
+                if (
+                    include_unborn
+                    and group.sibling_template is not None
+                    and group.child_count is not None
+                    and len(group.seen) < group.child_count
+                    and (program := self.runtime.registry.get(group.program)) is not None
+                    and program.state is not ProgramState.TERMINATED
+                ):
+                    yield group.sibling_template
+
+    def _can_bind_turn(self, ref: ProgramRef, prompt: int, first_step: int, request) -> bool:
         program = self.runtime.registry.require(ref)
         if program.state is not ProgramState.ACTIVE:
             return True
+        if self.config.hybrid_admission in ("physical", "fair"):
+            fairness = self.runtime.strategy.fairness
+            if self._native_teardown_pending(ref):
+                return False
+            fits = self.cache.can_dispatch(request)
+            hot = (
+                program.status is ProgramStatus.ACTING
+                and ref not in self._live_program_refs()
+                and self.cache.is_hot_return(ref, request)
+            )
+            if fits and (fairness is None or not fairness.blocks(ref)):
+                return True
+            if hot:
+                # A fitting held waiter takes its grant first. A dispatched
+                # waiter already has its physical continuation reserved.
+                if fits and fairness is not None and fairness.blocks(ref):
+                    held = fairness.holding
+                    room = self.cache.admission_room(self.runtime.strategy_factors.global_factors.active)
+                    need = self.cache.admission_need(held, self.runtime.strategy_factors.global_factors.active)
+                    if fairness.holds_dispatched(held) or (need is not None and need > room):
+                        return True
+                return False
+            # An idle return can queue its own turn; unrelated hot Programs
+            # never change placement to make room for this turn.
+            return (
+                program.status is ProgramStatus.ACTING
+                and ref not in self._live_program_refs()
+                and self._pause_idle_program(ref, "mori_hybrid_queue_return")
+            )
         holder, _ = self.safe_reservation()
         idle = program.status is ProgramStatus.ACTING
         if self._native_teardown_pending(ref) or (idle and ref in self._live_program_refs()):
@@ -457,8 +573,9 @@ class MoriProgramAdmissionController:
             if self.runtime.registry.get(group.program) is None:
                 self._cancel_waiting(attempt, group)
             elif group.waiting and self._can_bind_turn(
-                group.program, group.prompt_tokens, group.first_step_tokens or 0
+                group.program, group.prompt_tokens, group.first_step_tokens or 0, next(iter(group.waiting.values()))[0]
             ):
+                del self._unbound_turns[attempt]
                 self._bind_turn(
                     attempt,
                     group.program.program_id,
@@ -469,7 +586,6 @@ class MoriProgramAdmissionController:
                     group.prefix_group,
                     group.preparation_ns,
                 )
-                del self._unbound_turns[attempt]
 
     def _record_computed_tokens(self, group: _Admission, tokens: int) -> None:
         program = self.runtime.strategy_factors.for_program(group.program)
@@ -551,12 +667,30 @@ class MoriProgramAdmissionController:
         if self.config.kv_layout is not None:
             self._refresh_program_demand(group.program)
 
+    def _can_dispatch_child(self, group, request):
+        if self.config.hybrid_admission not in ("physical", "fair"):
+            return True
+        fairness = self.runtime.strategy.fairness
+        if group.dispatched_child and fairness is not None and fairness.blocks(group.program):
+            return False
+        if self.cache.can_dispatch(request):
+            return True
+        hold = fairness.holding if fairness is not None else None
+        return (
+            not group.dispatched_child
+            and hold is not None
+            and hold != group.program
+            and fairness.holds_dispatched(hold)
+            and self.cache.dispatch_hold_peer(hold, request)
+        )
+
     def _dispatch_child(
         self, attempt: str, group: _Admission, request: Request, native_add: Callable[[Request], None]
     ) -> None:
         request._mori_program_ref = group.program
         native_add(request)
         if self.config.kv_layout is not None:
+            group.dispatched_child = True
             group.native_pending.add(request.request_id)
             group.native_live.add(request.request_id)
             self._native_attempts[request.request_id] = attempt
@@ -642,6 +776,8 @@ class MoriProgramAdmissionController:
         for req_id in child_ids:
             if (attempt := self._native_attempts.get(req_id)) is not None:
                 group = self._attempts[attempt]
+                if req_id in group.native_pending and self.runtime.strategy.fairness is not None:
+                    capacity_changed |= self.runtime.strategy.fairness.first_compute(group.program)
                 group.native_pending.discard(req_id)
                 if computed_tokens is not None:
                     self._record_computed_tokens(group, computed_tokens[req_id])
@@ -725,11 +861,15 @@ class MoriProgramAdmissionController:
                 deferred.append(attempt)
                 continue
             group.admitted = True
-            for request, native_add in group.waiting.values():
+            for req_id, (request, native_add) in tuple(group.waiting.items()):
+                if not self._can_dispatch_child(group, request):
+                    continue
                 self._dispatch_child(attempt, group, request, native_add)
-            if holder is not None and group.waiting:
-                live.add(group.program)
-            group.waiting.clear()
+                del group.waiting[req_id]
+                if holder is not None:
+                    live.add(group.program)
+            if group.waiting:
+                deferred.append(attempt)
         self._admitted = dict.fromkeys(deferred)
         return applied
 

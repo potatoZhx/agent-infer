@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AgentInfer project
 """MORI budget derived from Program estimates and effective host capacities."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from agentinfer.scheduling.domain import ProgramRef, ProgramStatus
@@ -27,10 +27,14 @@ class MoriLedger:
     snapshot: SchedulingSnapshot
     factors: MoriFactors
     kv_layout: MoriHybridKVLayout | None = None
+    physical_room: Callable[[dict], int] | None = None
+    physical_need: Callable[[ProgramRef], int | None] | None = None
 
     @property
     def hbm_room(self) -> int | float:
         """Port ThunderAgent BackendState.remaining_capacity for the local rank."""
+        if self.physical_room is not None:
+            return self.physical_room(self.factors.global_factors.active)
         capacity = self.snapshot.total_kv_tokens
         if capacity is None:
             return float("inf")
@@ -70,7 +74,10 @@ class MoriLedger:
         tokens = self.factors.for_program(ref).tokens
         if self.kv_layout is None:
             return tokens
-        steady = bool(self.kv_layout.swa_steady_blocks) and self.is_idle(ref)
+        idle = self.is_idle(ref)
+        if idle and self.physical_room is not None:
+            return self.kv_layout.hbm_hit_bundle_blocks(tokens)
+        steady = bool(self.kv_layout.swa_steady_blocks) and idle
         return self.kv_layout.hbm_working_set_blocks(tokens, steady_swa=steady)
 
     def program_dram_blocks(self, ref: ProgramRef) -> int:
@@ -146,6 +153,10 @@ class MoriLedger:
 
     def safety_required(self, ref: ProgramRef) -> int:
         return max(self.required(ref), self.factors.global_factors.first_step_tokens.get(ref, 0))
+
+    def admission_blocks(self, ref: ProgramRef) -> int:
+        need = self.physical_need(ref) if self.physical_need is not None else None
+        return self.safety_required(ref) if need is None else need
 
     def holder_peer_room(self, holder: ProgramRef) -> int | float:
         # hbm_room already charges the active holder's working set.

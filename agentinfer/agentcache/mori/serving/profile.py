@@ -85,7 +85,7 @@ def configure_embedded(namespace: Namespace) -> ServeProfile:
         "hybrid_p0",
     }
     if settings.get("hybrid_p0") is True:
-        supported.add("remote_parking_cap")
+        supported.update({"remote_parking_cap", "hybrid_admission", "hybrid_bypass_quota"})
     if unknown := set(settings) - supported:
         raise AgentInferServeError(f"Unknown agentcache.mori settings: {sorted(unknown)}")
     for key in ("joint_flashinfer_sampling", "sglang_unseeded_chat", "sglang_text_chat", "hybrid_p0"):
@@ -99,8 +99,13 @@ def configure_embedded(namespace: Namespace) -> ServeProfile:
     program_options = {
         "interval_seconds": settings.get("interval_seconds", settings.get("scheduler_interval", 5)),
         "policy": policy,
-        "aging_threshold_s": settings.get("aging_threshold_s", 60.0 if hybrid_p0 and policy == "safe" else None),
+        "aging_threshold_s": settings.get("aging_threshold_s"),
     }
+    if hybrid_p0:
+        program_options["hybrid_admission"] = settings.get("hybrid_admission", "fair")
+        program_options["hybrid_bypass_quota"] = settings.get("hybrid_bypass_quota", 8)
+        if program_options["hybrid_admission"] is None:
+            raise AgentInferServeError("Hybrid MORI requires a hybrid_admission mode")
     try:
         parse_mori_program_config(program_options)
     except ValueError as exc:
