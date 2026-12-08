@@ -47,7 +47,9 @@ class Cell:
     commit: str
     input_tokens: int
     proc: subprocess.Popen
+    attempt: int
     folder: Path | None = None
+    retry_at: float | None = None
     offset: int = 0
     requests: set = field(default_factory=set)
     prompt_tokens: int = 0
@@ -193,6 +195,22 @@ class Cell:
         return row
 
 
+def submit(name, directory, contract, attempt):
+    output = directory / name / f"attempt-{attempt:02d}"
+    output.mkdir(parents=True)
+    with (output / "broker.log").open("w") as log:
+        proc = subprocess.Popen(contract["command"], stdout=log, stderr=subprocess.STDOUT)
+    return Cell(name, output, contract["commit"], contract["input_tokens"], proc, attempt)
+
+
+def quota_rejected(cell):
+    return (
+        cell.folder is None
+        and cell.proc.poll() not in (None, 0)
+        and ("Error: task limit reached for " in tail(cell.output / "broker.log"))
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path)
@@ -236,29 +254,38 @@ def main():
             "frozen": contract,
         }
     write_json(args.output / "contracts.json", contracts)
-    cells = []
-    for name, contract in contracts.items():
-        output = args.output / name
-        output.mkdir()
-        with (output / "broker.log").open("w") as log:
-            proc = subprocess.Popen(contract["command"], stdout=log, stderr=subprocess.STDOUT)
-        cells.append(Cell(name, output, commit, contract["input_tokens"], proc))
+    cells = {name: submit(name, args.output, contract, 1) for name, contract in contracts.items()}
     checkpoint_at = monotonic()
     with (args.output / "checkpoints.jsonl").open("a", buffering=1) as stream:
         while True:
-            for cell in cells:
+            pending = False
+            for name, cell in cells.items():
                 try:
                     observation = cell.observe()
                 except (OSError, ValueError) as exc:
                     observation = {"wall_time_s": time(), "monitor_error": str(exc)}
-                stream.write(json.dumps({"workload": cell.name, **observation}) + "\n")
-            if all(cell.proc.poll() is not None for cell in cells):
+                if quota_rejected(cell):
+                    if cell.retry_at is None:
+                        cell.retry_at = monotonic() + 60
+                    observation["status"] = "waiting_for_broker_quota"
+                    pending = True
+                    if monotonic() >= cell.retry_at:
+                        cells[name] = submit(name, args.output, contracts[name], cell.attempt + 1)
+                elif cell.proc.poll() is None:
+                    pending = True
+                stream.write(json.dumps({"workload": name, "attempt": cell.attempt, **observation}) + "\n")
+            if not pending:
                 break
             checkpoint_at += 10
             sleep(max(0, checkpoint_at - monotonic()))
     verdicts = {}
-    for cell in cells:
-        result = {"broker_exit": cell.proc.returncode, "cell": str(cell.folder)}
+    for cell in cells.values():
+        result = {
+            "broker_exit": cell.proc.returncode,
+            "cell": str(cell.folder),
+            "attempt": cell.attempt,
+            "monitor_artifacts": str(cell.output),
+        }
         terminal = cell.folder / "cell.json" if cell.folder is not None else None
         if terminal and terminal.is_file():
             result.update(read_json(terminal))
