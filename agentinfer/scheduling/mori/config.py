@@ -16,6 +16,7 @@ class MoriHybridKVLayout:
     swa_window_blocks: tuple[int, ...]
     mamba_active_blocks: tuple[int, ...]
     buffer_blocks: int = 1
+    swa_steady_blocks: tuple[int, ...] = ()
 
     def sequence_blocks(self, tokens: int) -> int:
         return (max(tokens, 0) + self.block_size - 1) // self.block_size
@@ -23,11 +24,10 @@ class MoriHybridKVLayout:
     def full_blocks_for_tokens(self, tokens: int) -> int:
         return self.full_groups * self.sequence_blocks(tokens)
 
-    def hbm_working_set_blocks(self, prompt_tokens: int, decode_horizon: int = 1) -> int:
+    def hbm_working_set_blocks(self, prompt_tokens: int, decode_horizon: int = 1, *, steady_swa: bool = False) -> int:
         pages = self.sequence_blocks(prompt_tokens + decode_horizon)
-        return pages * self.full_groups + sum(
-            min(pages, bound) for bound in (*self.swa_window_blocks, *self.mamba_active_blocks)
-        )
+        swa_bounds = self.swa_steady_blocks if steady_swa and self.swa_steady_blocks else self.swa_window_blocks
+        return pages * self.full_groups + sum(min(pages, bound) for bound in (*swa_bounds, *self.mamba_active_blocks))
 
     def dram_resident_blocks(self, prompt_tokens: int, decode_horizon: int = 0) -> int:
         # The CPU LRU can retain historical window pages and aligned state

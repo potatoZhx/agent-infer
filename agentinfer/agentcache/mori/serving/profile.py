@@ -95,10 +95,11 @@ def configure_embedded(namespace: Namespace) -> ServeProfile:
     cap = settings.get("remote_parking_cap")
     if cap is not None and (type(cap) is not int or cap < 1):
         raise AgentInferServeError("agentcache.mori.remote_parking_cap must be null or a positive integer")
+    policy = settings.get("policy", "safe")
     program_options = {
         "interval_seconds": settings.get("interval_seconds", settings.get("scheduler_interval", 5)),
-        "policy": settings.get("policy", "safe"),
-        "aging_threshold_s": settings.get("aging_threshold_s"),
+        "policy": policy,
+        "aging_threshold_s": settings.get("aging_threshold_s", 60.0 if hybrid_p0 and policy == "safe" else None),
     }
     try:
         parse_mori_program_config(program_options)

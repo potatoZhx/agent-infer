@@ -54,7 +54,13 @@ class MoriLedger:
 
     @property
     def future_release(self) -> int:
-        return sum(self.factors.for_program(ref).future_credit or 0 for ref in self.factors.global_factors.active)
+        active = self.factors.global_factors.active
+        if self.kv_layout is None or not self.kv_layout.swa_steady_blocks:
+            return sum(self.factors.for_program(ref).future_credit or 0 for ref in active)
+        # A mark may outlive the transition from admission to steady-state SWA.
+        return sum(
+            min(credit, self.required(ref)) for ref in active if (credit := self.factors.for_program(ref).future_credit)
+        )
 
     def required(self, ref: ProgramRef) -> int:
         buffer = BUFFER_PER_PROGRAM if self.kv_layout is None else self.kv_layout.buffer_blocks
@@ -62,7 +68,10 @@ class MoriLedger:
 
     def program_hbm_blocks(self, ref: ProgramRef) -> int:
         tokens = self.factors.for_program(ref).tokens
-        return tokens if self.kv_layout is None else self.kv_layout.hbm_working_set_blocks(tokens)
+        if self.kv_layout is None:
+            return tokens
+        steady = bool(self.kv_layout.swa_steady_blocks) and self.is_idle(ref)
+        return self.kv_layout.hbm_working_set_blocks(tokens, steady_swa=steady)
 
     def program_dram_blocks(self, ref: ProgramRef) -> int:
         program = self.factors.for_program(ref)
@@ -82,10 +91,11 @@ class MoriLedger:
         return self.snapshot.program(ref).status is ProgramStatus.REASONING
 
     def is_idle(self, ref: ProgramRef) -> bool:
-        if self.snapshot.program(ref).status is not ProgramStatus.ACTING:
-            return False
         if self.kv_layout is None:
-            return True
+            return self.snapshot.program(ref).status is ProgramStatus.ACTING
+        view = self.snapshot.program(ref)
+        if view is None or view.status is not ProgramStatus.ACTING:
+            return False
         program = self.factors.for_program(ref)
         return not isinstance(program, MoriHybridProgramFactors) or not program.native_teardown_pending
 
@@ -109,7 +119,7 @@ class MoriLedger:
         """Port ThunderAgent shared_prefix_tokens using a Runtime clock sample."""
         state = self.factors.global_factors
         if self.kv_layout is not None:
-            # Historical Program groups do not establish live physical sharing.
+            # Historical prefix groups cannot identify shared native blocks.
             state.shared_tokens = 0
             return
         counts = self._shared_groups(now)

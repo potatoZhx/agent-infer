@@ -405,8 +405,35 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
             if ledger.is_reasoning(ref):
                 (new if ledger.factors.for_program(ref).steps <= 1 else returning).append(ref)
         returning.sort(key=lambda ref: ledger.factors.for_program(ref).idleness(now))
-        new.sort(key=ledger.required)
-        return [(ref, "mori_admit_warm") for ref in warm] + [(ref, "mori_admit_waiting") for ref in returning + new]
+        returners = [(ref, "mori_admit_warm") for ref in warm] + [(ref, "mori_admit_waiting") for ref in returning]
+        threshold = self.config.aging_threshold_s
+        soft_age = 20.0 if threshold is None else min(20.0, 0.5 * threshold)
+        if ledger.kv_layout is None or soft_age <= 0:
+            return returners + [(ref, "mori_admit_waiting") for ref in sorted(new, key=ledger.required)]
+
+        def wait(ref):
+            return max(0.0, now - state.queued_since.get(ref, now))
+
+        urgent_age = 2 * soft_age
+        urgent_new = []
+        aged_new = []
+        fresh_new = []
+        for ref in new:
+            age = wait(ref)
+            if age >= urgent_age:
+                urgent_new.append(ref)
+            elif age >= soft_age:
+                aged_new.append(ref)
+            else:
+                fresh_new.append(ref)
+        urgent_new.sort(key=wait, reverse=True)
+        aged_new.sort(key=wait, reverse=True)
+        fresh_new.sort(key=ledger.required)
+        return (
+            [(ref, "mori_admit_waiting") for ref in urgent_new]
+            + sorted(returners, key=lambda entry: wait(entry[0]) < soft_age)
+            + [(ref, "mori_admit_waiting") for ref in aged_new + fresh_new]
+        )
 
     def _repair_hbm(self, ledger: MoriLedger, transitions: TransitionController, now: float) -> None:
         """Port ThunderAgent GPU overflow and victim selection with deferred HBM credit."""

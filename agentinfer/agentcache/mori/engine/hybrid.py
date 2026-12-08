@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector i
     DEFAULT_CPU_CAPACITY_BYTES,
     SimpleCPUOffloadConnector,
 )
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -33,6 +34,10 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput
+
+DEFAULT_REMOTE_PARKING_CAP = 4
+MAX_REMOTE_DEFER_STEPS = 64
+MIN_DEFER_CPU_HIT_TOKENS = 1024
 
 
 def validate_hybrid_kv_layout(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> MoriHybridKVLayout:
@@ -57,6 +62,7 @@ def validate_hybrid_kv_layout(vllm_config: VllmConfig, kv_cache_config: KVCacheC
 
     full = 0
     swa = []
+    swa_steady = []
     mamba = []
     for spec in specs:
         if isinstance(spec, FullAttentionSpec):
@@ -64,16 +70,22 @@ def validate_hybrid_kv_layout(vllm_config: VllmConfig, kv_cache_config: KVCacheC
                 raise ValueError("MORI hybrid P0 requires unrestricted FullAttention groups")
             full += 1
         elif isinstance(spec, SlidingWindowSpec):
-            swa.append(
-                spec.max_admission_blocks_per_request(
-                    vllm_config.max_in_flight_tokens, vllm_config.model_config.max_model_len
-                )
+            admission = spec.max_admission_blocks_per_request(
+                vllm_config.max_in_flight_tokens, vllm_config.model_config.max_model_len
             )
+            swa.append(admission)
+            swa_steady.append(min(admission, cdiv(spec.sliding_window - 1 + spec.extra_retained_tokens, size) + 1))
         else:
             if spec.mamba_cache_mode != "align" or spec.num_speculative_blocks:
                 raise ValueError("MORI hybrid P0 requires Mamba align mode without speculative blocks")
             mamba.append(spec.max_memory_usage_bytes(vllm_config) // spec.page_size_bytes)
-    return MoriHybridKVLayout(size, full, tuple(swa), tuple(mamba))
+    return MoriHybridKVLayout(
+        size,
+        full,
+        tuple(swa),
+        tuple(mamba),
+        swa_steady_blocks=tuple(swa_steady),
+    )
 
 
 def _agentcache_settings(vllm_config):
@@ -83,11 +95,13 @@ def _agentcache_settings(vllm_config):
 def _remote_parking_cap(vllm_config) -> int:
     extra = vllm_config.kv_transfer_config.kv_connector_extra_config
     settings = _agentcache_settings(vllm_config)
-    cap = extra.get("remote_parking_cap", settings.get("mori_remote_parking_cap"))
+    cap = extra.get("remote_parking_cap")
+    if cap is None:
+        cap = settings.get("mori_remote_parking_cap")
     if cap is None:
         cap = settings.get("mori", {}).get("remote_parking_cap")
     if cap is None:
-        return 1
+        return DEFAULT_REMOTE_PARKING_CAP
     if type(cap) is not int or cap < 1:
         raise ValueError("MORI remote_parking_cap must be null or a positive integer")
     return cap
@@ -125,7 +139,9 @@ def _capped_prefill_tokens(remaining: int, cap: int) -> int:
 class MoriHybridOffloadScheduler(SimpleCPUOffloadScheduler):
     """Limit parked H2D loads while leaving compute runway after their ACK."""
 
-    def __init__(self, *args, kv_layout: MoriHybridKVLayout, remote_parking_cap: int = 1, **kwargs):
+    def __init__(
+        self, *args, kv_layout: MoriHybridKVLayout, remote_parking_cap: int = DEFAULT_REMOTE_PARKING_CAP, **kwargs
+    ):
         super().__init__(*args, **kwargs)
         self.kv_layout = kv_layout
         self.remote_parking_cap = remote_parking_cap
@@ -422,6 +438,7 @@ class _MoriHybridSchedulerMixin:
         self._holder_step = None
         self._step_budget = None
         self._running_remote_reserve = 0
+        self._remote_defer_steps: dict[str, int] = {}
         self.hybrid_counters = Counter()
         enabled = os.environ.get("AGENTINFER_MORI_HYBRID_TRACE", "").lower() in ("1", "true", "yes")
         self.hybrid_trace = deque(maxlen=256 if enabled else 0)
@@ -664,7 +681,44 @@ class _MoriHybridSchedulerMixin:
         ready = super()._handle_blocked_waiting_request(request)
         if selected and (not ready or (request.num_stale_output_tokens and not request.drop_stale_output)):
             holder.deferred = True
-        return ready
+        return ready and (selected or not self._defer_remote_hit(request))
+
+    def _defer_remote_hit(self, request: Request) -> bool:
+        offload = self.hybrid_offload
+        req_id = request.request_id
+        minimum = max(2 * self.block_size, MIN_DEFER_CPU_HIT_TOKENS)
+        deferrals = self._remote_defer_steps.get(req_id, 0)
+        if (
+            request.status != RequestStatus.WAITING
+            or request.num_computed_tokens
+            or request.skip_reading_prefix_cache
+            or request.num_tokens - 1 < minimum
+            or req_id in offload.active_remote_lanes
+            or req_id in offload._bypass_remote_loads
+            or req_id in offload._failed_remote_loads
+            or not (self.running or offload.active_remote_lanes)
+            or deferrals >= MAX_REMOTE_DEFER_STEPS
+        ):
+            return False
+        coordinator = self.kv_cache_manager.coordinator
+        _, local, _ = coordinator.find_longest_cache_hit(request.block_hashes, request.num_tokens - 1)
+        local -= local % offload.hash_block_size
+        max_hit = request.num_tokens - 1 - local
+        if max_hit < minimum:
+            return False
+        groups, hit, _ = offload.cpu_coordinator.find_longest_cache_hit(
+            request.block_hashes[local // offload.hash_block_size :], max_hit
+        )
+        if (
+            hit < minimum
+            or not offload._remote_tail_fits(request, local, hit)
+            or (offload._remote_lookup_allowed(req_id) and offload._remote_load_fits(request, local, hit, groups))
+        ):
+            return False
+        # The native waiting loop restores its skipped requests before the next step.
+        self._remote_defer_steps[req_id] = deferrals + 1
+        self.hybrid_counters["remote_hit_deferrals"] += 1
+        return True
 
     def _holder_quantum(self, request, step_budget, *, allow_remote=True, prefill_cap=None):
         # A cached prefix can leave a legal short tail. Use the same native
@@ -884,6 +938,9 @@ class _MoriHybridSchedulerMixin:
             self.hybrid_counters["h2d_batches"] += bool(meta.load_gpu_blocks)
             self.hybrid_counters["d2h_batches"] += bool(meta.store_gpu_blocks)
         committed = {req_id for req_id, tokens in output.num_scheduled_tokens.items() if tokens > 0}
+        if self._remote_defer_steps:
+            for req_id in committed | self.hybrid_offload.active_remote_lanes:
+                self._remote_defer_steps.pop(req_id, None)
         released = bool(committed & self.hybrid_offload.active_remote_lanes)
         for req_id in committed & self.hybrid_offload.active_remote_lanes:
             self.hybrid_offload.release_remote_lane(req_id)
@@ -912,6 +969,7 @@ class _MoriHybridSchedulerMixin:
     def finish_requests(self, request_ids, finished_status):
         finished = super().finish_requests(request_ids, finished_status)
         for request in finished:
+            self._remote_defer_steps.pop(request.request_id, None)
             self.hybrid_offload.release_remote_lane(request.request_id)
         if finished and self.program_admission is not None:
             removed = []

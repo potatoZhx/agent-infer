@@ -444,6 +444,7 @@ class MoriProgramAdmissionController:
         assert layout is not None
         ledger = MoriLedger(self.runtime._snapshot(), self.runtime.strategy_factors, layout)
         room = ledger.holder_peer_room(holder) if holder is not None and holder != ref else ledger.hbm_room
+        # The existing charge can be steady, but a new turn needs admission runway.
         demand = layout.hbm_working_set_blocks(prompt) + layout.buffer_blocks
         if max(demand, first_step, ledger.safety_required(ref)) <= room + ledger.required(ref):
             return True

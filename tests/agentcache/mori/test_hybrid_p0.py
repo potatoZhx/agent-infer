@@ -4,6 +4,7 @@
 
 from argparse import Namespace
 from dataclasses import replace
+from itertools import permutations
 from pathlib import Path
 from subprocess import run
 from sys import executable
@@ -33,6 +34,7 @@ from vllm.v1.simple_kv_offload.worker import SimpleCPUOffloadWorker
 
 from agentinfer.agentcache.entrypoints.cli.serve_profile import AgentInferServeError
 from agentinfer.agentcache.mori.engine.hybrid import (
+    MAX_REMOTE_DEFER_STEPS,
     MoriHybridAsyncScheduler,
     MoriHybridCPUOffloadConnector,
     validate_hybrid_kv_layout,
@@ -43,11 +45,12 @@ from agentinfer.agentcache.mori.runtime.controller import BackendObservation, Mo
 from agentinfer.agentcache.mori.runtime.program_cache import HybridProgramCache
 from agentinfer.agentcache.mori.serving.profile import configure_embedded
 from agentinfer.scheduling.domain import ProgramRef, ProgramState, ProgramStatus, ProgramTokenObservation, ProgramView
-from agentinfer.scheduling.mori.config import MoriConfig, parse_mori_program_config
+from agentinfer.scheduling.mori.config import MoriConfig, MoriHybridKVLayout, parse_mori_program_config
 from agentinfer.scheduling.mori.factors import MoriFactors, MoriGlobalFactors, MoriProgramFactors
-from agentinfer.scheduling.mori.ledger import MoriLedger
+from agentinfer.scheduling.mori.ledger import MoriHybridProgramFactors, MoriLedger
 from agentinfer.scheduling.mori.safe.relief import displacement_plan
 from agentinfer.scheduling.mori.safe.reservations import age_holder, protected_backfill_room
+from agentinfer.scheduling.mori.strategy import MoriStrategy
 from agentinfer.scheduling.snapshot import SchedulingSnapshot
 from agentinfer.scheduling.transitions import ProgramPlacement, TransitionKind, TransitionRequest
 from tests.agentcache.mori.helpers import _request
@@ -88,14 +91,24 @@ def test_dense_sources_match_baseline_and_default_ledger_is_token_based():
     assert ledger.safety_required(holder) == 196
 
 
-def native_configs(kind, *, gpu_blocks=96, cpu_blocks=128, step_blocks=2, cap=None, failure_policy="recompute"):
+def native_configs(
+    kind,
+    *,
+    gpu_blocks=96,
+    cpu_blocks=128,
+    step_blocks=2,
+    cap=None,
+    failure_policy="recompute",
+    swa_window_blocks=2,
+    model_blocks=128,
+):
     size = 16 if kind == "gemma" else 784
     step = size * step_blocks
-    maximum = size * 128
+    maximum = size * model_blocks
     fa = FullAttentionSpec(block_size=size, num_kv_heads=1, head_size=8, dtype=torch.float16)
     if kind == "gemma":
         overlay = SlidingWindowSpec(
-            block_size=size, num_kv_heads=1, head_size=8, dtype=torch.float16, sliding_window=size * 2
+            block_size=size, num_kv_heads=1, head_size=8, dtype=torch.float16, sliding_window=size * swa_window_blocks
         )
         count = 5
     else:
@@ -213,9 +226,11 @@ def test_layout_ledger_and_relief_in_physical_blocks(kind, size, count, bound):
     layout = validate_hybrid_kv_layout(config, kv)
     assert layout.block_size == size and layout.full_groups == 1
     assert (layout.swa_window_blocks or layout.mamba_active_blocks) == (bound,) * count
+    steady = 3 if kind == "gemma" else bound
     tokens = size * 12
     assert layout.hbm_working_set_blocks(tokens, decode_horizon=0) == 12 + count * bound
     assert layout.hbm_working_set_blocks(tokens) == 13 + count * bound
+    assert layout.hbm_working_set_blocks(tokens, steady_swa=True) == 13 + count * steady
     assert layout.dram_resident_blocks(tokens) == 12 * (count + 1)
     assert layout.shared_prefix_blocks(tokens - 1) == 11
 
@@ -268,6 +283,178 @@ def test_hybrid_disjoint_chats_with_historical_prefix_samples_pay_full_physical_
     assert state.shared_tokens == 1024
     assert dense.hbm_room == 95 - 2 * (tokens + 100) + 1024
     assert ledger.hbm_room == -25
+
+
+def test_swa_budget_tracks_acting_and_pending_native_teardown():
+    config, kv = native_configs("gemma")
+    config.max_in_flight_tokens = 16_384
+    config.model_config.max_model_len = 65_536
+    for index, group in enumerate(kv.kv_cache_groups[1:], 1):
+        kv.kv_cache_groups[index] = replace(
+            group, kv_cache_spec=replace(group.kv_cache_spec, sliding_window=1021, extra_retained_tokens=3)
+        )
+    layout = validate_hybrid_kv_layout(config, kv)
+    assert layout.swa_window_blocks == (1089,) * 5
+    assert layout.swa_steady_blocks == (65,) * 5
+    assert layout.hbm_working_set_blocks(32_767) == 2048 + 5445
+    assert layout.hbm_working_set_blocks(32_767, steady_swa=True) == 2048 + 325
+    legacy = MoriHybridKVLayout(16, 1, layout.swa_window_blocks, ())
+    assert legacy.hbm_working_set_blocks(32_767, steady_swa=True) == 2048 + 5445
+
+    snapshot, factors, a, b, _, holder = ledger_inputs(32_767)
+    state = factors.global_factors
+    program = MoriHybridProgramFactors(tokens=32_767, future_credit=7494, native_teardown_pending=True)
+    factors.set_program_factors(a, program)
+    snapshot = replace(snapshot, total_kv_tokens=49_152)
+    ledger = MoriLedger(snapshot, factors, layout)
+    assert ledger.hbm_room == 49_152 - 2 * 7494
+    assert ledger.required(a) == ledger.required(b) == ledger.required(holder) == 7494
+
+    after_reporting = replace(
+        snapshot,
+        programs=tuple(
+            replace(view, status=ProgramStatus.ACTING) if view.ref == a else view for view in snapshot.programs
+        ),
+    )
+    settled = MoriLedger(after_reporting, factors, layout)
+    assert settled.required(a) == 7494
+    program.native_teardown_pending = False
+    assert settled.required(a) == 2374
+    assert settled.hbm_room - ledger.hbm_room == 5120
+    assert list(settled.release_prefixes((a, b), 10)) == [2374, 2374 + 7494]
+    assert settled.future_release == 2374
+
+    state.first_step_tokens[holder] = 49_153
+    assert age_holder(ledger, 5) is None
+    assert ledger.backfill_room(holder, room=49_170) == 0
+    state.first_step_tokens[holder] = 49_152
+    assert age_holder(ledger, 5) == holder
+    assert ledger.backfill_room(holder, room=49_170) == 18
+
+
+def test_gemma_cell_b_long_prefills_wait_for_admission_swa_capacity():
+    scheduler = native_scheduler(
+        "gemma",
+        cls=MoriHybridAsyncSchedulerBridge,
+        gpu_blocks=49_153,
+        step_blocks=512,
+        swa_window_blocks=64,
+        model_blocks=8192,
+    )
+    try:
+        admission = scheduler.program_admission
+        runtime = admission.runtime
+        layout = scheduler.kv_layout
+        assert layout.swa_window_blocks == (1089,) * 5
+        assert layout.swa_steady_blocks == (65,) * 5
+        length = 111_984
+        names = [f"long-{index}" for index in range(6)]
+        for index, name in enumerate(names):
+            request = program_child(name, name, name, length, hashes=range(index * 7000, index * 7000 + 6999))
+            request.sampling_params.stop_token_ids = [7]
+            scheduler.add_request(request)
+        refs = [runtime.registry.current_ref(name) for name in names]
+        ledger = MoriLedger(runtime._snapshot(), runtime.strategy_factors, layout)
+        active = runtime.strategy_factors.global_factors.active
+        assert list(active) == refs[:3]
+        assert set(scheduler.requests) == set(names[:3])
+        assert [ledger.required(ref) for ref in refs] == [12_446] * 6
+        assert ledger.hbm_room == 49_152 - 3 * 12_446
+
+        for _ in range(20):
+            step = scheduler.schedule()
+            req_ids = list(step.num_scheduled_tokens)
+            completed = [req_id for req_id in req_ids if scheduler.requests[req_id].num_computed_tokens >= length]
+            meta = step.kv_connector_metadata
+            transfer = (
+                KVConnectorOutput(kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata({meta.store_event: 1}))
+                if meta.store_gpu_blocks
+                else None
+            )
+            scheduler.update_from_output(
+                step,
+                ModelRunnerOutput(
+                    req_ids,
+                    {req_id: index for index, req_id in enumerate(req_ids)},
+                    [[7] if req_id in completed else [] for req_id in req_ids],
+                    kv_connector_output=transfer,
+                ),
+            )
+            if completed:
+                break
+        assert completed == [names[0]]
+        assert scheduler.hybrid_counters["allocation_failures"] == 0
+        assert names[0] not in scheduler.requests
+        admission.finish(names[0], length + 1, length, 0)
+
+        settled = MoriLedger(runtime._snapshot(), runtime.strategy_factors, layout)
+        assert settled.required(refs[0]) == 12_446 - 5120
+        assert list(active) == refs[:4]
+        assert set(scheduler.requests) == set(names[1:4])
+        assert settled.hbm_room == 49_152 - 3 * 12_446 - 7326
+
+        returning = program_child("returning", names[0], "returning", length, hashes=range(6999))
+        scheduler.add_request(returning)
+        repriced = MoriLedger(runtime._snapshot(), runtime.strategy_factors, layout)
+        assert repriced.required(refs[0]) == 12_446
+        assert runtime.registry.require(refs[0]).state is ProgramState.PAUSED
+        assert "returning" not in scheduler.requests and repriced.hbm_room >= 0
+    finally:
+        scheduler.shutdown()
+
+
+def test_program_prefill_quote_uses_admission_swa_and_only_credits_pinned_full_attention():
+    scheduler = native_scheduler("gemma", cls=MoriHybridAsyncSchedulerBridge)
+    try:
+        request = _request("long-prompt", (1, 2), 160)
+        cache = scheduler.program_admission.cache
+        assert cache.first_step_blocks(request) == 11 + 5 * 7
+        assert scheduler._runway(request) == 11 + 5 * 7
+        assert scheduler.hybrid_offload._conservative_continuation_blocks(request, 0, ()) == 11 + 5 * 7
+        pool = scheduler.kv_cache_manager.block_pool
+        for group in range(6):
+            blocks = pool.get_new_blocks(2)
+            for index, (key, block) in enumerate(zip(request.block_hashes, blocks, strict=True), 1):
+                pool._insert_block_hash(make_block_hash_with_group_id(key, group), block, num_tokens=index * 16)
+            if group:
+                pool.free_blocks(blocks)
+        assert cache.first_step_blocks(request) == 11 + 5 * 7 - 2
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("overlay", ["gemma", "qwen"])
+def test_hybrid_ignores_named_historical_prefix_credit_when_budgeting_and_releasing(overlay):
+    config, kv = native_configs(overlay)
+    layout = replace(validate_hybrid_kv_layout(config, kv), full_groups=2)
+    size = layout.block_size
+    snapshot, factors, a, b, _, _ = ledger_inputs()
+    state = factors.global_factors
+    c = ProgramRef("third", 0)
+    snapshot = replace(snapshot, programs=(*snapshot.programs, replace(snapshot.program(a), ref=c)))
+    state.active[c] = None
+    factors.set_program_factors(c, MoriProgramFactors(prefix_group="prefix"))
+    state.prefix_lengths["prefix"] = 64 * size
+    for ref, pages in zip((a, b, c), (80, 70, 3), strict=True):
+        factors.for_program(ref).tokens = pages * size
+
+    ledger = MoriLedger(snapshot, factors, layout)
+    demand = sum(ledger.required(ref) for ref in (a, b, c))
+    state.shared_tokens = 51
+    assert ledger.hbm_room == snapshot.total_kv_tokens - demand
+    ledger.update_shared_prefix(10)
+    assert state.shared_tokens == 0
+    for order in permutations((a, b, c)):
+        freed = 0
+        expected = []
+        for victim in order:
+            freed += ledger.required(victim)
+            expected.append(freed)
+        assert list(ledger.release_prefixes(order, 10)) == expected
+    factors.for_program(a).future_credit = ledger.required(a)
+    assert ledger.future_release == ledger.required(a)
+    del state.active[a]
+    assert ledger.hbm_room == snapshot.total_kv_tokens - ledger.required(b) - ledger.required(c)
 
 
 @pytest.mark.parametrize(
@@ -325,6 +512,73 @@ def test_profile_routes_only_explicit_hybrid_p0(value):
     assert args.kv_transfer_config.kv_connector_module_path.endswith(".hybrid" if value else ".connector")
     assert profile.agentcache_config.get("mori_hybrid_p0") is (True if value else None)
     assert profile.agentcache_config.get("mori_remote_parking_cap") == (2 if value else None)
+    assert profile.agentcache_config["mori"]["aging_threshold_s"] == (60.0 if value else None)
+
+
+@pytest.mark.parametrize(
+    "settings,expected",
+    [({"aging_threshold_s": None}, None), ({"aging_threshold_s": 10}, 10), ({"policy": "mori"}, None)],
+)
+def test_hybrid_profile_respects_explicit_aging_and_legacy_policy(settings, expected):
+    args = Namespace(
+        additional_config={"agentcache": {"mori": {"hybrid_p0": True, **settings}}},
+        kv_transfer_config=KVTransferConfig(kv_connector="SimpleCPUOffloadConnector", kv_role="kv_both"),
+    )
+    assert configure_embedded(args).agentcache_config["mori"]["aging_threshold_s"] == expected
+
+
+@pytest.mark.parametrize("threshold", [None, 60, 20, 0])
+def test_hybrid_parked_order_prioritizes_urgent_new_and_preserves_returner_order(threshold):
+    now = 100.0
+    state = MoriGlobalFactors()
+    factors = MoriFactors(state)
+    views = []
+    for name, tier, waited, tokens in (
+        ("warm-fresh", "warm", 2, 100),
+        ("warm-aged", "warm", 21, 150),
+        ("return-fresh", "returning", 3, 100),
+        ("return-aged", "returning", 22, 150),
+        ("urgent-a", "new", 40, 80),
+        ("urgent-b", "new", 50, 900),
+        ("aged-a", "new", 20, 400),
+        ("aged-b", "new", 30, 750),
+        ("fresh-large", "new", 5, 96),
+        ("fresh-small", "new", None, 32),
+    ):
+        ref = ProgramRef(name, 0)
+        views.append(ProgramView(ref, ProgramState.PAUSED, ProgramStatus.REASONING, ProgramTokenObservation(tokens)))
+        factors.set_program_factors(ref, MoriProgramFactors(steps=1 if tier == "new" else 2, tokens=tokens))
+        if tier == "warm":
+            state.warm[ref] = tokens
+        else:
+            state.waiting[ref] = None
+        if waited is not None:
+            state.queued_since[ref] = now - waited
+    snapshot = SchedulingSnapshot(now, "cpu-test", 500, tuple(views), tuple(view.ref for view in views))
+    layout = MoriHybridKVLayout(16, 1, (), (2,))
+    strategy = MoriStrategy(MoriConfig(policy="safe", aging_threshold_s=threshold, kv_layout=layout))
+    order = strategy._parked_order(MoriLedger(snapshot, factors, layout), now)
+    legacy = [
+        "warm-fresh",
+        "warm-aged",
+        "return-fresh",
+        "return-aged",
+        "fresh-small",
+        "urgent-a",
+        "fresh-large",
+        "aged-a",
+        "aged-b",
+        "urgent-b",
+    ]
+    expected = ["urgent-b", "urgent-a"]
+    if threshold == 20:
+        expected += ["aged-b", "aged-a"]
+    expected += ["warm-aged", "return-aged", "warm-fresh", "return-fresh"]
+    if threshold != 20:
+        expected += ["aged-b", "aged-a"]
+    expected += ["fresh-small", "fresh-large"]
+    assert [ref.program_id for ref, _ in order] == (legacy if threshold == 0 else expected)
+    assert [ref.program_id for ref, _ in strategy._parked_order(MoriLedger(snapshot, factors), now)] == legacy
 
 
 @pytest.mark.parametrize("settings", [{"remote_parking_cap": 1}, {"hybrid_p0": False, "remote_parking_cap": None}])
@@ -412,7 +666,7 @@ def finish_transfer(scheduler, step, **kwargs):
 
 @pytest.mark.parametrize("kind", ["gemma", "qwen"])
 def test_remote_cap_pins_only_one_and_ready_lane_released_on_compute(kind, monkeypatch):
-    scheduler = native_scheduler(kind)
+    scheduler = native_scheduler(kind, cap=1)
     size = scheduler.block_size
     first = _request("first", (1, 2), 2 * size + 1)
     other = _request("other", (3, 4), 2 * size + 1)
@@ -433,6 +687,113 @@ def test_remote_cap_pins_only_one_and_ready_lane_released_on_compute(kind, monke
     assert offload.has_active_remote_lane("first") and offload.is_ack_ready("first")
     assert scheduler.schedule().num_scheduled_tokens["first"] > 0
     assert not offload.active_remote_lanes and not offload.is_ack_ready("first")
+
+
+def test_default_four_remote_lanes_defer_large_hit_without_blocking_cold_work():
+    scheduler = native_scheduler("qwen")
+    try:
+        offload = scheduler.hybrid_offload
+        assert offload.remote_parking_cap == 4
+        for index in range(5):
+            request = _request(f"hit-{index}", (2 * index + 1, 2 * index + 2), 1569)
+            seed_cpu(scheduler, request)
+            scheduler.add_request(request)
+        scheduler.add_request(_request("cold", (), 1))
+        waiting = scheduler.waiting
+        parked = scheduler.schedule()
+        assert parked.num_scheduled_tokens == {"cold": 1}
+        assert offload.active_remote_lanes == {f"hit-{index}" for index in range(4)}
+        assert scheduler.waiting is waiting and [req.request_id for req in waiting] == ["hit-4"]
+        assert scheduler._remote_defer_steps == {"hit-4": 1}
+        assert scheduler.hybrid_counters["remote_hit_deferrals"] == 1
+        scheduler.update_from_output(
+            parked,
+            ModelRunnerOutput(
+                ["cold"], {"cold": 0}, [[7]], kv_connector_output=KVConnectorOutput(finished_recving={"hit-0"})
+            ),
+        )
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == {"hit-0": 1}
+        scheduler.update_from_output(step, ModelRunnerOutput(["hit-0"], {"hit-0": 0}, [[7]]))
+        scheduler.schedule()
+        assert "hit-4" in offload.active_remote_lanes
+        assert "hit-4" not in scheduler._remote_defer_steps
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("retry", [True, False], ids=["retry-after-headroom", "abort-while-deferred"])
+def test_remote_hit_deferral_under_transient_physical_headroom_pressure(retry):
+    scheduler = native_scheduler("qwen")
+    try:
+        offload = scheduler.hybrid_offload
+        resident = _request("resident", (), 1, max_tokens=8)
+        scheduler.add_request(resident)
+        step = scheduler.schedule()
+        scheduler.update_from_output(step, ModelRunnerOutput(["resident"], {"resident": 0}, [[7]]))
+        request = _request("hit", (1, 2), 1569)
+        seed_cpu(scheduler, request)
+        pool = scheduler.kv_cache_manager.block_pool
+        pinned = pool.get_new_blocks(pool.get_num_free_blocks() - scheduler._runway(request))
+        groups, hit, _ = offload.cpu_coordinator.find_longest_cache_hit(request.block_hashes, 1568)
+        assert hit == 1568 and offload._remote_lookup_allowed(request.request_id)
+        assert not offload._remote_load_fits(request, 0, hit, groups)
+        scheduler.add_request(request)
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == {"resident": 1}
+        assert list(scheduler.waiting) == [request] and scheduler._remote_defer_steps == {"hit": 1}
+        assert not offload.active_remote_lanes and not offload._pending_cpu_hits
+        pool.free_blocks(pinned)
+        scheduler.update_from_output(step, ModelRunnerOutput(["resident"], {"resident": 0}, [[7]]))
+        if retry:
+            scheduler.schedule()
+            assert offload.active_remote_lanes == {"hit"}
+        else:
+            assert scheduler.finish_requests("hit", RequestStatus.FINISHED_ABORTED) == [request]
+        assert "hit" not in scheduler._remote_defer_steps
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("selected_holder", [False, True], ids=["64-step-limit", "selected-holder"])
+def test_busy_remote_lane_allows_cold_fallback_after_bound_or_for_selected_holder(selected_holder):
+    scheduler = native_scheduler("qwen", cap=1)
+    try:
+        owner = _request("owner", (1, 2), 1569)
+        request = _request("hit", (3, 4), 1569)
+        for child in (owner, request):
+            seed_cpu(scheduler, child)
+        scheduler.add_request(owner)
+        assert scheduler.schedule().num_scheduled_tokens == {}
+        assert scheduler.hybrid_offload.active_remote_lanes == {"owner"}
+        scheduler.add_request(request)
+        if selected_holder:
+            fake_admission(scheduler, ProgramRef("aged", 0), [request])
+            expected_deferrals = 0
+        else:
+            assert MAX_REMOTE_DEFER_STEPS == 64
+            scheduler._remote_defer_steps["hit"] = MAX_REMOTE_DEFER_STEPS - 1
+            assert scheduler.schedule().num_scheduled_tokens == {}
+            assert scheduler._remote_defer_steps["hit"] == MAX_REMOTE_DEFER_STEPS
+            expected_deferrals = 1
+        assert scheduler.schedule().num_scheduled_tokens["hit"] > 0
+        assert "hit" not in scheduler._remote_defer_steps
+        assert scheduler.hybrid_counters["remote_hit_deferrals"] == expected_deferrals
+    finally:
+        scheduler.shutdown()
+
+
+def test_idle_remote_hit_can_fall_back_without_deferring(monkeypatch):
+    scheduler = native_scheduler("qwen")
+    try:
+        request = _request("hit", (1, 2), 1569)
+        seed_cpu(scheduler, request)
+        monkeypatch.setattr(scheduler.hybrid_offload, "_remote_load_fits", lambda *_: False)
+        scheduler.add_request(request)
+        assert scheduler.schedule().num_scheduled_tokens == {"hit": 1568}
+        assert not scheduler._remote_defer_steps and not scheduler.hybrid_counters["remote_hit_deferrals"]
+    finally:
+        scheduler.shutdown()
 
 
 @pytest.mark.parametrize("cap", [1, 2])
@@ -1337,7 +1698,7 @@ def test_idle_return_displaces_other_idle_program_without_a_holder(overlap, monk
         scheduler.add_request(first)
         ledger = MoriLedger(runtime._snapshot(), runtime.strategy_factors, scheduler.kv_layout)
         other_ref, peer_ref = other._mori_program_ref, first._mori_program_ref
-        assert (ledger.required(other_ref), ledger.required(peer_ref), ledger.hbm_room) == (25, 7, 0)
+        assert (ledger.required(other_ref), ledger.required(peer_ref), ledger.hbm_room) == (20, 7, 5)
         assert admission.safe_reservation()[0] is None
         assert runtime.registry.require(other_ref).status is ProgramStatus.ACTING
 
@@ -1346,7 +1707,7 @@ def test_idle_return_displaces_other_idle_program_without_a_holder(overlap, monk
         if overlap:
             scheduler.add_request(second)
             assert "b2" not in runtime._request_bindings and "second" not in scheduler.requests
-            assert ledger.hbm_room == 0
+            assert ledger.hbm_room == 5
         step = scheduler.schedule()
         assert step.num_scheduled_tokens == {"first": 1}
         scheduler.update_from_output(
@@ -1361,7 +1722,7 @@ def test_idle_return_displaces_other_idle_program_without_a_holder(overlap, monk
         admission.finish("b1", 2, 1, 0)
         if not overlap:
             assert runtime.registry.require(peer_ref).status is ProgramStatus.ACTING
-            assert ledger.hbm_room == 0
+            assert ledger.hbm_room == 5
             scheduler.add_request(second)
 
         assert runtime.registry.require(other_ref).state is ProgramState.PAUSED
