@@ -4,7 +4,8 @@
 
 from collections import defaultdict
 from dataclasses import dataclass, field
-from itertools import count
+from itertools import count, islice
+from math import inf
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, SlidingWindowSpec
@@ -17,11 +18,18 @@ class HybridRadixNode:
     key: bytes | None = None
     users: int = 0
     depth: int = 0
+    full_ok: bool = False
     branch: bytes | None = None
     boundary: bool = False
     accessed: int = 0
     device_groups: dict = field(default_factory=lambda: defaultdict(dict))
     host_groups: dict = field(default_factory=lambda: defaultdict(dict))
+
+
+@dataclass(slots=True)
+class _NominationContext:
+    full_hit: bool | None = None
+    dependencies: dict[int, bool] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,18 +46,24 @@ class HybridCut:
 
 class HybridHiRadix:
     def __init__(self, specs, occupancy):
-        self.root = HybridRadixNode()
+        self.root = HybridRadixNode(full_ok=True)
         self.pages = {}
         self._request_tails = {}
         self._clock = count(1)
         self.occupancy = occupancy
         self.block_size = specs[0].block_size
         self.full = tuple(g for g, spec in enumerate(specs) if isinstance(spec, FullAttentionSpec))
+        self._full_groups = frozenset(self.full)
         self.swa = {
-            g: cdiv(spec.sliding_window - 1, spec.block_size)
+            g: max(1, cdiv(spec.sliding_window - 1, spec.block_size))
             for g, spec in enumerate(specs)
             if isinstance(spec, SlidingWindowSpec)
         }
+        swa_by_window = defaultdict(list)
+        for group, window in self.swa.items():
+            swa_by_window[window].append(group)
+        self._swa_by_window = tuple((window, tuple(groups)) for window, groups in swa_by_window.items())
+        self._max_swa_window = max(self.swa.values(), default=0)
         self.mamba = tuple(g for g, spec in enumerate(specs) if isinstance(spec, MambaSpec))
         self.shadow_cut_mismatches = 0
         self.p0_garbage_nominations = 0
@@ -74,12 +88,18 @@ class HybridHiRadix:
             node = self._node(key)
             replicas = getattr(node, attribute)[group]
             replicas[slot.key.block_id] = slot.key
+            if group in self.full:
+                self._sync_full_ok(node)
             self._invalidate_publish(node, group)
+            if not self.occupancy._reclaimable_slot(slot):
+                self._clear_pinned_swa_ancestors(node)
         for key, group in old - slot.aliases:
             node = self.pages[key]
             groups = getattr(node, attribute)
             replicas = groups[group]
             replicas.pop(slot.key.block_id, None)
+            if group in self.full:
+                self._sync_full_ok(node)
             self._discard_nominations(node, group, (slot.key,))
             # A nomination can have depended on the disappearing replica.
             self._revalidate_node(node)
@@ -91,13 +111,34 @@ class HybridHiRadix:
         if slot.key in self._nominated:
             for key, group in slot.aliases:
                 self._discard_nominations(self.pages[key], group, (slot.key,))
-        if self._nominated and self.swa:
-            distance = max(self.swa.values()) - 1
-            for page_key, _ in slot.aliases:
-                if (node := self.pages.get(page_key)) is not None and any(
-                    (node.branch, group) in self._nominations_by_scope for group in self.swa
-                ):
-                    self._revalidate_swa_ancestors(node, distance)
+        for page_key, group in slot.aliases:
+            if (node := self.pages.get(page_key)) is None:
+                continue
+            # A pin can invalidate an equivalent replica on this node only
+            # in the adopted group. Descendant pins are handled below.
+            self._revalidate_node(node, (group,))
+            self._clear_pinned_swa_ancestors(node)
+
+    def _clear_pinned_swa_ancestors(self, node):
+        if not (
+            self._nominated
+            and self.swa
+            and node.parent is not None
+            and node.parent.full_ok
+            and any((node.branch, group) in self._nominations_by_scope for group in self.swa)
+        ):
+            return
+        ancestor = node.parent
+        for distance in range(1, self._max_swa_window):
+            if ancestor is None or ancestor is self.root:
+                break
+            if (by_group := self._node_nominations.get(ancestor)) is not None:
+                for group, keys in tuple(by_group.items()):
+                    if self.swa.get(group, 0) > distance:
+                        stale = {key for key in keys if not self._has_equivalent(ancestor, group, key)}
+                        if stale:
+                            self._discard_nominations(ancestor, group, stale)
+            ancestor = ancestor.parent
 
     def _discard_nominations(self, node, group, keys):
         groups = self._node_nominations.get(node)
@@ -117,44 +158,65 @@ class HybridHiRadix:
             if not groups:
                 del self._node_nominations[node]
 
+    def _has_full(self, node) -> bool:
+        return all(self._has(node, group, True) for group in self.full)
+
+    def _sync_full_ok(self, node):
+        want = node.parent is not None and node.parent.full_ok and self._has_full(node)
+        if want == node.full_ok:
+            return
+        node.full_ok = want
+        frontier = [node]
+        while frontier:
+            for child in frontier.pop().children.values():
+                if child.full_ok != want and (not want or self._has_full(child)):
+                    child.full_ok = want
+                    frontier.append(child)
+
     def _revalidate_node(self, node, group_ids=None):
-        for group, keys in tuple(self._node_nominations.get(node, {}).items()):
+        if (groups := self._node_nominations.get(node)) is None:
+            return
+        context = _NominationContext()
+        for group, keys in tuple(groups.items()):
             if group_ids is None or group in group_ids:
-                stale = {key for key in keys if not self._nomination_eligible(node, group, key)}
+                stale = {key for key in keys if not self._nomination_eligible(node, group, key, context)}
                 if stale:
                     self._discard_nominations(node, group, stale)
 
     def _revalidate_swa_ancestors(self, node, distance):
         ancestor = node.parent
         for _ in range(distance):
-            if ancestor is None:
+            if ancestor is None or ancestor is self.root:
                 break
             self._revalidate_node(ancestor, self.swa)
             ancestor = ancestor.parent
 
+    def _revalidate_full_descendants(self, node):
+        frontier = list(node.children.values())
+        while frontier:
+            child = frontier.pop()
+            if child.full_ok:
+                self._revalidate_node(child)
+                frontier.extend(child.children.values())
+
     def _invalidate_publish(self, node, group, *, attached=False):
         self._revalidate_node(node)
         if group in self.full:
-            if not self._nominated or not all(self._has(node, g, True) for g in self.full):
+            if not self._nominated or not node.full_ok:
                 return
             replicas = len(node.device_groups.get(group, ())) + len(node.host_groups.get(group, ()))
             if not attached and replicas != 1:
                 return
             if self.swa and any((node.branch, g) in self._nominations_by_scope for g in self.swa):
-                self._revalidate_swa_ancestors(node, max(self.swa.values()) - 1)
+                self._revalidate_swa_ancestors(node, self._max_swa_window - 1)
             if any((node.branch, g) in self._nominations_by_scope for g in (*self.full, *self.swa, *self.mamba)):
-                frontier = list(node.children.values())
-                while frontier:
-                    descendant = frontier.pop()
-                    if all(self._has(descendant, g, True) for g in self.full):
-                        self._revalidate_node(descendant)
-                        frontier.extend(descendant.children.values())
+                self._revalidate_full_descendants(node)
             return
         if group not in self.swa or not any(
             (node.branch, g) in self._nominations_by_scope for g in (*self.swa, *self.full)
         ):
             return
-        distance = max(self.swa.values()) - 1
+        distance = self._max_swa_window - 1
         self._revalidate_swa_ancestors(node, distance)
         frontier = list(node.children.values())
         for _ in range(distance):
@@ -212,10 +274,11 @@ class HybridHiRadix:
                 if parent.children and parent is not self.root and not parent.boundary:
                     self._split_edge(parent)
                 parent.children[key] = node
-                self._revalidate_node(parent)
-                node.parent = parent
                 node.depth = parent.depth + 1
                 node.branch = node.key if parent is self.root else parent.branch
+                node.parent = parent
+                self._sync_full_ok(node)
+                self._revalidate_node(parent)
                 for group in node.device_groups.keys() | node.host_groups.keys():
                     self._invalidate_publish(node, group, attached=True)
             elif node.parent is not parent:
@@ -243,19 +306,30 @@ class HybridHiRadix:
         if end.children and not end.boundary:
             self._split_edge(end)
 
-    def _replicas(self, node, group, mixed):
-        yield from node.device_groups.get(group, {}).values()
-        if mixed:
-            yield from node.host_groups.get(group, {}).values()
-
     def _has(self, node, group, mixed, exclude=None):
-        return any(key != exclude for key in self._replicas(node, group, mixed) if key in self.occupancy.slots)
+        slots = self.occupancy.slots
+        if replicas := node.device_groups.get(group):
+            for key in replicas.values():
+                if key != exclude and key in slots:
+                    return True
+        if mixed and (replicas := node.host_groups.get(group)):
+            for key in replicas.values():
+                if key != exclude and key in slots:
+                    return True
+        return False
 
     def _full_length(self, nodes, mixed):
+        groups = self._full_groups
         for i, node in enumerate(nodes):
-            if not all(self._has(node, g, mixed) for g in self.full):
+            if not self._has_lookup_groups(node, groups, mixed):
                 return i
         return len(nodes)
+
+    @staticmethod
+    def _has_lookup_groups(node, groups, mixed):
+        # Lookup runs after alias updates, when each group entry has a live replica.
+        device = node.device_groups.keys()
+        return groups <= device or (mixed and groups <= device | node.host_groups.keys())
 
     def _cut(self, nodes, full, mixed):
         if self.mamba:
@@ -267,13 +341,11 @@ class HybridHiRadix:
         # windows, converge independently at the progressively shorter cut.
         while full:
             cut = full
-            by_window = defaultdict(list)
-            for group, window in self.swa.items():
-                by_window[window].append(group)
-            for window, groups in by_window.items():
+            for window, groups in self._swa_by_window:
+                wanted = frozenset(groups)
                 run = 0
                 for i in range(cut - 1, -1, -1):
-                    run = run + 1 if all(self._has(nodes[i], g, mixed) for g in groups) else 0
+                    run = run + 1 if self._has_lookup_groups(nodes[i], wanted, mixed) else 0
                     if run >= window:
                         cut = i + run
                         break
@@ -285,11 +357,26 @@ class HybridHiRadix:
         return full
 
     def lookup(self, hashes, max_tokens, *, touch=False, nominate=False):
-        nodes = self.register_path(hashes[: max(0, max_tokens) // self.block_size])
+        limit = min(len(hashes), max(0, max_tokens) // self.block_size)
+        if touch or nominate:
+            for i in range(limit - 1, -1, -1):
+                if hashes[i] in self.pages:
+                    nodes = self.register_path(hashes[: i + 1])
+                    break
+            else:
+                return HybridCut(0, 0, 0, 0)
+        else:
+            nodes = []
+            for key in islice(hashes, limit):
+                if (node := self.pages.get(key)) is None:
+                    break
+                nodes.append(node)
+            if not nodes:
+                return HybridCut(0, 0, 0, 0)
         full_hbm = self._full_length(nodes, False)
-        full_mixed = self._full_length(nodes, True)
+        full_mixed = full_hbm if full_hbm == len(nodes) else self._full_length(nodes, True)
         hbm = self._cut(nodes, full_hbm, False)
-        mixed = self._cut(nodes, full_mixed, True)
+        mixed = hbm if hbm == full_mixed else self._cut(nodes, full_mixed, True)
         host = 0
         for g in (*self.full, *self.swa, *self.mamba):
             start = mixed - 1 if g in self.mamba else max(0, mixed - self.swa.get(g, mixed))
@@ -297,12 +384,8 @@ class HybridHiRadix:
         if touch and hbm:
             self._touch(nodes, hbm)
         if nominate:
-            for node in reversed(nodes[mixed:full_mixed]):
-                for groups in (node.device_groups, node.host_groups):
-                    for group, replicas in groups.items():
-                        for key in replicas.values():
-                            self.nominate(node, group, key)
-        if nodes:
+            self._nominate_suffix(nodes, mixed, full_mixed)
+        if touch or nominate:
             self._prune(nodes[-1])
         return HybridCut(hbm * self.block_size, mixed * self.block_size, full_hbm * self.block_size, host)
 
@@ -315,8 +398,37 @@ class HybridHiRadix:
         self.shadow_cut_mismatches += cut.hbm != native_tokens
         return cut
 
-    def nominate(self, node, group, key):
-        if key in self._nominated or not self._nomination_eligible(node, group, key):
+    def _nominate_suffix(self, nodes, mixed, full):
+        if mixed >= full:
+            return
+        forks = {i for i in range(mixed, full) if len(nodes[i].children) > int(i + 1 < full)} if self.swa else set()
+        spine_runs = []
+        if forks:
+            runs = (0,) * len(self._swa_by_window)
+            for i in range(full):
+                runs = self._advance_swa_runs(nodes[i], runs)
+                spine_runs.append(runs)
+
+        nearest_hit_depth = inf
+        for i in range(full - 1, mixed - 1, -1):
+            node = nodes[i]
+            if i in forks:
+                spine_next = nodes[i + 1] if i + 1 < full else None
+                fork_hit = self._offspine_hit_depth(node, spine_next, spine_runs[i], i + self._max_swa_window)
+                nearest_hit_depth = min(nearest_hit_depth, fork_hit)
+            context = _NominationContext(full_hit=False)
+            for groups in (node.device_groups, node.host_groups):
+                for group, replicas in groups.items():
+                    if group in self.swa:
+                        window = self.swa[group]
+                        context.dependencies[window] = nearest_hit_depth <= i + window
+                    for key in replicas.values():
+                        self.nominate(node, group, key, context)
+            if self.swa and self._has_pinned_slot(node):
+                nearest_hit_depth = min(nearest_hit_depth, i + 1)
+
+    def nominate(self, node, group, key, context=None):
+        if key in self._nominated or not self._nomination_eligible(node, group, key, context):
             return False
         self._nominated.add(key)
         self._nominations_by_scope[node.branch, group].add(key)
@@ -324,68 +436,105 @@ class HybridHiRadix:
         self.p0_garbage_nominations += 1
         return True
 
-    def _nomination_eligible(self, node, group, key) -> bool:
+    def _nomination_eligible(self, node, group, key, context=None) -> bool:
         slot = self.occupancy.slots.get(key)
         if (
             slot is None
-            or slot.ref_cnt
-            or slot.owner_programs
-            or slot.dma_pins
-            or slot.cow_pending
-            or slot.protected
+            or not self.occupancy._reclaimable_slot(slot)
             or len(slot.aliases) != 1
             or self.occupancy.has_reuse_watcher(key)
             or node.parent is None
         ):
             return False
-        # A ready alternate on the same tier leaves both coverage modes intact.
-        same_tier = node.device_groups if key.tier == "hbm" else node.host_groups
-        equivalent = any(
-            other != key
-            and other not in self._nominated
-            and (alternate := self.occupancy.slots.get(other)) is not None
-            and not (alternate.dma_pins or alternate.cow_pending or alternate.protected)
-            for other in same_tier.get(group, {}).values()
-        )
-        if not equivalent:
-            if group in self.full and node.children:
-                return False
-            path = [node]
-            while path[-1].parent not in (None, self.root):
-                path.append(path[-1].parent)
-            path.reverse()
-            if path[0].parent is not self.root:
-                return False
-            if group in self.full:
-                # Stop at any retained child or mixed-tier endpoint. An
-                # unknown descendant dependency never qualifies for priority 0.
-                if self._full_length(path, True) == len(path) and self._cut(path, len(path), True) == len(path):
-                    return False
-            elif self._full_length(path, True) == len(path):
-                # Reachable Mamba state and any SWA scope that still has
-                # a valid or pinned descendant remain in the normal LRU.
-                if group in self.mamba or self._window_dependency(path, self.swa[group]):
-                    return False
-        return True
+        if self._has_equivalent(node, group, key):
+            return True
+        if group in self.full and node.children:
+            return False
+        if not node.full_ok:
+            return True
+        if context is None:
+            context = _NominationContext()
+        if group in self.full:
+            if context.full_hit is None:
+                context.full_hit = (
+                    all(self._has(node, g, True) for g in self.mamba)
+                    if self.mamba
+                    else self._has_swa_window(node.depth, self._swa_runs_at(node))
+                )
+            return not context.full_hit
+        if group in self.mamba:
+            return False
+        window = self.swa[group]
+        if window not in context.dependencies:
+            context.dependencies[window] = self._window_dependency(node, window)
+        return not context.dependencies[window]
 
-    def _window_dependency(self, path, window):
-        limit = len(path) + max(0, window - 1)
-        frontier = [path]
+    def _has_equivalent(self, node, group, key):
+        # A ready alternate on the same tier leaves both coverage modes intact.
+        groups = node.device_groups if key.tier == "hbm" else node.host_groups
+        replicas = groups.get(group)
+        return (
+            replicas is not None
+            and len(replicas) > 1
+            and any(
+                other != key
+                and other not in self._nominated
+                and (alternate := self.occupancy.slots.get(other)) is not None
+                and self.occupancy._reclaimable_slot(alternate)
+                for other in replicas.values()
+            )
+        )
+
+    def _has_pinned_slot(self, node):
+        slots = self.occupancy.slots
+        reclaimable = self.occupancy._reclaimable_slot
+        return any(
+            (slot := slots.get(key)) is not None and not reclaimable(slot)
+            for groups in (node.device_groups, node.host_groups)
+            for replicas in groups.values()
+            for key in replicas.values()
+        )
+
+    def _swa_runs_at(self, node):
+        runs = []
+        for size, groups in self._swa_by_window:
+            run = 0
+            ancestor = node
+            while run < min(size, node.depth) and all(self._has(ancestor, group, True) for group in groups):
+                run += 1
+                ancestor = ancestor.parent
+            runs.append(run)
+        return runs
+
+    def _advance_swa_runs(self, node, runs):
+        return tuple(
+            min(size, run + 1) if all(self._has(node, group, True) for group in groups) else 0
+            for run, (size, groups) in zip(runs, self._swa_by_window, strict=True)
+        )
+
+    def _has_swa_window(self, depth, runs):
+        return all(run >= min(depth, size) for run, (size, _) in zip(runs, self._swa_by_window, strict=True))
+
+    def _window_dependency(self, node, window):
+        runs = self._swa_runs_at(node)
+        return (
+            self._has_swa_window(node.depth, runs)
+            or self._offspine_hit_depth(node, None, runs, node.depth + window - 1) != inf
+        )
+
+    def _offspine_hit_depth(self, node, spine_next, base_runs, max_limit):
+        best = max_limit + 1
+        frontier = [(child, base_runs) for child in node.children.values() if child is not spine_next]
         while frontier:
-            chain = frontier.pop()
-            if all(self._has(node, group, True) for group, size in self.swa.items() for node in chain[-size:]):
-                return True
-            if len(chain) >= limit:
+            child, runs = frontier.pop()
+            if child.depth >= best:
                 continue
-            for child in chain[-1].children.values():
-                groups = (*child.device_groups.values(), *child.host_groups.values())
-                if any(
-                    (slot := self.occupancy.slots.get(key)) is not None
-                    and (slot.ref_cnt or slot.owner_programs or slot.protected or slot.dma_pins or slot.cow_pending)
-                    for replicas in groups
-                    for key in replicas.values()
-                ):
-                    return True
-                if all(self._has(child, group, True) for group in self.full):
-                    frontier.append([*chain, child])
-        return False
+            if self._has_pinned_slot(child):
+                best = child.depth
+            elif self._has_full(child):
+                child_runs = self._advance_swa_runs(child, runs)
+                if self._has_swa_window(child.depth, child_runs):
+                    best = child.depth
+                elif child.depth + 1 < best:
+                    frontier.extend((descendant, child_runs) for descendant in child.children.values())
+        return best if best <= max_limit else inf

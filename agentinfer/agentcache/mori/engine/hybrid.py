@@ -78,7 +78,7 @@ def validate_hybrid_kv_layout(vllm_config: VllmConfig, kv_cache_config: KVCacheC
                 vllm_config.max_in_flight_tokens, vllm_config.model_config.max_model_len
             )
             swa.append(admission)
-            swa_hits.append(cdiv(spec.sliding_window - 1, size))
+            swa_hits.append(max(1, cdiv(spec.sliding_window - 1, size)))
             swa_steady.append(min(admission, cdiv(spec.sliding_window - 1 + spec.extra_retained_tokens, size) + 1))
         else:
             if spec.mamba_cache_mode != "align" or spec.num_speculative_blocks:

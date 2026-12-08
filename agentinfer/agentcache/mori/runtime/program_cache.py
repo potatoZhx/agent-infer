@@ -182,12 +182,11 @@ class HybridProgramCache:
 
     def admission_rank(self, ref):
         tree = self.scheduler.hybrid_tree
-        cache = self.scheduler.kv_cache_manager
-        cuts = [
-            tree.compare_native(request, cache.coordinator)
+        cuts = (
+            tree.lookup(request.block_hashes, request.num_tokens - 1)
             for request in self._pending(ref)
             if not request.skip_reading_prefix_cache
-        ]
+        )
         cut = max(cuts, key=lambda cut: (cut.hbm, cut.mixed, -cut.mixed_host_blocks), default=None)
         if cut is not None and cut.divergent:
             self.scheduler.hybrid_counters["divergent_state_quotes"] += 1

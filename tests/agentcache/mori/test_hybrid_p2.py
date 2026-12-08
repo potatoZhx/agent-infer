@@ -8,8 +8,10 @@ from collections import Counter, deque
 from concurrent.futures import Future
 from contextlib import nullcontext
 from copy import copy
+from dataclasses import replace
 from pathlib import Path
 from subprocess import run
+from time import perf_counter
 from types import SimpleNamespace
 
 import pytest
@@ -1550,5 +1552,329 @@ def test_cancelled_sampling_attempt_rejects_late_child_without_recording_it(monk
         assert group.seen == {first.request_id}
         assert not hasattr(late, "_mori_program_ref")
         assert not group.waiting and set(scheduler.requests) == {first.request_id}
+    finally:
+        scheduler.shutdown()
+
+
+def brute_swa_dependency(tree, path, window):
+    """Reference the window directly at every reachable endpoint."""
+    if window <= 0:
+        return False
+    limit = len(path) + window - 1
+    frontier = [path]
+    while frontier:
+        chain = frontier.pop()
+        if all(tree._has(node, group, True) for group, size in tree.swa.items() for node in chain[-size:]):
+            return True
+        if len(chain) == limit:
+            continue
+        for child in chain[-1].children.values():
+            if any(
+                (slot := tree.occupancy.slots.get(key)) is not None
+                and (slot.ref_cnt or slot.owner_programs or slot.protected or slot.dma_pins or slot.cow_pending)
+                for groups in (child.device_groups, child.host_groups)
+                for replicas in groups.values()
+                for key in replicas.values()
+            ):
+                return True
+            if all(tree._has(child, group, True) for group in tree.full):
+                frontier.append([*chain, child])
+    return False
+
+
+def striped_gemma_prefix(scheduler, pages):
+    pool = scheduler.kv_cache_manager.block_pool
+    size = scheduler.block_size
+    request = _request("long", range(1, pages + 1), pages * size + 1)
+    full = publish(pool, request, {0: range(pages)}, size)
+    striped_pages = tuple(i for i in range(pages) if i % 16)
+    publish(pool, request, dict.fromkeys(range(1, 6), striped_pages), size)
+    return request, full
+
+
+def expected_striped_nominations(tree, request, window):
+    path = [tree.pages[key] for key in request.block_hashes]
+    expected = set(path[-1].device_groups[0].values())
+    for i, node in enumerate(path):
+        if node.device_groups.get(1) and not brute_swa_dependency(tree, path[max(0, i + 1 - window) : i + 1], window):
+            for group in tree.swa:
+                expected.update(node.device_groups[group].values())
+    return expected
+
+
+def test_long_gemma_prefix_ranking_and_nomination_are_fast_and_exact(monkeypatch, record_property):
+    pages, window, size = 4250, 64, 16
+    scheduler = scheduler_for(gpu_blocks=pages * 7 + 1, swa_window_blocks=window, model_blocks=pages + 1)
+    try:
+        tree = scheduler.hybrid_tree
+        cache = scheduler.program_admission.cache
+        pool = scheduler.kv_cache_manager.block_pool
+        tokens = pages * size + 1
+        request, full = striped_gemma_prefix(scheduler, pages)
+        swa_groups = range(1, 6)
+        fork_at = pages // 2
+        fork = _request("fork", (*range(1, fork_at + 1), 100_000, 100_001), (fork_at + 2) * size + 1)
+        fork_tail = publish(pool, fork, {0: (fork_at, fork_at + 1)}, size)[0, fork_at + 1]
+        tree.register_path(fork.block_hashes)
+        pinned = [fork_tail, full[0, pages - 8]]
+        pool.touch(pinned)
+
+        cold = _request("cold", range(200_000, 200_000 + pages), tokens)
+        parked = {ProgramRef(f"parked-{i}", 0): _request(f"parked-{i}", range(1, pages + 1), tokens) for i in range(20)}
+        monkeypatch.setattr(cache, "pending_requests", lambda ref, **_: (parked[ref],))
+
+        started = perf_counter()
+        cut = tree.observe_native(request, 0)
+        assert (cut.hbm, cut.mixed, cut.full_hbm) == (0, 0, pages * size)
+        assert tree.shadow_cut_mismatches == 0
+        observed_nominations = tree._nominated.copy()
+
+        def unexpected_native_comparison(*_):
+            pytest.fail("admission rank must use the shadow cut without comparing or nominating")
+
+        monkeypatch.setattr(tree, "compare_native", unexpected_native_comparison)
+        with monkeypatch.context() as cold_probe:
+            cold_probe.setattr(tree, "register_path", lambda _: pytest.fail("a cold lookup must not register a path"))
+            for _ in range(100):
+                assert tree.lookup(cold.block_hashes, tokens - 1).mixed == 0
+        for ref in parked:
+            assert cache.admission_rank(ref) == (0, 0, 0)
+        assert tree._nominated == observed_nominations
+        elapsed = perf_counter() - started
+
+        assert observed_nominations == expected_striped_nominations(tree, request, window)
+
+        started = perf_counter()
+        full_hole = pages - 48
+        pool.evict_blocks({full[0, full_hole].block_id})
+        publish(pool, request, {0: (full_hole,)}, size)
+        publish(pool, request, dict.fromkeys(swa_groups, (pages - 10,)), size)
+        assert tree.lookup(request.block_hashes, tokens - 1, nominate=True).mixed == 0
+        elapsed += perf_counter() - started
+        record_property("gemma_shadow_hot_path_seconds", round(elapsed, 6))
+        assert elapsed < 0.5, f"4,250-page shadow workload took {elapsed:.3f}s"
+        pool.free_blocks(pinned)
+    finally:
+        scheduler.shutdown()
+
+
+def test_pinning_only_ready_full_replica_revalidates_nomination_at_same_node():
+    scheduler = scheduler_for()
+    try:
+        pool = scheduler.kv_cache_manager.block_pool
+        tree = scheduler.hybrid_tree
+        occupancy = scheduler.hybrid_occupancy
+        request = _request("replicas", (1, 2, 3), 49)
+        nodes = tree.register_path(request.block_hashes)
+        first = publish(pool, request, {0: range(3)}, 16)[0, 1]
+        alternate = publish(pool, request, {0: (1,)}, 16)[0, 1]
+        key = occupancy.key_for(pool, first.block_id)
+        assert tree.nominate(nodes[1], 0, key)
+
+        pool.touch([alternate])
+        assert alternate.ref_cnt == 1 and first.ref_cnt == 0
+        assert key not in tree._nominated
+        assert nodes[1] not in tree._node_nominations
+        pool.free_blocks([alternate])
+    finally:
+        scheduler.shutdown()
+
+
+def test_long_gemma_adoption_clears_all_stale_nominations(record_property):
+    pages, window = 4250, 64
+    scheduler = scheduler_for(gpu_blocks=pages * 7 + 1, swa_window_blocks=window, model_blocks=pages + 1)
+    try:
+        tree = scheduler.hybrid_tree
+        cache = scheduler.kv_cache_manager
+        pool, size = cache.block_pool, scheduler.block_size
+        request, _ = striped_gemma_prefix(scheduler, pages)
+        assert tree.observe_native(request, 0).mixed == 0
+        assert len(tree._nominated) > 10_000
+
+        window_holes = tuple(i for i in range(pages - window, pages) if i % 16 == 0)
+        publish(pool, request, dict.fromkeys(range(1, 6), window_holes), size)
+        hits, tokens, _ = cache.coordinator.find_longest_cache_hit(request.block_hashes, request.num_tokens - 1)
+        assert tokens == pages * size
+        assert len(hits[0]) == pages
+        blocks = [block for group in hits for block in group if not block.is_null]
+        assert len(blocks) == pages + 5 * window
+        assert tree._nominated
+
+        started = perf_counter()
+        pool.touch(blocks)
+        elapsed = perf_counter() - started
+
+        record_property("gemma_hot_return_adoption_seconds", round(elapsed, 6))
+        assert elapsed < 0.5, f"4,250-page hot return took {elapsed:.3f}s"
+        assert not tree._nominated and not tree._node_nominations and not tree._nominations_by_scope
+        pool.free_blocks(blocks)
+    finally:
+        scheduler.shutdown()
+
+
+def test_long_gemma_dense_forks_nominate_in_one_sweep(record_property):
+    pages, window = 4250, 64
+    scheduler = scheduler_for(gpu_blocks=pages * 7 + 1, swa_window_blocks=window, model_blocks=pages + 1)
+    try:
+        tree = scheduler.hybrid_tree
+        pool, size = scheduler.kv_cache_manager.block_pool, scheduler.block_size
+        request, _ = striped_gemma_prefix(scheduler, pages)
+        tree.register_path(request.block_hashes)
+        pinned = []
+        for i in range(16, pages - 2, 16):
+            hashes = (*range(1, i + 1), 100_000 + 2 * i, 100_001 + 2 * i)
+            fork = _request(f"fork-{i}", hashes, len(hashes) * size + 1)
+            tail = publish(pool, fork, {0: (i, i + 1)}, size)[0, i + 1]
+            tree.register_path(fork.block_hashes)
+            if i % 48 == 0:
+                pinned.append(tail)
+        pool.touch(pinned)
+
+        started = perf_counter()
+        cut = tree.observe_native(request, 0)
+        elapsed = perf_counter() - started
+
+        record_property("gemma_dense_fork_nomination_seconds", round(elapsed, 6))
+        assert elapsed < 0.5, f"4,250-page forked nomination took {elapsed:.3f}s"
+        assert (cut.hbm, cut.mixed, cut.full_hbm) == (0, 0, pages * size)
+        assert tree._nominated == expected_striped_nominations(tree, request, window)
+        pool.free_blocks(pinned)
+    finally:
+        scheduler.shutdown()
+
+
+def test_admission_rank_leaves_published_child_detached_and_parent_nominated(monkeypatch):
+    scheduler = scheduler_for()
+    try:
+        tree = scheduler.hybrid_tree
+        cache = scheduler.program_admission.cache
+        pool = scheduler.kv_cache_manager.block_pool
+        request = _request("parked", (1, 2), 33)
+        (parent,) = tree.register_path(request.block_hashes[:1])
+        block = publish(pool, request, {0: (0,)}, 16)[0, 0]
+        key = scheduler.hybrid_occupancy.key_for(pool, block.block_id)
+        assert tree.nominate(parent, 0, key)
+        publish(pool, request, {0: (1,)}, 16)
+        child = tree.pages[request.block_hashes[1]]
+        assert child.parent is None
+        monkeypatch.setattr(cache, "pending_requests", lambda *_args, **_kwargs: (request,))
+
+        assert cache.admission_rank(ProgramRef("parked", 0)) == (0, 0, 0)
+        assert parent.full_ok and not parent.children and child.parent is None and not child.full_ok
+        assert tree._nominated == {key}
+    finally:
+        scheduler.shutdown()
+
+
+def test_qwen_nomination_preserves_full_trunk_before_dram_checkpoint_behind_hole():
+    scheduler = scheduler_for("qwen")
+    try:
+        tree = scheduler.hybrid_tree
+        occupancy = scheduler.hybrid_occupancy
+        gpu, cpu = scheduler.kv_cache_manager.block_pool, scheduler.hybrid_offload.cpu_block_pool
+        size = scheduler.block_size
+        request = _request("seam", (1, 2, 3, 4), 4 * size + 1)
+        trunk_block = publish(gpu, request, {0: (0, 1)}, size)[0, 1]
+        publish(cpu, request, dict.fromkeys(range(4), (3,)), size)
+        assert request.block_hashes[2] not in tree.pages
+
+        cut = tree.lookup(request.block_hashes, request.num_tokens - 1, nominate=True)
+        trunk, gap, tail = [tree.pages[key] for key in request.block_hashes[1:]]
+        assert cut.mixed == 0 and cut.full_hbm == 2 * size
+        assert trunk.full_ok and not gap.full_ok and not tail.full_ok
+        assert tail.parent is gap and gap.parent is trunk
+        assert occupancy.key_for(gpu, trunk_block.block_id) not in tree._nominated
+
+        repaired = publish(cpu, request, {0: (2,)}, size)[0, 2]
+        assert gap.full_ok and tail.full_ok
+        assert tree.lookup(request.block_hashes, request.num_tokens - 1).mixed == 4 * size
+        cpu.evict_blocks({repaired.block_id})
+        assert not gap.full_ok and not tail.full_ok
+        assert tree.lookup(request.block_hashes, request.num_tokens - 1).mixed == 0
+    finally:
+        scheduler.shutdown()
+
+
+def test_single_token_swa_window_requires_a_cached_block_like_native(monkeypatch):
+    config, kv = native_configs("gemma")
+    group = kv.kv_cache_groups[1]
+    kv.kv_cache_groups[1] = replace(group, kv_cache_spec=replace(group.kv_cache_spec, sliding_window=1))
+    scheduler = MoriHybridAsyncSchedulerBridge(config, kv, SimpleNamespace(accept_tokens=lambda *_: True), 16)
+    try:
+        tree = scheduler.hybrid_tree
+        cache = scheduler.kv_cache_manager
+        program_cache = scheduler.program_admission.cache
+        cold = _request("cold", (1, 2), 33)
+        hot = _request("hot", (3, 4), 33)
+        for request in (cold, hot):
+            publish(cache.block_pool, request, dict.fromkeys((0, 2, 3, 4, 5), (0, 1)), 16)
+        publish(cache.block_pool, hot, {1: (1,)}, 16)
+
+        cold_ref, hot_ref = ProgramRef("cold", 0), ProgramRef("hot", 0)
+        pending = {cold_ref: (cold,), hot_ref: (hot,)}
+        monkeypatch.setattr(program_cache, "pending_requests", lambda ref, **_: pending[ref])
+
+        for request, expected in ((cold, 0), (hot, 32)):
+            _, native, _ = cache.coordinator.find_longest_cache_hit(request.block_hashes, 32)
+            cut = tree.compare_native(request, cache.coordinator)
+            assert native == cut.hbm == cut.mixed == expected
+        assert tree.swa[1] == scheduler.kv_layout.swa_hit_blocks[0] == 1
+        assert tree.shadow_cut_mismatches == 0
+        assert program_cache.admission_rank(hot_ref) == (-32, -32, 0)
+        assert program_cache.admission_rank(cold_ref) == (0, 0, 0)
+
+        publish(cache.block_pool, cold, {1: (1,)}, 16)
+        _, native, _ = cache.coordinator.find_longest_cache_hit(cold.block_hashes, 32)
+        cut = tree.compare_native(cold, cache.coordinator)
+        assert native == cut.hbm == cut.mixed == 32
+        assert tree.shadow_cut_mismatches == 0
+    finally:
+        scheduler.shutdown()
+
+
+def test_attaching_full_child_with_incomplete_swa_preserves_parent_nomination():
+    scheduler = scheduler_for(swa_window_blocks=3)
+    try:
+        tree = scheduler.hybrid_tree
+        pool = scheduler.kv_cache_manager.block_pool
+        request = _request("incomplete-child", (1, 2), 33)
+        (parent,) = tree.register_path(request.block_hashes[:1])
+        block = publish(pool, request, {0: (0,), 1: (0,)}, 16)[1, 0]
+        key = scheduler.hybrid_occupancy.key_for(pool, block.block_id)
+        assert tree.nominate(parent, 1, key)
+        publish(pool, request, {0: (1,)}, 16)
+        child = tree.pages[request.block_hashes[1]]
+        assert child.parent is None
+
+        assert tree.lookup(request.block_hashes, request.num_tokens - 1, touch=True).mixed == 0
+        assert child.parent is parent and child.depth == 2 and child.full_ok
+        assert tree._nominated == {key}
+    finally:
+        scheduler.shutdown()
+
+
+def test_publishing_pinned_full_duplicate_clears_ancestor_swa_nominations():
+    scheduler = scheduler_for()
+    try:
+        tree = scheduler.hybrid_tree
+        pool = scheduler.kv_cache_manager.block_pool
+        occupancy = scheduler.hybrid_occupancy
+        request = _request("pinned-duplicate", (1, 2, 3, 4), 65)
+        nodes = tree.register_path(request.block_hashes)
+        publish(pool, request, {0: range(4)}, 16)
+        window = publish(pool, request, dict.fromkeys(range(1, 6), (2,)), 16)
+        keys = {occupancy.key_for(pool, block.block_id) for block in window.values()}
+        assert tree.lookup(request.block_hashes, 64, nominate=True).mixed == 0
+        assert keys <= tree._nominated
+        assert nodes[3].parent is nodes[2] and len(nodes[3].device_groups[0]) == 1
+
+        duplicate = pool.get_new_blocks(1)[0]
+        assert duplicate.ref_cnt == 1
+        pool._insert_block_hash(make_block_hash_with_group_id(request.block_hashes[3], 0), duplicate, 64)
+        assert len(nodes[3].device_groups[0]) == 2
+        assert all(block.ref_cnt == 0 for block in window.values())
+        assert not keys & tree._nominated
+        assert nodes[2] not in tree._node_nominations
+        pool.free_blocks([duplicate])
     finally:
         scheduler.shutdown()
