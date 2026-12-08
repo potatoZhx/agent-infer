@@ -181,7 +181,11 @@ def cpu_forward(batch):
         request = batch.scheduler.requests[rid]
         request.num_computed_tokens += tokens
         request.is_prefill_chunk = request.num_computed_tokens < request.num_tokens
-    return SimpleNamespace(num_scheduled_tokens=batch.tokens, preempted_req_ids=set())
+    return SimpleNamespace(
+        num_scheduled_tokens=batch.tokens,
+        preempted_req_ids=set(),
+        has_sync_kv_loads=batch.has_sync_kv_loads,
+    )
 
 
 @pytest.fixture
@@ -1330,8 +1334,164 @@ def test_v9_release_calendar_uses_integral_page_boundary_for_fractional_median(c
     ledger = _V8Commitments(owner, [], [running], [])
     offer, reason = owner._v8_offer(waiter, ledger, 128, bypass=True)
     assert offer is not None and reason is None
-    (event,) = v9._calendar(ledger, offer, [(0.01, "resident")], room=10, needed=3)
+    (event,) = v9._calendar(ledger, offer, [(0.01, "resident")], needed=3)
     assert event.children == {"resident"}
     assert event.unused_reserve == ledger.outstanding["resident"]
     assert not event.garbage
     assert event.fresh[0].supply
+
+
+def test_v91_quote_is_read_only_and_prices_native_writeback(cpu_worker):
+    owner = make_owner(MoriSyncSchedulerBridge, 64, version="v9")
+    tree = owner.tree_cache
+    install_cpu_writeback(tree)
+    ref = add_acting_program(tree, "live", since=0.1, hold_s=0)
+    blocks = insert_v8(tree, (1, 2, 3), ref)
+    tree.v8.begin(0.2, set())
+    policy = tree.v8.v9
+    offer = SimpleNamespace(protection=V8Protection(protect_hot=False))
+    revision = tree.v8.revision
+    quote = policy._native_quote(offer, 2)
+    assert quote.stores == [blocks[2].block_id, blocks[1].block_id]
+    assert not quote.cold
+    for _ in range(100):
+        assert policy._native_quote(offer, 2) == quote
+        assert tree.v8.revision == revision
+        assert all(block.ref_cnt == 0 for block in blocks)
+        assert not tree.host.by_id
+        assert not tree.has_inflight_stores()
+    assert quote.actions[0].cost() == pytest.approx(
+        quote.actions[0].price.write + quote.actions[0].price.cost("backed")
+    )
+    assert quote.actions[0].cost(0.015, ack=True) < quote.actions[0].cost(0.015)
+
+
+def test_v91_cold_reclaim_never_strands_pending_backing(cpu_worker):
+    from agentinfer.agentcache.mori.hiradix import _EvictionPlan
+
+    owner = make_owner(MoriSyncSchedulerBridge, 16, version="v9", host_pages=1)
+    tree = owner.tree_cache
+    install_cpu_writeback(tree)
+    ref = add_acting_program(tree, "live", since=0.1, hold_s=0)
+    parent, child = insert_v8(tree, (1, 2), ref)
+    context = V8Protection(protect_hot=False)
+    orphan = _EvictionPlan(discard=[parent.block_id], stores=[child.block_id], cold={parent.block_id})
+    assert tree.stage_v8(2, context, plan=orphan) is None
+    assert parent.block_id in tree.device.by_id and child.block_id in tree.device.by_id
+    tree.v8.begin(0.2, set())
+    assert tree.plan_v8(2, context) is None
+    tree.v8.v9.physical.page_bytes = 1 << 30
+    tree.v8.begin(0.3, set())
+    plan = tree.plan_v8(2, context)
+    assert plan.cold == {parent.block_id, child.block_id}
+    assert tree.stage_v8(2, context, plan=plan) == ()
+
+
+def test_v91_free_admission_packs_waiters_and_prefers_full_prefill(cpu_worker):
+    owner = make_owner(MoriSyncSchedulerBridge, 512, budget=4096, version="v9")
+    for name, tokens in (("long", 2305), ("short", 65), ("middle", 129)):
+        add_request(owner, _request(name, (), tokens))
+    output = owner.schedule()
+    assert output.num_scheduled_tokens == {"short": 65, "middle": 129, "long": 2305}
+    assert list(output.num_scheduled_tokens) == ["short", "middle", "long"]
+
+
+def test_v91_chunk_fit_is_checked_after_the_full_offer_fails(cpu_worker, monkeypatch):
+    owner = make_owner(MoriSyncSchedulerBridge, 512, budget=4096, version="v9")
+    fit = owner._v8_fit
+
+    def fit_chunk(offer, *args, **kwargs):
+        if offer.tokens > 2048:
+            return "physical_commitment", 1, 0
+        return fit(offer, *args, **kwargs)
+
+    monkeypatch.setattr(owner, "_v8_fit", fit_chunk)
+    add_request(owner, _request("chunk", (), 4096))
+    assert owner.schedule().num_scheduled_tokens == {"chunk": 2048}
+
+
+def test_v91_non_retiring_store_delays_exhaustion_without_blocking_other_work(cpu_worker, monkeypatch):
+    owner = make_owner(MoriSyncSchedulerBridge, 64, version="v9")
+    tree = owner.tree_cache
+    controller = install_cpu_writeback(tree)
+    controller._in_flight_store_gpu_blocks.add(63)
+    assert tree.has_inflight_stores()
+    assert not tree.v8_transfers_pending()
+    assert not tree.evictions_pending()
+    add_request(owner, _request("independent", (), 17))
+    assert owner.schedule().num_scheduled_tokens == {"independent": 17}
+
+    rejected = _request("rejected", (), 33)
+    add_request(owner, rejected)
+    ledger = _V8Commitments(owner, [], [], [])
+    selected = SimpleNamespace(remaining=lambda budget: budget)
+    monkeypatch.setattr(owner, "_v8_fit", lambda *args, **kwargs: ("reclaim_unavailable", 1, 0))
+    owner._v8_retry_reclaim(selected, [rejected], ledger, PrefillBatch())
+    assert "rejected" not in owner.failed_decodes
+    controller._in_flight_store_gpu_blocks.clear()
+    owner._v8_retry_reclaim(selected, [rejected], ledger, PrefillBatch())
+    assert "rejected" in owner.failed_decodes
+
+
+def test_v91_pressure_permission_requires_a_positive_full_drain_contrast(cpu_worker, monkeypatch):
+    owner = make_owner(MoriSyncSchedulerBridge, 64, version="v9")
+    tree = owner.tree_cache
+    policy = tree.v8.v9
+    request = _request("waiter", (), 129, max_tokens=16)
+    resident = _request("resident", (), 129, max_tokens=16)
+    resident.num_computed_tokens = 129
+    resident.status = RequestStatus.RUNNING
+    ledger = SimpleNamespace(requests={"resident": resident}, outstanding={"resident": 1})
+    offer = SimpleNamespace(
+        request=request,
+        demand=10,
+        repins=0,
+        issue=9,
+        tokens=129,
+        host_pages=0,
+        watermark=0,
+        protection=V8Protection(match=([], [])),
+    )
+    expected = policy._expected(offer, [(0.015, "resident", 16, 1)], 8)
+    assert expected == (1, 10, 0, 3)
+    monkeypatch.setattr(policy, "_calendar", lambda *_, **__: ())
+    costly = SimpleNamespace(actions=[SimpleNamespace(cost=lambda: 1.0)])
+    cheap = SimpleNamespace(actions=[SimpleNamespace(cost=lambda: 0.0)])
+    assert policy._compare(offer, ledger, [(0.015, "resident", 16, 1)], expected, 60, costly, lambda: False)[0] is None
+    assert policy._compare(offer, ledger, [(0.015, "resident", 16, 1)], expected, 60, cheap, lambda: False)[0] > 0
+    assert policy._compare(offer, ledger, [(0.015, "resident", 16, 1)], expected, 60, cheap, lambda: True)[0] is None
+
+
+def test_v91_crowding_charges_only_incremental_excess_from_other_acting_holders(cpu_worker):
+    owner = make_owner(MoriSyncSchedulerBridge, 64, version="v9")
+    tree = owner.tree_cache
+    ref = add_acting_program(tree, "acting", since=0.1, hold_s=0)
+    insert_v8(tree, (1, 2, 3), ref)
+    policy = tree.v8.v9
+    policy.boundaries[ref] = (key(3), 3, 0.1)
+    tree.v8.begin(0.2, set())
+    request = _request("waiter", (), 17)
+    offer = SimpleNamespace(request=request)
+    assert policy._crowding(offer, 4, 1, 1.0, 0.0, lambda: False, set()) == 0
+    assert policy._crowding(offer, 1, 1, 1.0, 0.0, lambda: False, set()) > 0
+    request._mori_program_ref = ref
+    assert policy._crowding(offer, 1, 1, 1.0, 0.0, lambda: False, set()) == 0
+
+
+def test_v91_non_retiring_store_defers_resident_exhaustion(cpu_worker, monkeypatch):
+    owner = make_owner(MoriSyncSchedulerBridge, 64, version="v9")
+    tree = owner.tree_cache
+    resident = _request("resident", (), 17, max_tokens=16)
+    add_request(owner, resident)
+    assert owner.schedule().num_scheduled_tokens == {"resident": 17}
+    resident.append_output_token_ids(1)
+    controller = install_cpu_writeback(tree)
+    controller._in_flight_store_gpu_blocks.add(63)
+    monkeypatch.setattr(owner.kv_cache_manager, "v8_count", lambda *args: 64)
+    monkeypatch.setattr(tree, "plan_v8", lambda *args: None)
+    selected = SimpleNamespace(tokens={})
+    owner._v8_exhausted_resident([], [resident], selected)
+    assert "resident" not in owner.failed_decodes
+    controller._in_flight_store_gpu_blocks.clear()
+    owner._v8_exhausted_resident([], [resident], selected)
+    assert "resident" in owner.failed_decodes

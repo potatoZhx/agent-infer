@@ -4,16 +4,21 @@
 import pytest
 
 from agentinfer.scheduling.clean_joint.v9 import (
+    CleanJointV9State,
     Closure,
     Holder,
+    PhysicalSeconds,
     ProtectionWaste,
     Release,
     Survival,
+    Turnover,
     Victim,
     best_action,
+    best_residual,
     cover_loss,
     cover_options,
     release_calendar,
+    service_seconds,
     stratum,
 )
 from tests.helpers.marks import test_marks
@@ -62,7 +67,7 @@ def test_release_credit_is_cumulative_once_and_native_completions_are_priced():
     assert cover_loss(finish.fresh, (), 1) == pytest.approx(5.0)
 
 
-def test_conditional_km_and_continuous_lomax_tail_do_not_hard_expire():
+def test_competing_risks_have_a_continuous_tail_and_masked_release_cure():
     fit = Survival.fit([(1.0, "return"), (3.0, "return"), (5.0, "terminal"), (8.0, "censor")])
     assert fit.at(1.0) == pytest.approx(0.75)
     assert fit.returns_within(1.0, 2.0) == pytest.approx(1 / 3)
@@ -71,7 +76,12 @@ def test_conditional_km_and_continuous_lomax_tail_do_not_hard_expire():
     ages = [0, 1, 3, 5, 8, 30, 100, 828.54]
     assert [fit.at(age) for age in ages] == sorted((fit.at(age) for age in ages), reverse=True)
     exhausted = Survival.fit([(5.0, "return")])
-    assert 0 < exhausted.returns_within(5.0, 1) < 1
+    assert exhausted.returns_within(5.0, 1) == 0
+    assert fit.returns_within(1.5, 0.015) > 0
+    assert fit.cure > 0
+    competing = Survival.fit([(1.0, "return"), (2.0, "terminal"), (3.0, "return")])
+    assert competing.at(2.0) == pytest.approx(1 / 3)
+    assert competing.returns_within(1.0, 2.0) == pytest.approx(0.5)
     assert [stratum(turns, 0.75)[0] for turns in range(1, 6)] == [0, 1, 1, 2, 2]
 
 
@@ -123,3 +133,101 @@ def test_disjoint_native_cover_never_scans_slot_sets_in_comparator():
         quotes.append(Closure(unit.victims, slots))
         slots.readable = False
     assert best_action(quotes, 10_001, ((1.0, 3, (quotes[0],)),), disjoint=True)[1] == (quotes[1],)
+
+
+def test_cover_finds_pair_cheaper_than_density_prefix():
+    units = (closure(range(4), 4), closure(range(4, 7), 3.1), closure(range(7, 10), 3.1))
+    options = cover_options(units, 6, lambda unit: unit.cost(0, False), disjoint=True)
+    assert min(sum(unit.cost(0, False) for unit in option) for option in options) == pytest.approx(6.2)
+
+
+def test_residual_uses_survival_discounted_full_horizon_loss():
+    fit = Survival()
+    expensive = Victim(("hbm", 1), (("owner", 0.0, fit, 1.0, 2.0, 100.0),))
+    cheap = Victim(("hbm", 2), (("owner", 0.0, fit, 1.0, 3.0, 0.1),))
+    units = (Closure((expensive,), frozenset({1})), Closure((cheap,), frozenset({2})))
+    assert best_residual(units, 1, 0.05, disjoint=True) == (units[1],)
+    expected = 2.0 * (1 - fit.returns_within(0.0, 0.05)) * fit.returns_within(0.05, 99.95)
+    assert expensive.delayed_cost(0.05) == pytest.approx(expected)
+    assert expected <= expensive.cost(0.0, False)
+
+
+def test_continuation_observes_next_structural_prefix_only():
+    state = CleanJointV9State()
+    assert state.observe_prefix("program", (b"a",)) == 0
+    assert not state.global_continuation
+    assert state.p_cont("program") == pytest.approx(0.85)
+    state.prefixes["program"] = (b"a", b"ab")
+    assert state.observe_prefix("program", (b"a", b"ac", b"acd")) == 1
+    assert state.p_cont("program") == pytest.approx((2 * ((1.7 + 0.5) / 3) + 0.5) / 3)
+    for _ in range(260):
+        state.observe_prefix("program", ())
+    assert len(state.global_continuation) == 256
+    assert state.global_sum == 0
+    assert state.p_cont("program") == 0.15
+
+
+def test_calibration_is_attributable_and_recompute_telescopes():
+    model = PhysicalSeconds(page_bytes=1_000_000)
+    model.observe_step(0.2, False, 16384, 0, False, 0.01)
+    model.observe_step(0.2, True, 16384, 0, True, 0.01)
+    assert model.t_dec_step == 0.009
+    assert model.s_pf == 10.0
+    model.observe_step(0.019, True, 0, 1, False, 0.0)
+    assert model.t_dec_step == pytest.approx(0.010)
+    model.observe_step(0.210, True, 4096, 1, False, 0.010)
+    assert model.s_pf == pytest.approx(11.0)
+    model.observe_dma("h2d", 10_000_000, 0.2)
+    model.observe_dma("d2h", 10_000_000, 0.0)
+    assert model.bw_h2d == pytest.approx(27.5e9)
+    assert model.bw_d2h == 25e9
+    assert model.transfer(2, 16, "h2d") == pytest.approx(2e6 / 27.5e9)
+    assert model.recompute(500, 15, 16) == pytest.approx(
+        sum(model.recompute(depth, 1, 16) for depth in range(486, 501))
+    )
+
+
+def test_turnover_horizons_use_busy_time_and_structural_flux():
+    model = Turnover()
+    fit = Survival()
+    assert model.horizons(1000, 3000, fit) == (10.0, 120.0)
+    model.pending_context, model.pending_new = 2000, 4000
+    model.observe(5.0, 500)
+    hbm, active = model.horizons(1000, 3000, fit)
+    assert 2.0 <= hbm < 10.0
+    assert active == 30.0
+    model.observe(60, 0)
+    assert model.context == model.new == 0
+    assert model.running == 0
+    assert model.busy == 60
+
+
+def test_full_prefill_is_conserved_across_chunk_sizes():
+    model = PhysicalSeconds()
+    full = service_seconds(8192, 4096, 4096, cost=model.prefill, beta_kv=1e-6)
+    chunked = service_seconds(8192, 4096, 2048, cost=model.prefill, beta_kv=1e-6)
+    assert chunked - full == pytest.approx(0.004 + 4096e-6)
+
+
+def test_protection_conserves_intervals_on_mutated_tail_and_midpoint_removal():
+    ledger = ProtectionWaste()
+    hashes = tuple(range(500))
+    ledger.protect(Holder("hbm", "tail", 499, 500, 1.0, hashes=hashes))
+    ledger.arrive("tail")
+    ledger.consume("tail", None, 3.0, hashes=(*hashes[:-1], "mutation"), hbm=499)
+    result = ledger.accounting(3.0, 16)
+    assert result["redeemed"] == 499 * 2 * 16
+    assert result["diverged_lcp"] == 2 * 16
+    assert result["total"] == 500 * 2 * 16
+    assert not ledger._by_boundary
+
+    ledger.protect(Holder("dram", "middle", 499, 500, 3.0, hashes=hashes))
+    ledger.remove(400, "dram", 4.0)
+    ledger.arrive("middle")
+    ledger.remove(399, "dram", 5.0)
+    ledger.consume("middle", None, 6.0, hashes=hashes, dram=399)
+    result = ledger.accounting(6.0, 16)
+    assert result["expired_before_return"] == 100 * 16
+    assert result["shrunk_while_queued"] == 2 * 16
+    assert result["redeemed"] == (499 * 2 + 399 * 3) * 16
+    assert result["total"] == (500 * 2 + 100 + 2 + 399 * 3) * 16

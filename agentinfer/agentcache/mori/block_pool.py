@@ -214,10 +214,10 @@ class MoriBlockPool(BlockPool):
         for pool, blocks in other_pools.items():
             pool.free_blocks(blocks)
 
-    def evict_blocks(self, block_ids: set[int]) -> None:
+    def evict_blocks(self, block_ids: set[int], *, order: Iterable[int] | None = None) -> None:
         super().evict_blocks(block_ids)
         if (index := self._tier_index) is not None:
-            for block_id in block_ids:
+            for block_id in block_ids if order is None else order:
                 if self.blocks[block_id].block_hash is None:
                     index.on_block_removed(block_id)
 

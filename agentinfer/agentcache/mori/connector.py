@@ -107,6 +107,9 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
     _prepared_layer_load: _PreparedLayerLoad | None = None
     _worker_settings: ExitStack | None = None
     _policy_copy_times: dict | None = None
+    _calibrate_dma = None
+    _dma_page_bytes = 0
+    _dma_copy_samples: dict | None = None
 
     def __init__(self, vllm_config, role, kv_cache_config):
         # Start at the connector protocol constructor. The SimpleCPU constructor
@@ -217,25 +220,49 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
         return bool(getattr(self.scheduler_manager, "_prefetch_pins", None)) or super().has_pending_push_work()
 
     def enable_policy_copy_timing(self):
-        self._policy_copy_times = {}
+        self._dma_copy_samples = {}
+        if self._policy_copy_times is None:
+            self._policy_copy_times = {}
         return self.policy_copy_elapsed
 
-    def policy_copy_elapsed(self, direction, key):
+    def enable_dma_calibration(self, page_bytes, observe):
+        self._dma_page_bytes = page_bytes
+        self._calibrate_dma = observe
+        if self._policy_copy_times is None:
+            self._policy_copy_times = {}
+        return self.calibrate_copy
+
+    def _copy_sample(self, direction, key):
         timing = self._policy_copy_times.pop((direction, key), None)
         if timing is None:
             return None
-        start, end = timing
-        return start.elapsed_time(end) if end.query() else None
+        start, end, pages = timing
+        return pages, start.elapsed_time(end) if end.query() else None
+
+    def calibrate_copy(self, direction, key, *, valid=True):
+        sample = self._copy_sample(direction, key)
+        if sample is not None:
+            pages, elapsed = sample
+            if valid:
+                self._calibrate_dma(direction, pages * self._dma_page_bytes, elapsed)
+            if self._dma_copy_samples is not None:
+                self._dma_copy_samples[direction, key] = elapsed
+
+    def policy_copy_elapsed(self, direction, key):
+        if self._calibrate_dma is not None:
+            return self._dma_copy_samples.pop((direction, key), None)
+        sample = self._copy_sample(direction, key)
+        return sample[1] if sample is not None else None
 
     def _start_policy_copy(self, stream):
         event = torch.Event(enable_timing=True)
         event.record(stream)
         return event
 
-    def _end_policy_copy(self, direction, key, start, stream):
+    def _end_policy_copy(self, direction, key, start, stream, pages):
         end = torch.Event(enable_timing=True)
         end.record(stream)
-        self._policy_copy_times[direction, key] = start, end
+        self._policy_copy_times[direction, key] = start, end, pages
 
     def _submit_layer_load(self, metadata: SimpleCPUOffloadMetadata) -> _PreparedLayerLoad:
         worker = self.worker_handler
@@ -272,7 +299,9 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
                         ),
                     )
                 if timing is not None and index + 1 == len(self._layer_load_params):
-                    self._end_policy_copy("h2d", metadata.load_event, timing, worker.load_stream)
+                    self._end_policy_copy(
+                        "h2d", metadata.load_event, timing, worker.load_stream, len(metadata.load_gpu_blocks)
+                    )
                 done = torch.Event()
                 done.record(worker.load_stream)
                 events[layer] = done
@@ -360,7 +389,7 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
                 timing = self._start_policy_copy(worker.load_stream) if self._policy_copy_times is not None else None
                 copy_blocks(meta.load_cpu_blocks, meta.load_gpu_blocks, backend._load_params)
                 if timing is not None:
-                    self._end_policy_copy("h2d", meta.load_event, timing, worker.load_stream)
+                    self._end_policy_copy("h2d", meta.load_event, timing, worker.load_stream, len(meta.load_gpu_blocks))
                 done = torch.Event()
                 done.record(worker.load_stream)
             else:
@@ -446,8 +475,10 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
         else:
             copy_blocks(gpu_blocks, cpu_blocks, params)
         if timing is not None:
-            self._end_policy_copy("d2h", tuple(gpu_blocks), timing, stream)
+            self._end_policy_copy("d2h", tuple(gpu_blocks), timing, stream, len(gpu_blocks))
         done = torch.Event()
         done.record(stream)
         done.synchronize()
+        if timing is not None and self._calibrate_dma is not None:
+            self.calibrate_copy("d2h", tuple(gpu_blocks))
         return done

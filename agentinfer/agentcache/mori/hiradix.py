@@ -9,6 +9,7 @@ from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field, replace
 from heapq import heapify, heappop, heappush
 from itertools import chain, count, islice
+from time import perf_counter_ns
 from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
@@ -52,6 +53,7 @@ class RadixNode:
     load_epoch: int = -1
     write_epoch: int = -1
     device_children: int = 0
+    depth: int = 0
 
 
 @dataclass(slots=True, eq=False)
@@ -79,6 +81,7 @@ class _EvictionPlan:
     stores: list[int] = field(default_factory=list)
     host_victims: list[int] = field(default_factory=list)
     cold: set[int] = field(default_factory=set)
+    actions: list = field(default_factory=list)
 
 
 class _V8Index:
@@ -206,6 +209,8 @@ class _V8Index:
         view = (self.tree.epoch, self.factors.global_factors.revision)
         if self.now != now or self.view != view:
             self.densities.clear()
+        if self.v9 is not None:
+            self.v9.begin(now)
         self.now = now
         self.view = view
         self.last_peek = self.last_match = self.last_touch = None
@@ -274,6 +279,11 @@ class _V8Index:
                 self.by_node[page] = bucket
                 bucket.nodes += 1
                 self._adjust(bucket, ready)
+                if self.v9 is not None:
+                    if page in self.tree.device.leaves:
+                        self.v9.victims.refresh(page, self.tree.device)
+                    if page in self.tree.host.leaves:
+                        self.v9.victims.refresh(page, self.tree.host)
             page = page.parent
 
     def forget(self, page):
@@ -379,6 +389,7 @@ class HiRadix:
         # Canonical HBM hits already pinned in the native request block table.
         self.attached_hbm_prefixes: dict[str, int] = {}
         self._native_match: tuple[Request, list[KVCacheBlock], list[KVCacheBlock]] | None = None
+        self._discarding_v9 = frozenset()
 
     def bind_v8(self, factors, config) -> None:
         if self.v8 is not None or self.pages or self.placement.current_ref is None:
@@ -518,13 +529,12 @@ class HiRadix:
         # Native load ownership can outlive the tree projection after cancel.
         controller = self.cache_controller
         return controller is not None and bool(
-            controller._reqs_to_load
-            or controller._pending_finished_stores
-            or controller.has_pending_evictions()
-            or self.v8 is not None
-            and self.v8.v9 is not None
-            and controller._in_flight_store_gpu_blocks
+            controller._reqs_to_load or controller._pending_finished_stores or controller.has_pending_evictions()
         )
+
+    def has_inflight_stores(self) -> bool:
+        controller = self.cache_controller
+        return bool(controller and controller._in_flight_store_gpu_blocks)
 
     def eviction_blocks_pending(self, blocks: tuple[int, ...]) -> bool:
         return self.cache_controller is not None and self.cache_controller.eviction_blocks_pending(blocks)
@@ -680,6 +690,8 @@ class HiRadix:
         self, shortage: int, context: V8Protection, *, released_pins: frozenset[int] = frozenset(), extra_batch: int = 0
     ):
         """Certify reclaim against a single device/host snapshot without reserving slots."""
+        if self.v8.v9 is not None:
+            return self.v8.v9.plan(shortage, context, released_pins=released_pins, extra_batch=extra_batch)
         plan = _EvictionPlan()
         if shortage <= 0:
             return plan
@@ -797,7 +809,6 @@ class HiRadix:
         batch_start = shortage
         padding_owner = None
         padding_parent = None
-        pending_backing = set()
         while heap and shortage > -extra_batch:
             priority, page, ids, backed, host_revision, owner = heappop(heap)
             if host_revision != len(host_removed):
@@ -851,20 +862,9 @@ class HiRadix:
                         host_held.add(backed)
                     else:
                         mandatory = len(ids) <= shortage
-                        if (
-                            index.v9 is not None
-                            and not page.host
-                            and all(not child.host for child in page.children.values())
-                        ):
-                            plan.cold.update(ids)
-                            plan.discard.extend(ids)
-                            shortage -= len(ids)
-                            ids = []
-                        elif controller is not None and not host_free:
+                        if controller is not None and not host_free:
                             host_free += host_victim(cold_only=context.protect_hot and not mandatory)
-                        if not ids:
-                            pass
-                        elif controller is None or not host_free:
+                        if controller is None or not host_free:
                             if mandatory:
                                 continue
                             # Keep the last replica when padding would need another
@@ -875,8 +875,6 @@ class HiRadix:
                         else:
                             host_free -= 1
                             plan.stores.append(ids.pop())
-                            if index.v9 is not None:
-                                pending_backing.add(page)
                             shortage -= 1
             plan.discard.extend(ids)
             shortage -= len(ids)
@@ -894,13 +892,60 @@ class HiRadix:
                         heappush(heap, candidate)
         return plan if shortage <= 0 else None
 
-    def stage_v8(self, shortage: int, context: V8Protection, *, plan=None) -> tuple[int, ...] | None:
-        if plan is None:
-            extra_batch = (
-                0 if context.hbm_return or self.v8.v9 is not None else max(0, V8_RECLAIM_BATCH_PAGES - shortage)
+    def v9_reachable(self, plan, context):
+        """Certify all affected prefix links before mutating either tier."""
+        discard, stores, hosts = set(plan.discard), set(plan.stores), set(plan.host_victims)
+        if (
+            not discard.isdisjoint(stores)
+            or not (discard | stores).isdisjoint(context.device)
+            or not hosts.isdisjoint(context.host)
+        ):
+            return False
+        if not all(
+            block in self.device.by_id and self.device.pool.is_idle_cached_block(block) for block in discard | stores
+        ) or not all(block in self.host.by_id and self.host.pool.is_idle_cached_block(block) for block in hosts):
+            return False
+        if stores and (not self.cache_controller or len(stores) > self.host.free_uncached() + len(hosts)):
+            return False
+        pending = {self.device.by_id[block] for block in stores}
+        if self.cache_controller is not None:
+            pending.update(
+                page
+                for block in self.cache_controller._in_flight_store_gpu_blocks
+                if (page := self.device.by_id.get(block)) is not None
             )
-            plan = self.plan_v8(shortage, context, extra_batch=extra_batch)
+        removed = discard | stores
+        affected = {self.device.by_id[block] for block in removed} | {self.host.by_id[block] for block in hosts}
+
+        def survives(page):
+            return page in pending or bool(page.device.keys() - removed or page.host.keys() - hosts)
+
+        for page in affected:
+            if not survives(page) and any(survives(child) for child in page.children.values()):
+                return False
+        # A writeback is usable after retirement only through a DRAM or
+        # device-reachable prefix in the resulting topology.
+        paths = {self.root: True}
+
+        def reachable(page):
+            chain = []
+            while page not in paths:
+                chain.append(page)
+                page = page.parent
+            value = paths[page]
+            for node in reversed(chain):
+                value = paths[node] = value and survives(node)
+            return value
+
+        return all(reachable(page) for page in pending)
+
+    def stage_v8(self, shortage: int, context: V8Protection, *, plan=None) -> tuple[int, ...] | None:
+        v9 = self.v8.v9
         if plan is None:
+            batch = V8_RECLAIM_BATCH_PAGES if v9 is None else v9.reclaim_batch_pages()
+            extra_batch = 0 if context.hbm_return else max(0, batch - shortage)
+            plan = self.plan_v8(shortage, context, extra_batch=extra_batch)
+        if plan is None or v9 is not None and not self.v9_reachable(plan, context):
             if self.policy_trace is not None:
                 self.policy_trace.emit("v8_writeback", status="blocked", shortfall=shortage)
             return None
@@ -926,10 +971,24 @@ class HiRadix:
                 self.device.by_id[block_id].write_epoch = self.epoch
             controller.queue_writeback(plan.stores, destinations)
         if plan.discard:
-            self.device.pool.evict_blocks(set(plan.discard))
+            discard = set(plan.discard)
+            if v9 is None:
+                self.device.pool.evict_blocks(discard)
+            else:
+                # The certified suffix is retired leaf first. Intermediate
+                # parents also in the plan need no victim-index promotion.
+                self._discarding_v9 = discard
+                try:
+                    self.device.pool.evict_blocks(discard, order=plan.discard)
+                finally:
+                    self._discarding_v9 = frozenset()
         pending = tuple(plan.stores)
-        if plan.stores and controller.flush_inline_writeback(first, plan.stores, retired=retired):
-            pending = ()
+        if plan.stores:
+            started = perf_counter_ns() if v9 is not None else 0
+            if controller.flush_inline_writeback(first, plan.stores, retired=retired):
+                pending = ()
+                if v9 is not None:
+                    v9.inline_dma_elapsed += perf_counter_ns() - started
         if shortage and self.policy_trace is not None:
             self.policy_trace.emit(
                 "v8_writeback",
@@ -1139,10 +1198,11 @@ class HiRadix:
                 self._touch_edge_suffix(parent, next(self.clock))
                 parent.boundary = True
                 parent.accessed = next(self.clock)
-            page = RadixNode(parent, key=key, program=program_id, accessed=next(self.clock))
+            page = RadixNode(parent, key=key, program=program_id, accessed=next(self.clock), depth=parent.depth + 1)
             self.pages[key] = page
             parent.children[key] = page
-            self.host.refresh(parent)
+            if parent.host:
+                self.host.refresh(parent)
         elif page.parent is not parent:
             raise RuntimeError("MORI page hash has incompatible radix parents")
         if self.v8 is not None and claim:
@@ -1529,9 +1589,10 @@ class _TierIndex:
         if not self.host and not page.device:
             assert page.parent is not None
             page.parent.device_children += 1
-            self.leaves.discard(page.parent)
-            if self.tree.v8 is not None and self.tree.v8.v9 is not None:
-                self.tree.v8.v9.device_leaves.pop(page.parent, None)
+            if page.parent in self.leaves:
+                self.leaves.remove(page.parent)
+                if self.tree.v8 is not None and self.tree.v8.v9 is not None:
+                    self.tree.v8.v9.victims.refresh(page.parent, self)
         self.by_id[block_id] = page
         self.unused.pop(block_id, None)
         self.replicas(page)[block_id] = block
@@ -1541,14 +1602,20 @@ class _TierIndex:
                 index.invalidate_path(page, index.paths)
             if not self.host and block_id in self.ready:
                 index.ready(page, 1)
-        self.refresh(page)
-        if not self.host:
+        # Adding a pinned replica cannot create an eligible leaf. Existing
+        # idle replicas keep their leaf status until a topology or ref change.
+        if block_id in self.ready:
+            self.refresh(page)
+        if self.host:
+            self.tree.device.refresh(page)
+        elif page.host:
             self.tree.host.refresh(page)
 
     def refresh(self, page: RadixNode) -> None:
         replicas = self.replicas(page)
         if (
             replicas
+            and (self.host or not self.tree._discarding_v9 or not replicas.keys() <= self.tree._discarding_v9)
             and (
                 not page.children and not page.device and page not in self.tree._loading
                 if self.host
@@ -1557,12 +1624,10 @@ class _TierIndex:
             and any(block_id in self.ready for block_id in replicas)
         ):
             self.leaves.add(page)
-            if not self.host and self.tree.v8 is not None and self.tree.v8.v9 is not None:
-                self.tree.v8.v9.device_leaves.setdefault(page, None)
         else:
             self.leaves.discard(page)
-            if not self.host and self.tree.v8 is not None and self.tree.v8.v9 is not None:
-                self.tree.v8.v9.device_leaves.pop(page, None)
+        if self.tree.v8 is not None and self.tree.v8.v9 is not None:
+            self.tree.v8.v9.victims.refresh(page, self)
 
     def discard_released_replicas(self, blocks: list[KVCacheBlock]) -> None:
         """A released second allocation no longer needs its own cache record."""
@@ -1627,7 +1692,10 @@ class _TierIndex:
                 assert page.parent is not None
                 page.parent.device_children -= 1
                 self.refresh(page.parent)
-            self.tree.host.refresh(page)
+            if page.host:
+                self.tree.host.refresh(page)
+        else:
+            self.tree.device.refresh(page)
         if block_id in self.ready:
             self.unused[block_id] = None
         self.refresh(page)

@@ -75,6 +75,8 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
     _tree: _TransferTree | None = None
     mori_batch_loads = False
     policy_trace = None
+    calibrate_copy = None
+    inflight_h2d_pages = 0
     publish_batch_load: Callable[[Request, list[int], list[int], set[int]], None] | None = None
 
     def __init__(self, *args, **kwargs):
@@ -82,6 +84,10 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         self._mori_cpu_backend = self.kv_event_medium == MEDIUM_CPU
         self._eviction_store_gpu_ids: set[int] = set()
         self._prefetch_pins: dict[str, list[KVCacheBlock]] = {}
+
+    def bind_dma_calibration(self, callback) -> None:
+        self.calibrate_copy = callback
+        self._issued_h2d = {}
 
     def bind_tree(self, tree: _TransferTree) -> None:
         if self._tree is not None and self._tree is not tree:
@@ -222,6 +228,9 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         if tree is not None:
             tree.drain_exclusive_loads()
         metadata = super().build_connector_meta(scheduler_output)
+        if self.calibrate_copy is not None and metadata.load_gpu_blocks:
+            self._issued_h2d[metadata.load_event] = len(metadata.load_gpu_blocks)
+            self.inflight_h2d_pages += len(metadata.load_gpu_blocks)
         if (trace := self.policy_trace) is not None:
             if metadata.load_gpu_blocks:
                 trace.issue_load(
@@ -255,6 +264,15 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         tree = self._tree
+        if self.calibrate_copy is not None:
+            invalid = connector_output.invalid_block_ids or ()
+            for ref in connector_output.finished_recving or ():
+                if (state := self._reqs_to_load.get(ref)) is not None and state.load_event is not None:
+                    event = state.load_event
+                    pages = self._issued_h2d.pop(event, 0)
+                    if pages:
+                        self.inflight_h2d_pages -= pages
+                        self.calibrate_copy("h2d", event, valid=not invalid)
         if (trace := self.policy_trace) is not None:
             trace.counters["invalid_transfer_pages"] += len(connector_output.invalid_block_ids or ())
             for ref in connector_output.finished_recving or ():

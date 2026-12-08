@@ -195,15 +195,22 @@ def install_mori_inline_eviction_writeback() -> None:
         if isinstance(worker_connector, MoriCPUOffloadConnector):
             worker = worker_connector.worker_handler
             if worker is not None and isinstance(worker._backend, DmaCopyBackend):
-                if (trace := getattr(controller, "policy_trace", None)) is not None:
+                trace = getattr(controller, "policy_trace", None)
+                policy = getattr(getattr(tree, "v8", None), "v9", None)
+                if trace is not None or policy is not None:
                     load, store = worker._backend._load_params, worker._backend._store_params
                     if load is not None and store is not None:
                         actual = int(load.bpb.sum())
                         if actual == int(store.bpb.sum()):
-                            trace.page_bytes = actual
-                            trace.dma_timer = worker_connector.enable_policy_copy_timing()
-                            trace.emit("dma_layout", bytes_per_page=actual, source="worker_dma_bpb")
-                        else:
+                            if policy is not None:
+                                policy.physical.page_bytes = actual
+                                timer = worker_connector.enable_dma_calibration(actual, policy.physical.observe_dma)
+                                controller.bind_dma_calibration(timer)
+                            if trace is not None:
+                                trace.page_bytes = actual
+                                trace.dma_timer = worker_connector.enable_policy_copy_timing()
+                                trace.emit("dma_layout", bytes_per_page=actual, source="worker_dma_bpb")
+                        elif trace is not None:
                             trace.page_bytes = None
                 controller.inline_eviction_writeback = worker_connector.writeback_inline
                 logger.info_once("MORI HiRadix uses local synchronous eviction writeback")

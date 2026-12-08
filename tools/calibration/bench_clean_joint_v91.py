@@ -1,0 +1,198 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the AgentInfer project
+
+"""CPU scheduler latency with Stage B slot counts and synthetic group tables."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+from itertools import count
+from math import ceil
+from pathlib import Path
+from time import monotonic
+from types import SimpleNamespace
+
+from vllm.v1.request import RequestStatus
+
+from agentinfer.agentcache.mori.bridge import MoriSyncSchedulerBridge
+from agentinfer.agentcache.mori.schedule_batch import ScheduleBatch
+from agentinfer.scheduling.clean_joint.v9 import Latency
+from tests.agentcache.mori.helpers import _request, backup
+from tests.agentcache.mori.test_clean_joint_v8_engine import (
+    add_acting_program,
+    add_request,
+    cpu_forward,
+    insert_v8,
+    install_cpu_writeback,
+    make_owner,
+)
+
+GEOMETRIES = {"gemma": (106_129, 6, 1 << 20), "qwen38": (1_473, 4, 49 << 20)}
+
+
+class Samples(Latency):
+    def __init__(self):
+        super().__init__()
+        self.raw = []
+
+    def observe(self, ns):
+        super().observe(ns)
+        self.raw.append(ns)
+
+
+def stats(values):
+    rows = sorted(values)
+    return {"ticks": len(rows), "p99_ns": rows[ceil(len(rows) * 0.99) - 1], "max_ns": rows[-1]}
+
+
+def measure(name, output, warmup, ticks):
+    capacity, groups, page_bytes = GEOMETRIES[name]
+    owner = make_owner(MoriSyncSchedulerBridge, capacity, budget=4096, version="v9", host_pages=capacity // 2)
+    owner.log_stats = False
+    owner.processed_step_seq = owner.sched_step_seq = 0
+    tree = owner.tree_cache
+    policy = tree.v8.v9
+    policy.physical.page_bytes = page_bytes
+    controller = install_cpu_writeback(tree)
+    controller.inline_eviction_writeback = lambda *_: None
+
+    # Drive the real Stage A scheduler and allocator. The Stage B projection
+    # sees disjoint group tables drawn from the same pinned pool slots.
+    table = owner.kv_cache_manager.coordinator.single_type_managers[0].req_to_blocks
+    calendar = policy._calendar
+    calendar_calls = 0
+
+    def calendar_with_groups(ledger, *args, **kwargs):
+        nonlocal calendar_calls
+        calendar_calls += 1
+        managers = [
+            SimpleNamespace(req_to_blocks={rid: table[rid][group::groups] for rid in ledger.requests})
+            for group in range(groups)
+        ]
+        geometry = SimpleNamespace(
+            requests=ledger.requests,
+            outstanding=ledger.outstanding,
+            manager=SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=managers)),
+        )
+        return calendar(geometry, *args, **kwargs)
+
+    policy._calendar = calendar_with_groups
+    owners = [add_acting_program(tree, f"cached-{i}", since=monotonic() - 1 - i / 16, hold_s=0) for i in range(24)]
+    resident = _request("resident", (), 48 * groups * owner.block_size, max_tokens=256)
+    add_request(owner, resident, "resident", program="resident")
+    while resident.num_computed_tokens < resident.num_prompt_tokens:
+        result = owner.schedule()
+        assert result.num_scheduled_tokens
+        policy.forward_steps.clear()
+    resident.append_output_token_ids(1)
+    keys = count(1)
+    occupied = capacity - tree.device.free_uncached()
+    for i, start in enumerate(range(occupied, capacity - 96, 48)):
+        width = min(48, capacity - 96 - start)
+        blocks = insert_v8(tree, [next(keys) for _ in range(width)], owners[i % len(owners)])
+        if i % 4 == 0:
+            backup(tree, blocks)
+    initial_pages = len(tree.device.by_id)
+
+    def restore_cache():
+        # Return the physical snapshot to pressure outside the timed tick.
+        room = tree.device.free_uncached() - 96
+        if room > 0:
+            insert_v8(tree, [next(keys) for _ in range(room)], owners[next(keys) % len(owners)])
+
+    def tick(index):
+        policy.miss = None
+        requested_pressure = index % 5 != 0
+        for candidate in range(6):
+            pages = (98 + (index + candidate * 3) % 26) if requested_pressure else (2 + candidate * 2)
+            add_request(owner, _request(f"{index}-{candidate}", (), pages * owner.block_size - 1, max_tokens=16))
+        result = owner.schedule()
+        assert not result.preempted_req_ids and not owner.failed_decodes
+        policy.forward_steps.clear()
+        scheduled = result.num_scheduled_tokens
+        assert scheduled.get("resident") == 1
+        resident.num_computed_tokens -= 1
+        for request in tuple(owner.waiting):
+            owner.waiting.remove_request(request)
+            del owner.requests[request.request_id]
+            tree.forget_v8_child(request.request_id)
+        for request in owner.running[1:]:
+            request.status = RequestStatus.FINISHED_ABORTED
+            owner.kv_cache_manager.free(request)
+            del owner.requests[request.request_id]
+            tree.forget_v8_child(request.request_id)
+        del owner.running[1:]
+        restore_cache()
+        return requested_pressure, policy.pressured, len(scheduled) - 1
+
+    for index in range(warmup):
+        tick(index)
+    policy.sched_cpu_ns = cpu = Samples()
+    policy.native_quote_ns = quotes = Samples()
+    policy.inline_dma_ns = dma = Samples()
+    start_calendar, start_budget = calendar_calls, policy.budget_stops
+    signals = [tick(index + warmup) for index in range(ticks)]
+    path = output / f"{name}-ticks.csv"
+    with path.open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(
+            (
+                "tick",
+                "requested_pressure",
+                "pressured",
+                "admissions",
+                "sched_cpu_ns",
+                "native_quote_ns",
+                "inline_dma_ns",
+            )
+        )
+        writer.writerows((i, *flags, cpu.raw[i], quotes.raw[i], dma.raw[i]) for i, flags in enumerate(signals))
+
+    assert len(cpu.raw) == len(quotes.raw) == ticks
+    assert sum(pressured for _, pressured, _ in signals) >= ticks // 2
+    assert calendar_calls > start_calendar
+    pressured = [i for i, flag in enumerate(signals) if flag[1]]
+    return {
+        "slots": capacity,
+        "groups": groups,
+        "bytes_per_slot": page_bytes,
+        "initial_indexed_device_pages": initial_pages,
+        "warmup": warmup,
+        "admissions": sum(row[2] for row in signals),
+        "pressured_admissions": sum(signals[i][2] for i in pressured),
+        "calendar_calls": calendar_calls - start_calendar,
+        "budget_stops": policy.budget_stops - start_budget,
+        "sched_cpu_ns": stats(cpu.raw),
+        "native_quote_ns": stats(quotes.raw),
+        "pressured_sched_cpu_ns": stats(cpu.raw[i] for i in pressured),
+        "pressured_native_quote_ns": stats(quotes.raw[i] for i in pressured),
+        "inline_dma_ns": stats(dma.raw),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--warmup", type=int, default=500)
+    parser.add_argument("--ticks", type=int, default=10_000)
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=True)
+    ScheduleBatch.finish = cpu_forward
+    results = {}
+    for name in GEOMETRIES:
+        results[name] = measure(name, args.output, args.warmup, args.ticks)
+        print(json.dumps({name: results[name]}), flush=True)
+    (args.output / "geometry-summary.json").write_text(json.dumps(results, indent=2) + "\n")
+    return int(
+        any(
+            results[name][metric]["p99_ns"] >= 1_000_000
+            for name in results
+            for metric in ("sched_cpu_ns", "native_quote_ns")
+        )
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

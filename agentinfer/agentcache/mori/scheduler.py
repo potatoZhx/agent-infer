@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from time import monotonic, perf_counter_ns
+from time import monotonic
 
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
@@ -29,6 +29,7 @@ from agentinfer.agentcache.mori.vllm_compat import (
     install_mori_request_preprocessing,
     mori_gpu_constructors,
 )
+from agentinfer.scheduling.clean_joint.core import quadratic_prefill_cost
 from agentinfer.scheduling.clean_joint.v8 import (
     WAITING_SCORE_AGE_S,
     DrainWitness,
@@ -754,7 +755,7 @@ class MoriScheduler(Scheduler):
         )
         return offer, None
 
-    def _v8_fit(self, offer, resident, *, released=frozenset(), guaranteed_private=0, check_reclaim=True):
+    def _v8_fit(self, offer, resident, *, released=frozenset(), guaranteed_private=0, check_reclaim=True, expired=None):
         tree = self.tree_cache
         context = offer.protection
         pool = tree.device.pool
@@ -792,10 +793,16 @@ class MoriScheduler(Scheduler):
             if count + offer.watermark > free:
                 return "native_full_isl", deficit, overlap
         shortage = resident + offer.demand + offer.watermark - unused
-        if shortage > free - unused or (
-            check_reclaim and shortage > 0 and tree.plan_v8(shortage, context, released_pins=released) is None
-        ):
+        if shortage > free - unused:
             return "reclaim_unavailable", deficit, overlap
+        if check_reclaim and shortage > 0:
+            plan = (
+                tree.plan_v8(shortage, context, released_pins=released)
+                if expired is None
+                else tree.v8.v9.plan(shortage, context, released_pins=released, expired=expired)
+            )
+            if plan is None:
+                return "reclaim_unavailable", deficit, overlap
         return None, deficit, overlap
 
     def _v8_prepare_prefill(self, offer):
@@ -838,14 +845,16 @@ class MoriScheduler(Scheduler):
                 if prefill:
                     batch.add_extend(request, tokens)
 
-    def _v8_project_release(self, ledger, blockers, protected):
+    def _v8_project_release(self, ledger, blockers, protected, expired=None):
         tree = self.tree_cache
-        (manager,) = ledger.manager.coordinator.single_type_managers
         counts = {}
-        for rid in blockers:
-            for block in manager.req_to_blocks.get(rid, ()):
-                if not block.is_null and block.block_id not in protected:
-                    counts[block.block_id] = counts.get(block.block_id, 0) + 1
+        for manager in ledger.manager.coordinator.single_type_managers:
+            for rid in blockers:
+                for block in manager.req_to_blocks.get(rid, ()):
+                    if expired is not None and expired():
+                        return None
+                    if not block.is_null and block.block_id not in protected:
+                        counts[block.block_id] = counts.get(block.block_id, 0) + 1
         pool = tree.device.pool
         return frozenset(
             block_id
@@ -853,7 +862,7 @@ class MoriScheduler(Scheduler):
             if pool.blocks[block_id].ref_cnt == references and block_id not in pool._reuse_watchers
         )
 
-    def _v8_drain_fits(self, tail, ledger, witness, younger=None):
+    def _v8_drain_fits(self, tail, ledger, witness, younger=None, *, expired=None):
         tree = self.tree_cache
         survivors = ledger.requests.keys() - witness.blockers
         slots = len(survivors) + ledger.external_slots + (1 if younger else 0)
@@ -881,7 +890,9 @@ class MoriScheduler(Scheduler):
                     tail.protection, device=protected, host=tail.protection.host | younger.protection.host
                 ),
             )
-        released = self._v8_project_release(ledger, witness.blockers, protected)
+        released = self._v8_project_release(ledger, witness.blockers, protected, expired)
+        if released is None:
+            return False
         # Unpublished positions can become cached before retirement. Certify
         # backing for them too, using only currently unused host capacity.
         private = frozenset(block_id for block_id in released if block_id not in tree.device.by_id)
@@ -891,7 +902,8 @@ class MoriScheduler(Scheduler):
         usable_private = min(len(private), tree.host.free_uncached())
         if resident + tail.demand + tail.watermark > tree.device.free_uncached() + usable_private:
             usable_private = 0
-        reason, _, _ = self._v8_fit(tail, resident, released=bound, guaranteed_private=usable_private)
+        options = {"expired": expired} if expired is not None else {}
+        reason, _, _ = self._v8_fit(tail, resident, released=bound, guaranteed_private=usable_private, **options)
         return reason is None
 
     def _v8_try(self, selected, queue, request, offer, ledger, batch, *, holding=False):
@@ -1211,7 +1223,7 @@ class MoriScheduler(Scheduler):
                 if offer is not None:
                     reason, _, _ = self._v8_fit(offer, ledger.pages)
             if offer is None or reason:
-                if not self.deferred_frees and not tree.v8_transfers_pending():
+                if not self.deferred_frees and not tree.v8_transfers_pending() and not tree.has_inflight_stores():
                     # Repeated feasibility on this owner snapshot exhausted both
                     # protection modes and any independent cold opportunity.
                     self.failed_decodes.add(request.request_id)
@@ -1235,6 +1247,7 @@ class MoriScheduler(Scheduler):
             selected.tokens
             or self.deferred_frees
             or tree.v8_transfers_pending()
+            or tree.has_inflight_stores()
             or any(request.num_in_flight_tokens for request in self.running)
         ):
             return
@@ -1264,7 +1277,8 @@ class MoriScheduler(Scheduler):
         tree = self.tree_cache
         index = tree.v8
         v9 = index.v9
-        step_started = perf_counter_ns() if v9 is not None else 0
+        if v9 is not None:
+            v9.start_step()
         selected = ScheduleBatch(self, throttle_prefills)
         batch = PrefillBatch()
         index.begin(selected.timestamp, self._v8_running_refs(index))
@@ -1276,7 +1290,7 @@ class MoriScheduler(Scheduler):
             if selected.budget and not self.failed_decodes and (self.running or waiting or holding):
                 ledger = _V8Commitments(self, chunked, decode, holding)
                 admissions_skipped = False
-                if index.drain is not None and index.drain.blockers.isdisjoint(ledger.requests):
+                if v9 is None and index.drain is not None and index.drain.blockers.isdisjoint(ledger.requests):
                     index.drain = None
                 if index.decode_due and index.drain is not None:
                     self._v8_resident(selected, decode, ledger, batch, prefill=False)
@@ -1311,13 +1325,29 @@ class MoriScheduler(Scheduler):
                     index.decode_due = bool(batch.tokens) and not any(
                         request.request_id in selected.tokens for request in decode
                     )
-            return selected.finish(), batch
+            if v9 is not None:
+                marginal, prefill, decode_reqs = 0.0, 0, 0
+                for rid, tokens in selected.tokens.items():
+                    request = self.requests[rid]
+                    cached = request.num_computed_tokens
+                    chunk = min(tokens, max(0, request.num_prompt_tokens - cached))
+                    if chunk:
+                        prefill += chunk
+                        marginal += quadratic_prefill_cost(cached + chunk) - quadratic_prefill_cost(cached)
+                    else:
+                        decode_reqs += 1
+            output = selected.finish()
+            if v9 is not None:
+                v9.scheduled_forward(
+                    output, prefill, decode_reqs, marginal, pool.num_gpu_blocks - 1 - pool.get_num_free_blocks()
+                )
+            return output, batch
         finally:
             index.protection = None
             tree.finish_native_schedule()
             tree.release_unused_hits()
             if v9 is not None:
-                v9.step_ns.observe(perf_counter_ns() - step_started)
+                v9.finish_step()
 
     def _schedule_batch(self, chunked, decode, waiting, holding, throttle_prefills):
         tree = self.tree_cache
@@ -1478,8 +1508,17 @@ class MoriScheduler(Scheduler):
             self._reset_idle_ratio()
         return pending
 
+    def add_request(self, request: Request) -> None:
+        new = request.request_id not in self.requests
+        super().add_request(request)
+        index = self.tree_cache.v8
+        if new and index is not None and index.v9 is not None:
+            index.v9.note_arrival(request)
+
     def update_from_output(self, scheduler_output, model_runner_output):
         index = self.tree_cache.v8
+        if index is not None and index.v9 is not None:
+            index.v9.completed_forward(scheduler_output, monotonic())
         previous_outputs = {
             request_id: (request, request.num_output_tokens, request_program(request) if index else None)
             for request_id in model_runner_output.req_ids
@@ -1499,18 +1538,15 @@ class MoriScheduler(Scheduler):
                     confirmed,
                     refresh_existing=previous_output_tokens == 0 and request.num_output_tokens > 0,
                 )
-            elif isinstance(ref, ProgramRef) and prior.status in (
-                RequestStatus.FINISHED_STOPPED,
-                RequestStatus.FINISHED_LENGTH_CAPPED,
-            ):
-                params = prior.sampling_params
-                attempt = (params.extra_args or {}).get(ATTEMPT_ARG) if params is not None else None
-                # Retain the Request through native removal to include the final
-                # accepted output tokens in the provisional context length.
-                if isinstance(attempt, str):
-                    completed[ref] = max(completed.get(ref, (0, "")), (prior.num_tokens, attempt))
-                    if index.v9 is not None:
-                        index.v9.note_completion(ref, prior, monotonic())
+            elif prior.status in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED):
+                if index is not None and index.v9 is not None:
+                    index.v9.note_completion(ref, prior, monotonic())
+                if isinstance(ref, ProgramRef):
+                    params = prior.sampling_params
+                    attempt = (params.extra_args or {}).get(ATTEMPT_ARG) if params is not None else None
+                    # The retained Request includes the final accepted output tokens.
+                    if isinstance(attempt, str):
+                        completed[ref] = max(completed.get(ref, (0, "")), (prior.num_tokens, attempt))
         if completed:
             for request in self.requests.values():
                 if not request.is_finished():
