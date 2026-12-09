@@ -1580,23 +1580,49 @@ def test_v91_non_retiring_store_defers_resident_exhaustion(cpu_worker, monkeypat
     assert "resident" in owner.failed_decodes
 
 
-def test_v91_idle_quote_resumes_until_large_feasible_prefill_can_commit(cpu_worker, monkeypatch):
+@pytest.mark.parametrize("budget", [8192, 30_001])
+def test_v91_swe_idle_pressure_schedules_on_first_tick(cpu_worker, monkeypatch, budget):
     ticks = iter(range(0, 1_000_000_000, 5_000))
     monkeypatch.setattr("agentinfer.agentcache.mori.clean_joint_v9.perf_counter_ns", lambda: next(ticks))
-    owner = make_owner(MoriSyncSchedulerBridge, 1024, budget=8192, version="v9")
+    owner = make_owner(MoriAsyncSchedulerBridge, 7637, budget=budget, version="v9", host_pages=21_844)
     tree = owner.tree_cache
-    for start in range(1, 1001, 100):
-        insert_v8(tree, range(start, start + 100))
-    add_request(owner, _request("long-idle-prompt", (), 8000, max_tokens=128))
-    revision = tree.v8.revision
-    assert not owner.schedule().num_scheduled_tokens
-    assert tree.device.free_uncached() == 24
-    assert tree.v8.revision == revision
-    for _ in range(19):
-        output = owner.schedule()
-        if output.num_scheduled_tokens:
-            break
-        assert tree.v8.revision == revision
-    assert output.num_scheduled_tokens == {"long-idle-prompt": 8000}
-    assert tree.v8.v9.idle_resumes > 0
+    policy = tree.v8.v9
+    # D3 SWE seq 3317–3318 had F=7637, U=78, 16 waiters and no resident work.
+    for start in range(1, 7560, 480):
+        ref = add_acting_program(tree, f"holder-{start}", since=0.1, hold_s=0)
+        end = min(start + 480, 7560)
+        insert_v8(tree, range(start, end), ref)
+        policy.boundaries[ref] = (key(end - 1), end - start, 0.1)
+    waiters = [_request(f"waiter-{index}", (), 30_000 + index) for index in range(16)]
+    for request in waiters:
+        add_request(owner, request)
+    assert tree.device.pool.get_num_free_blocks() == 7637
+    assert tree.device.free_uncached() == 78
+    assert len(owner.waiting) == 16 and not owner.running and not owner.deferred_frees
+    assert not tree.v8_transfers_pending() and not tree.has_inflight_stores()
+
+    native_fit = owner._v8_fit
+
+    def fit(offer, *args, **kwargs):
+        if offer.request is waiters[0]:
+            return "physical_commitment", 1, 0
+        return native_fit(offer, *args, **kwargs)
+
+    native_quote = policy._native_quote
+    quotes = []
+
+    def quote(offer, needed, *, expired):
+        quotes.append(offer.request.request_id)
+        if budget == 30_001:
+            assert needed == offer.issue - offer.repins - 78
+        return native_quote(offer, needed, expired=expired)
+
+    monkeypatch.setattr(owner, "_v8_fit", fit)
+    monkeypatch.setattr(policy, "_native_quote", quote)
+    output = owner.schedule()
+    assert output.num_scheduled_tokens == {"waiter-1": budget}
+    assert quotes == ["waiter-1"]
+    assert len(owner.waiting) == 15
+    assert policy.budget_stops == 0
+    assert all(request.num_preemptions == 0 for request in waiters)
     assert not owner.failed_decodes

@@ -255,14 +255,6 @@ class ReleaseCover:
         return cost
 
 
-@dataclass(slots=True)
-class IdleQuote:
-    key: tuple
-    request_id: str
-    source: object
-    plan: object
-
-
 class NativeV9:
     def __init__(self, tree, index):
         self.tree = tree
@@ -280,9 +272,6 @@ class NativeV9:
         self.page_transfers = None
         self.quote_plans = {}
         self.base_actions = None
-        self.idle_quote = None
-        self.idle_expired = None
-        self.idle_resumes = 0
         self.quote_revision = None
         self.backlog = 0.0
         self.plan_ns = Latency()
@@ -385,7 +374,6 @@ class NativeV9:
         self.page_transfers = None
         self.quote_plans.clear()
         self.base_actions = None
-        self.idle_quote = None
         self.victims.base.clear()
         if program is None:
             self.state.open_gaps.pop(ref, None)
@@ -479,7 +467,6 @@ class NativeV9:
             "miss_cache_hits": self.miss_hits,
             "replans": self.replans,
             "anytime_budget_stops": self.budget_stops,
-            "idle_quote_resumes": self.idle_resumes,
             "survival": fits,
             "turnover_horizon_s": {"hbm": self.h_hbm, "dram": self.h_as},
             "calibration": {
@@ -579,7 +566,7 @@ class NativeV9:
     def retention(self, bucket, host):
         return int(bool(self._owners(bucket))), self.bucket_cost(bucket, "host" if host else "backed")
 
-    def _actions(self, context, released_pins, expired, *, pausable=False):
+    def _actions(self, context, released_pins, expired):
         tree = self.tree
         controller = tree.cache_controller
         inflight = controller._in_flight_store_gpu_blocks if controller else set()
@@ -615,10 +602,7 @@ class NativeV9:
             if host_candidate is None:
                 while True:
                     if expired():
-                        if not pausable:
-                            return None
-                        yield None
-                        continue
+                        return None
                     victim, host_head = ordered_next(host_leaves, host_promoted, host_head, True)
                     if victim is None:
                         break
@@ -649,10 +633,7 @@ class NativeV9:
         head = host_head = None
         while True:
             if expired():
-                if not pausable:
-                    break
-                yield None
-                continue
+                break
             page, head = ordered_next(leaves, promoted, head)
             if page is None:
                 break
@@ -696,8 +677,8 @@ class NativeV9:
                         )
                         can_store = bool(controller) and not page.host
                         if can_store and not host_free:
-                            destination = yield from peek_host()
-                            if not pausable and expired():
+                            destination = peek_host()
+                            if expired():
                                 break
                             can_store = destination is not None and destination[0] is not page.parent
                         store_cost = price.cost("store") + (destination[2].cost("host") if destination else 0.0)
@@ -749,43 +730,6 @@ class NativeV9:
         plan.stores.extend(action.stores)
         plan.cold.update(action.cold)
         plan.host_victims.extend(action.host)
-
-    def _idle_quote(self, offer, immediate, needed, expired):
-        """Resume proposal-only work while the idle physical snapshot holds."""
-        from agentinfer.agentcache.mori.hiradix import _EvictionPlan
-
-        self.pressured = True
-        self.idle_expired = expired
-        context = offer.protection
-        key = (
-            self.index.revision,
-            self.state.revision,
-            self.state.fitted_at,
-            self.tree.device.free_uncached(),
-            self.tree.host.free_uncached(),
-            needed,
-            context.device,
-            context.host,
-        )
-        cursor = self.idle_quote
-        if cursor is None or cursor.key != key:
-            source = self._actions(context, frozenset(), lambda: self.idle_expired(), pausable=True)
-            cursor = self.idle_quote = IdleQuote(key, offer.request.request_id, source, _EvictionPlan())
-        else:
-            self.idle_resumes += 1
-        plan = cursor.plan
-        remaining = needed - len(plan.discard) - len(plan.stores)
-        if remaining <= 0:
-            return plan
-        for action in cursor.source:
-            if action is None:
-                return None
-            self._add_action(plan, action)
-            remaining -= action.pages
-            if remaining <= 0:
-                return plan
-        self.idle_quote = None
-        return self._take_plan(plan.actions, immediate) if needed > immediate else None
 
     @staticmethod
     def _take_plan(actions, shortage, extra_batch=0):
@@ -1142,8 +1086,18 @@ class NativeV9:
         commit_headroom = 0
         quote_headroom = 0
 
+        def idle_available():
+            return not (tree.v8_transfers_pending() or tree.has_inflight_stores() or scheduler.deferred_frees)
+
+        idle = not scheduler.running and idle_available()
+
         def expired():
             return perf_counter_ns() + max(commit_headroom, quote_headroom) >= deadline
+
+        def idle_expired():
+            return False
+
+        scan_expired = idle_expired if idle else expired
 
         def limit_now():
             return min(
@@ -1169,7 +1123,7 @@ class NativeV9:
         ready, holding_ids = [], set()
         head = None
         for is_holding, request in chain(((True, row) for row in holding), ((False, row) for row in waiting)):
-            if expired():
+            if scan_expired():
                 break
             rid = request.request_id
             if rid not in state.queued:
@@ -1201,25 +1155,18 @@ class NativeV9:
                 candidates.remove(head_request)
             if head_request not in candidates:
                 candidates.insert(0, head_request)
-        if self.idle_quote is not None:
-            if ledger.requests or tree.v8_transfers_pending() or tree.has_inflight_stores() or scheduler.deferred_frees:
-                self.idle_quote = None
-            else:
-                resuming = next((row for row in candidates if row.request_id == self.idle_quote.request_id), None)
-                if resuming is not None:
-                    candidates.remove(resuming)
-                    candidates.insert(0, resuming)
         admitted = False
         failures = []
         deferred = None
-        while candidates and limit > 0 and not expired():
+        while candidates and limit > 0 and not scan_expired():
             free, unused = tree.device.pool.get_num_free_blocks(), tree.device.free_uncached()
             best = None
             stop_quotes = False
+            idle_reclaim = False
             if ledger.requests:
                 commit_headroom = _MIN_COMMIT_HEADROOM_NS
             for request in candidates:
-                if stop_quotes or expired():
+                if stop_quotes or scan_expired():
                     break
                 quote_started = perf_counter_ns()
                 rid = request.request_id
@@ -1255,9 +1202,12 @@ class NativeV9:
                     )
                     for row in self._project_finishes(ledger, rid)
                 ]
+                busy = bool(forecasts)
+                available = idle_available() if not busy else False
+                quote_expired = idle_expired if idle and not busy and available else expired
                 resident = ledger.pages - ledger.outstanding.get(rid, 0)
                 for trial in self._chunks(scheduler, request, ledger, offer, limit, forecasts, unused, resident):
-                    if expired():
+                    if quote_expired():
                         break
                     reason, _, _ = scheduler._v8_fit(trial, resident, check_reclaim=False)
                     if reason:
@@ -1270,21 +1220,20 @@ class NativeV9:
                         continue
                     expected = self._expected(trial, forecasts, unused)
                     immediate, _, _, need = expected
-                    busy = bool(forecasts)
-                    idle_available = not (
-                        tree.v8_transfers_pending() or tree.has_inflight_stores() or scheduler.deferred_frees
-                    )
-                    if need and not busy and not idle_available:
+                    if need and not busy and not available:
                         continue
-                    # A contender can consume the rest of this tick when idle.
-                    # During decode, preserve part of the measured native commit
-                    # time for installing an eligible pressured action.
+                    one_shot = idle and not busy and need > 0
+                    if one_shot and best is not None:
+                        # Start the already feasible free request before quoting reclaim.
+                        stop_quotes = True
+                        break
+                    # Reserve native commit time during decode. Idle reclaim can
+                    # finish in this tick because it delays no resident forward.
                     quote_headroom = min(200_000, self.commit_cpu_ns // 2) if need and busy else 0
                     quote_deadline = deadline - max(commit_headroom, quote_headroom)
-                    if need and not busy:
-                        plan = self._idle_quote(trial, immediate, need, expired)
-                    else:
-                        plan = self._native_quote(trial, need, expired=expired)
+                    plan = self._native_quote(trial, need, expired=quote_expired)
+                    if plan is None and one_shot and need > immediate:
+                        plan = self._native_quote(trial, immediate, expired=quote_expired)
                     if plan is None:
                         quote_headroom = 0
                         if need and busy and perf_counter_ns() >= quote_deadline:
@@ -1298,14 +1247,17 @@ class NativeV9:
                         expected,
                         free - resident,
                         plan,
-                        expired,
-                        idle_available=idle_available,
+                        quote_expired,
+                        idle_available=available,
                     )
                     quote_headroom = 0
                     if score is not None:
                         rank = score, is_holding
                         if best is None or rank > best[0]:
                             best = rank, trial, plan, immediate, is_holding
+                            if one_shot:
+                                idle_reclaim = stop_quotes = True
+                                break
                             # Preserve time for the winning native allocation and
                             # prefix updates inside the same step budget.
                             touched = ceil(trial.tokens / tree.page_size) + immediate + trial.repins + trial.host_pages
@@ -1335,7 +1287,6 @@ class NativeV9:
                 break
             self.quote_plans.clear()
             self.base_actions = None
-            self.idle_quote = None
             queue = scheduler.kv_holding_waiting if is_holding else scheduler.waiting
             blocked = scheduler._v8_try(selected, queue, request, offer, ledger, batch, holding=is_holding)
             if immediate:
@@ -1350,13 +1301,15 @@ class NativeV9:
                 self.overtaken += 1
             if (trace := scheduler.policy_trace) is not None:
                 trace.emit("v9_action", request=rid, delta_j=rank[0], chunk=offer.tokens, victims=len(plan.actions))
-            if immediate > 0:
+            if immediate > 0 or idle_reclaim:
                 break
+            scan_expired = expired
+            idle = False
             limit = limit_now()
             deadline = self.deadline()
         quote_headroom = commit_headroom = 0
         deadline = self.deadline()
-        if expired():
+        if scan_expired():
             self.budget_stops += 1
         elif (
             not admitted
@@ -1368,7 +1321,7 @@ class NativeV9:
         self.plan_ns.observe(max(0, perf_counter_ns() - started - (self.inline_dma_elapsed - dma_before)))
         if (
             not admitted
-            and not expired()
+            and not scan_expired()
             and ready
             and all(row[2].status != RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR for row in ready)
         ):
