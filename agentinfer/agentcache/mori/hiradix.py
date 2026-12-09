@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from bisect import insort
 from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field, replace
 from heapq import heapify, heappop, heappush
@@ -58,6 +59,7 @@ class RadixNode:
     dev_ready: int = 0
     host_ready: int = 0
     host_only: int = 0
+    is_host_leaf: bool = False
     leaf_backing: int | None = None
 
 
@@ -73,6 +75,7 @@ class _OwnerBucket:
     host_leaves: dict = field(default_factory=dict)
     half: int = 0
     full: int = 0
+    released: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +108,8 @@ class _V8Index:
         self.by_node: dict[RadixNode, _OwnerBucket] = {}
         self.buckets: dict[frozenset[ProgramRef | None], _OwnerBucket] = {}
         self.reclaimable: dict[_OwnerBucket, None] = {}
+        self.released_ready = 0
+        self.price_changes: dict[_OwnerBucket, None] = {}
         self.membership: dict[ProgramRef, set[_OwnerBucket]] = defaultdict(set)
         self.hot = (set(), set())
         self.totals = [0, 0]
@@ -172,9 +177,7 @@ class _V8Index:
 
     def changed(self, ref, program):
         if self.v9 is not None:
-            self.v9.prices.clear()
-            self.v9.price_epoch = None
-            return
+            self.v9.invalidate_prices()
         self.densities.clear()
         self.last_no_admit_state = None
         for scale in range(2):
@@ -192,7 +195,14 @@ class _V8Index:
 
     def retire(self, ref):
         self.changed(ref, None)
-        self.membership.pop(ref, None)
+        buckets = self.membership.pop(ref, ())
+        if self.v9 is not None:
+            for bucket in buckets:
+                if not bucket.released and all(
+                    owner is not None and not self.tree.placement.has_program(owner) for owner in bucket.owners
+                ):
+                    bucket.released = True
+                    self.released_ready += bucket.ready
         if self.drain_cohort is not None:
             age = self.factors.global_factors.queued.get(self.drain_cohort.child)
             if age is not None and age.program == ref:
@@ -252,6 +262,8 @@ class _V8Index:
             self.totals[1] += delta
         if self.v9 is not None:
             self.track_reclaimable(bucket)
+            if bucket.released:
+                self.released_ready += delta
 
     def track_reclaimable(self, bucket):
         if bucket.ready or bucket.host_only:
@@ -270,12 +282,63 @@ class _V8Index:
             page.dev_ready += delta
             if (bucket := self.by_node.get(page)) is not None:
                 self._adjust(bucket, delta, delta if page.host_ready else 0)
+        self._sync_host_only(page)
+
+    def _sync_host_only(self, page):
+        only = page.host_ready if not page.device else 0
+        if only != page.host_only:
+            if (bucket := self.by_node.get(page)) is not None:
+                bucket.host_only += only - page.host_only
+                if self.v9 is not None:
+                    self.track_reclaimable(bucket)
+            page.host_only = only
+
+    def quote_orders(self, rebuild):
+        """Price new owner sets without re-sorting the existing supply."""
+        policy, changed = self.v9, self.price_changes
+        if rebuild:
+            device, host = [], []
+            buckets = self.buckets.values()
+        else:
+            device = [row for row in policy.backed_order if row[-1] not in changed]
+            host = [row for row in policy.host_order if row[-1] not in changed]
+            buckets = (bucket for bucket in changed if bucket.nodes)
+
+        def device_key(row):
+            return row[:3]
+
+        def host_key(row):
+            return row[:2]
+
+        for bucket in buckets:
+            tier, density, cb, ch, _ = policy.tier_costs(bucket)
+            if 0 < tier < 3:
+                row = tier, density, cb, bucket
+                if rebuild:
+                    device.append(row)
+                else:
+                    insort(device, row, key=device_key)
+            if tier < 3:
+                row = tier, ch, bucket
+                if rebuild:
+                    host.append(row)
+                else:
+                    insort(host, row, key=host_key)
+        if rebuild:
+            device.sort(key=device_key)
+            host.sort(key=host_key)
+        changed.clear()
+        return device, host
 
     def _drop(self, bucket):
         bucket.nodes -= 1
         if not bucket.nodes:
             assert bucket.ready == 0
             del self.buckets[bucket.owners]
+            if self.v9 is not None:
+                self.v9.prices.pop(bucket, None)
+                if self.v9.price_order_key is not None:
+                    self.price_changes[bucket] = None
             for ref in bucket.owners:
                 if (buckets := self.membership.get(ref)) is not None:
                     buckets.remove(bucket)
@@ -301,8 +364,9 @@ class _V8Index:
                 if prior is not None:
                     self._adjust(prior, -ready, -backed)
                     prior.host_only -= page.host_only
-                    if self.v9 is not None and page.host_only:
-                        del prior.host_leaves[page]
+                    if self.v9 is not None:
+                        if page.is_host_leaf:
+                            del prior.host_leaves[page]
                         self.track_reclaimable(prior)
                     if page.leaf_backing is not None:
                         del prior.dev_leaves[page.leaf_backing][page]
@@ -310,18 +374,20 @@ class _V8Index:
                 bucket = self.buckets.get(updated)
                 if bucket is None:
                     bucket = self.buckets[updated] = _OwnerBucket(
-                        updated, half=len(updated & self.hot[0]), full=len(updated & self.hot[1])
+                        updated, half=len(updated & self.hot[0]), full=len(updated & self.hot[1]), released=not updated
                     )
                     for ref in updated - {None}:
                         self.membership[ref].add(bucket)
+                    if self.v9 is not None and self.v9.price_order_key is not None:
+                        self.price_changes[bucket] = None
                 self.by_node[page] = bucket
                 bucket.nodes += 1
                 self._adjust(bucket, ready, backed)
                 bucket.host_only += page.host_only
                 if self.v9 is not None:
-                    if page.host_only:
+                    if page.is_host_leaf:
                         bucket.host_leaves[page] = None
-                        self.track_reclaimable(bucket)
+                    self.track_reclaimable(bucket)
                     if page.leaf_backing is not None:
                         bucket.dev_leaves[page.leaf_backing][page] = None
                     self.revision += 1
@@ -454,8 +520,6 @@ class HiRadix:
             index.offers.clear()
             index.factors.global_factors.dequeue(request_id)
             index.capped.discard(request_id)
-            if index.v9 is not None:
-                index.v9.rejections.pop(request_id, None)
             if index.drain is not None and index.drain.child == request_id:
                 index.drain = None
             if index.drain_cohort is not None and index.drain_cohort.child == request_id:
@@ -765,6 +829,8 @@ class HiRadix:
         check_hot = context.protect_hot and index.scale > 0 and bool(index.hot[index.scale - 1])
         owner_priorities = {}
         policy = index.v9
+        if policy is not None and self.native_schedule_active and context.request is not None:
+            policy.record_plan(context.request.request_id)
         pending_backing = set()
         if policy is not None and controller is not None:
             pending_backing = {
@@ -773,9 +839,6 @@ class HiRadix:
                 if (page := self.device.by_id.get(block)) is not None
             }
         host_free = self.host.free_uncached()
-        ch_floor = 0.0
-        if policy is not None and not host_free:
-            ch_floor = min((policy.tier_costs(b)[2] for b in index.reclaimable if b.host_only), default=float("inf"))
         price_steps = policy is not None and context.request is not None and not extra_batch
         host_heap = None
         removed_children = defaultdict(int)
@@ -840,7 +903,7 @@ class HiRadix:
                 rank = owner_priorities[key] = (
                     index._retention(owner, False, backed is not None)
                     if policy is None
-                    else policy.retention(owner, False, backed is not None, ch_floor)
+                    else policy.retention(owner, False, backed is not None)
                 )
             retention, density = rank
             if protect_live and retention >= 3:
@@ -882,7 +945,10 @@ class HiRadix:
                 else:
                     for bucket in index.reclaimable:
                         if bucket.host_leaves:
-                            retention, price = index._retention(bucket, True, False)
+                            retention, price = policy.retention(bucket, True, False)
+                            hot = index.scale and (bucket.full if index.scale == 2 else bucket.half)
+                            if context.hbm_return and retention >= 3 or cold_only and hot:
+                                continue
                             queue_host(
                                 None, priority=(0, retention, 0, price, 0, -1, b""), stream=iter(bucket.host_leaves)
                             )
@@ -948,9 +1014,13 @@ class HiRadix:
             # when the bucket reaches the head of the native plan.
             heap = []
             for bucket in index.reclaimable:
+                if check_hot and (bucket.full if index.scale == 2 else bucket.half):
+                    continue
                 for backed, leaves in enumerate(bucket.dev_leaves):
                     if leaves:
-                        retention, price = policy.retention(bucket, False, bool(backed), ch_floor)
+                        retention, price = policy.retention(bucket, False, bool(backed))
+                        if protect_live and retention >= 3:
+                            continue
                         owner_priorities[bucket, bool(backed)] = retention, price
                         priority = retention, price, not backed, -1, b""
                         heap.append((priority, None, len(heap), iter(leaves), None, None))
@@ -1012,16 +1082,18 @@ class HiRadix:
                 if length_hint(stream):
                     heappush(heap, (key, None, sequence, stream, None, None))
             if policy is not None and len(ids) == len(page.device) == 1 and shortage > 0 and not extra_batch:
-                cb, cold, _, _ = policy.tier_costs(owner)
+                retention, _, cb, _, cold = policy.tier_costs(owner)
                 store_cost = write_cost + cb
-                direct_cold = backed is None and (controller is None or cold < store_cost) and cold_safe(page)
+                direct_cold = (
+                    retention < 2 and backed is None and (controller is None or cold < store_cost) and cold_safe(page)
+                )
                 released = index.released(page)
                 direct_store = backed is None and controller is not None and not released and store_cost <= cold
                 if direct_store:
                     victim = None if host_free else host_victim(cold_only=False, max_price=cold - store_cost)
                     if not host_free and victim is None:
                         direct_store = False
-                        direct_cold = cold_safe(page)
+                        direct_cold = retention < 2 and cold_safe(page)
                 if direct_store:
                     walk = [(page, ids[0])]
                     cursor = page
@@ -1144,8 +1216,8 @@ class HiRadix:
                             else None
                         )
                         discard_cold = False
-                        if policy is not None:
-                            cb, c_cold, _, _ = policy.tier_costs(owner)
+                        if policy is not None and retention < 2:
+                            _, _, cb, _, c_cold = policy.tier_costs(owner)
                             c_store = float("inf")
                             if controller and (host_free or victim is not None):
                                 c_store = write_cost + cb
@@ -1571,7 +1643,7 @@ class HiRadix:
             queued = policy.state.queued.get(request_id)
             if queued is not None and queued.program is not None:
                 policy.state.restored[queued.program] = self.v8.now
-                self.v8.changed(queued.program, None)
+                policy.invalidate_prices()
         edges = self._exclusive_load_edges.get(request_id)
         if not edges:
             return
@@ -1910,6 +1982,8 @@ class _TierIndex:
             index.revision += 1
             if len(self.replicas(page)) == 1:
                 index.invalidate_path(page, index.paths)
+                if not self.host and page.host_ready:
+                    index._sync_host_only(page)
             if block_id in self.ready:
                 index.ready(page, 1, self.host)
         # Adding a pinned replica cannot create an eligible leaf. Existing
@@ -1940,16 +2014,14 @@ class _TierIndex:
             return
         bucket = index.by_node.get(page)
         if self.host:
-            only = page.host_ready if page in self.leaves else 0
-            if bucket is not None:
-                bucket.host_only += only - page.host_only
-                if index.v9 is not None and bool(only) != bool(page.host_only):
-                    if only:
+            is_leaf = bool(page.host_ready) and page in self.leaves
+            if is_leaf != page.is_host_leaf:
+                if bucket is not None:
+                    if is_leaf:
                         bucket.host_leaves[page] = None
                     else:
                         del bucket.host_leaves[page]
-                    index.track_reclaimable(bucket)
-            page.host_only = only
+                page.is_host_leaf = is_leaf
         elif index.v9 is not None:
             backing = int(bool(page.host_ready)) if page in self.leaves else None
             if backing != page.leaf_backing:
@@ -2021,6 +2093,8 @@ class _TierIndex:
         del replicas[block_id]
         if index is not None and not replicas:
             index.invalidate_path(page, index.paths)
+            if not self.host and page.host_ready:
+                index._sync_host_only(page)
         if not self.host:
             # Explicit invalidation can remove even a pinned canonical replica.
             if self.tree.attached_hbm_prefixes and self.pool.blocks[block_id].ref_cnt:

@@ -713,7 +713,7 @@ class MoriScheduler(Scheduler):
         if request.num_tokens + self.num_sampled_tokens_per_step > self.max_model_len:
             return None, "native_prompt_limit"
         index = tree.v8
-        memoize = index.v9 is not None and bypass and not cold and match is None and not request.num_computed_tokens
+        memoize = index.v9 is not None and not cold and match is None and not request.num_computed_tokens
         if memoize:
             revision = (
                 index.revision,
@@ -726,7 +726,7 @@ class MoriScheduler(Scheduler):
             if revision != index.offer_revision:
                 index.offers.clear()
                 index.offer_revision = revision
-            key = request.request_id, request.num_tokens, request.max_tokens
+            key = request.request_id, request.num_tokens, request.max_tokens, bypass
             if (offer := index.offers.get(key)) is not None:
                 return offer, None
         if match is None:
@@ -820,6 +820,17 @@ class MoriScheduler(Scheduler):
                 return "reclaim_unavailable", deficit, overlap
         return None, deficit, overlap
 
+    def _v9_commitment_breach(self, request, ledger, free, resident):
+        """Prove a dense offer cannot fit even if every hot page is reclaimed."""
+        tree = self.tree_cache
+        if not self.dense_kv or tree._loading or request.num_tokens >= self.max_model_len:
+            return None
+        local, _, _ = tree.peek_prefix(request, cache=True)
+        horizon, _ = ledger.horizon(request, 0, 0, solo=not ledger.requests)
+        demand = max(0, horizon - local - ledger.manager.v8_attached(request.request_id))
+        watermark = ledger.manager.watermark_blocks if self.running else 0
+        return horizon if resident + demand + watermark > free else None
+
     def _v8_prepare_prefill(self, offer):
         tree = self.tree_cache
         context = offer.protection
@@ -843,7 +854,7 @@ class MoriScheduler(Scheduler):
         free = pool.get_num_free_blocks()
         unused = tree.device.free_uncached()
         hot = tree.v8.hot_count(free, unused, pool.num_gpu_blocks - 1)
-        tree.v8.protection = V8Protection(protect_hot=tree.v8.v9 is None and outstanding + hot <= free)
+        tree.v8.protection = V8Protection(protect_hot=outstanding + hot <= free)
         try:
             limit = selected.remaining(self._prefill_step_budget())
             if prefill:
@@ -876,6 +887,20 @@ class MoriScheduler(Scheduler):
             for block_id, references in counts.items()
             if pool.blocks[block_id].ref_cnt == references and block_id not in pool._reuse_watchers
         )
+
+    def _v9_drain_room(self, ledger, witness, free):
+        tree = self.tree_cache
+        policy = tree.v8.v9
+        retired = witness.retire(ledger.requests.keys())
+        survivors = ledger.requests.keys() - retired.blockers
+        attached = sum(ledger.manager.v8_attached(rid) for rid in survivors)
+        if retired != tree.v8.drain:
+            released = self._v8_project_release(ledger, retired.blockers, frozenset())
+            policy.drain_room = min(tree.device.pool.num_gpu_blocks - 1, free + len(released) + attached)
+        tree.v8.drain = retired
+        charge = attached + sum(ledger.outstanding[rid] for rid in survivors)
+        spare = len(survivors) + ledger.external_slots + 1 < self.max_num_active_reqs
+        return policy.drain_room - charge - policy.tail_horizon - ledger.manager.watermark_blocks if spare else -1
 
     def _v8_drain_fits(self, tail, ledger, witness, younger=None, *, expired=None):
         tree = self.tree_cache
@@ -1318,8 +1343,6 @@ class MoriScheduler(Scheduler):
                             if v9 is None
                             else v9.admissions(self, selected, waiting, holding, ledger, batch)
                         )
-                    if v9 is not None and batch.tokens and not tree.evictions_pending():
-                        self._v8_resident(selected, decode, ledger, batch, prefill=False)
                     _, outstanding = self.get_request_counts()
                     self.prefill_capacity_bound = outstanding > len(self.deferred_waiting)
                 if not selected.tokens:

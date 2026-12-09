@@ -25,21 +25,10 @@ def ema(old, new):
 
 @dataclass(slots=True)
 class Survival:
-    scale: float = 3.5
     returned: float = 0.85
-    closed_exposure: float = 0.0
-    closed_returns: float = 0.0
 
-    def refresh(self, open_exposure):
-        self.scale = min(60.0, max(1.0, (self.closed_exposure + open_exposure) / max(1.0, self.closed_returns)))
-
-    def close(self, age, returned):
-        self.closed_exposure = 0.98 * self.closed_exposure + min(120.0, max(0.0, age))
-        self.closed_returns = 0.98 * self.closed_returns + int(returned)
+    def close(self, returned):
         self.returned = ema(self.returned, float(returned))
-
-    def within(self, age, horizon):
-        return self.returned * (1 - (1 + horizon / (self.scale + age)) ** -1.2)
 
 
 @dataclass(slots=True)
@@ -50,7 +39,7 @@ class PhysicalSeconds:
     bw_h2d: float = 25e9
     bw_d2h: float = 25e9
     page_bytes: int = 0
-    width: float = 1.0
+    width: float = 2.0
     step: float = 0.009
     variance: float = 0.5
     covariance: float = 0.0005
@@ -65,6 +54,12 @@ class PhysicalSeconds:
     def transfer(self, pages, page_size, direction):
         bw = self.bw_h2d if direction == "h2d" else self.bw_d2h
         return pages * (self.page_bytes / bw if self.page_bytes else page_size * 2e-6)
+
+    def hold_seconds(self, pages: int, page_size: int, p_cont: float) -> float:
+        rt_dma = self.transfer(pages, page_size, "d2h") + self.transfer(pages, page_size, "h2d")
+        b = max(1.0, self.width)
+        gain_rate = self.t0 / (b * (b + 1.0) * (self.t0 + b * self.cb))
+        return min(6.0, max(0.25, p_cont * rt_dma / max(0.05, gain_rate)))
 
     def observe_dma(self, direction, byte_count, cuda_ms):
         if byte_count and cuda_ms is not None and isfinite(cuda_ms) and cuda_ms > 0:
@@ -116,23 +111,20 @@ class Latency:
 @dataclass
 class CleanJointV9State(CleanJointV8State):
     aging_threshold_s: ClassVar[None] = None
+    physical: PhysicalSeconds | None = None
+    page_size: int = 16
     prefixes: dict = field(default_factory=dict)
-    continuation: dict = field(default_factory=dict)
     restored: dict = field(default_factory=dict)
     survival: Survival = field(default_factory=Survival)
 
     def hold_time(self, program, turns):
-        return 0.0
-
-    def p_cont(self, ref):
-        return self.continuation.get(ref, 0.85)
+        pages = max(1, program.last_tokens // self.page_size)
+        cert = 0.5 if turns <= 1 else min(1.0, max(0.5, self.survival.returned))
+        return (self.physical or PhysicalSeconds()).hold_seconds(pages, self.page_size, cert)
 
     def observe_prefix(self, ref, hashes):
         previous = self.prefixes.get(ref, ())
-        shared = bisect_left(range(min(len(previous), len(hashes))), True, key=lambda i: previous[i] != hashes[i])
-        if previous:
-            self.continuation[ref] = max(0.15, ema(self.p_cont(ref), shared / len(previous)))
-        return shared
+        return bisect_left(range(min(len(previous), len(hashes))), True, key=lambda i: previous[i] != hashes[i])
 
 
 class CleanJointV9Strategy(CleanJointV8Strategy):
@@ -140,16 +132,16 @@ class CleanJointV9Strategy(CleanJointV8Strategy):
         state = factors.global_factors
         program = factors.for_program(event.program)
         if program is not None and program.acting_since is not None:
-            state.survival.close(event.occurred_at_monotonic_s - program.acting_since, True)
+            state.survival.close(True)
         super().on_request_arrived(factors, event)
 
     def on_program_released(self, factors, event):
         state = factors.global_factors
         program = factors.for_program(event.program)
         if program is not None and program.acting_since is not None:
-            state.survival.close(event.occurred_at_monotonic_s - program.acting_since, False)
-        for observations in (state.prefixes, state.continuation, state.restored):
-            observations.pop(event.program, None)
+            state.survival.close(False)
+        state.prefixes.pop(event.program, None)
+        state.restored.pop(event.program, None)
         super().on_program_released(factors, event)
 
 

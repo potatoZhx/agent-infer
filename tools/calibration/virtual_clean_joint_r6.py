@@ -198,6 +198,7 @@ def replay(source, output):
             result = owner.schedule()
             tokens = result.num_scheduled_tokens
             counts["preemptions"] += len(result.preempted_req_ids)
+            counts["failed_decodes"] += len(owner.failed_decodes)
             assert not result.preempted_req_ids and not owner.failed_decodes, sorted(owner.failed_decodes)
             assert tokens, (clock, len(active), tree.device.free_uncached(), len(owner.running))
             ack_loads()
@@ -244,18 +245,19 @@ def replay(source, output):
                 print(json.dumps(dict(counts)), flush=True)
     report = dict(counts, virtual_makespan_s=clock - 100, **policy.report(PAGE_BYTES))
     report["max_return_age_s"] = max_return_age
-    report["survival_scale_s"] = policy.state.survival.scale
+    report["survival_returned"] = policy.state.survival.returned
     report["virtual_phases_s"] = dict(phases)
     report["decode_batch_size"] = counts["decode_sequences"] / counts["decode_steps"]
     report["passed"] = (
         counts["completed"] == 2435
         and not counts["preemptions"]
+        and not counts["failed_decodes"]
         and not report["future_oracle_reads"]
         and report["loser_plans"] == 0
         and report["winner_plans"] <= 1
         and report["decode_batch_size"] > 1.5
         and report["pos"] > 0
-        and report["virtual_makespan_s"] <= 3195.8
+        and report["virtual_makespan_s"] <= 3_164.17
         and report["quote_ns"]["p99"] < 20_000
         and report["sched_cpu_ns"]["p99"] < 500_000
     )

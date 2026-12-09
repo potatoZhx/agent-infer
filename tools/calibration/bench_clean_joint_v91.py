@@ -14,12 +14,10 @@ from math import ceil
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
-from unittest.mock import patch
 
 from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.v1.request import RequestStatus
 
-from agentinfer.agentcache.mori import clean_joint_v9
 from agentinfer.agentcache.mori.bridge import MoriSyncSchedulerBridge
 from agentinfer.agentcache.mori.schedule_batch import ScheduleBatch
 from agentinfer.scheduling.clean_joint.v9 import Latency
@@ -27,6 +25,7 @@ from tests.agentcache.mori.helpers import _request, backup
 from tests.agentcache.mori.test_clean_joint_v8_engine import (
     add_acting_program,
     add_request,
+    age_waiter,
     cpu_forward,
     insert_v8,
     install_cpu_writeback,
@@ -67,32 +66,29 @@ def measure(name, output, warmup, ticks):
     controller = install_cpu_writeback(tree)
     controller.inline_eviction_writeback = lambda *_: None
 
-    # Drive the real Stage A scheduler and allocator. The Stage B projection
-    # sees disjoint group tables drawn from the same pinned pool slots.
+    # The dense CPU allocator uses a single table. Give the native drain
+    # projection disjoint group tables over the same physical slots.
     table = owner.kv_cache_manager.coordinator.single_type_managers[0].req_to_blocks
-    release = clean_joint_v9.finite_release
-    release_calls = 0
-    projected = {}
+    project_release = owner._v8_project_release
+    projections = 0
+    managers = [SimpleNamespace(req_to_blocks={}) for _ in range(groups)]
+    grouped_ledger = SimpleNamespace(
+        manager=SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=managers))
+    )
 
-    def release_with_groups(tree, ledger, *args, **kwargs):
-        nonlocal release_calls
-        release_calls += 1
-        rid = args[0].request_id
-        if rid not in projected or projected[rid][0] != len(table[rid]):
-            managers = [
-                SimpleNamespace(block_size=tree.page_size * groups, req_to_blocks={rid: table[rid][group::groups]})
-                for group in range(groups)
-            ]
-            projected[rid] = len(table[rid]), managers
-        _, managers = projected[rid]
-        geometry = SimpleNamespace(
-            requests=ledger.requests,
-            outstanding=ledger.outstanding,
-            manager=SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=managers)),
-        )
-        return release(tree, geometry, *args, **kwargs)
+    def project_groups(ledger, blockers, protected):
+        nonlocal projections
+        projections += 1
+        for group, manager in enumerate(managers):
+            manager.req_to_blocks = {rid: table[rid][group::groups] for rid in blockers}
+        return project_release(grouped_ledger, blockers, protected)
+
+    owner._v8_project_release = project_groups
 
     owners = [add_acting_program(tree, f"cached-{i}", since=monotonic() - 1 - i / 16, hold_s=0) for i in range(24)]
+    for ref in owners[:12]:
+        tree.v8.factors.for_program(ref).acting_since = None
+    reclaimable_owners = owners[12:]
     resident = _request("resident", (), 48 * groups * owner.block_size, max_tokens=256)
     add_request(owner, resident, "resident", program="resident")
     while resident.num_computed_tokens < resident.num_prompt_tokens:
@@ -113,19 +109,30 @@ def measure(name, output, warmup, ticks):
         # Return the physical snapshot to pressure outside the timed tick.
         room = tree.device.free_uncached() - 96
         if room > 0:
-            insert_v8(tree, [next(keys) for _ in range(room)], owners[next(keys) % len(owners)])
+            ref = reclaimable_owners[next(keys) % len(reclaimable_owners)]
+            insert_v8(tree, [next(keys) for _ in range(room)], ref)
+
+    preemptions = failed_decodes = 0
 
     def tick(index):
+        nonlocal preemptions, failed_decodes
         requested_pressure = index % 5 != 0
+        if index % 256 == 0:
+            tail = _request(f"tail-{index}", (), (capacity - 2) * owner.block_size, max_tokens=16)
+            owner.add_request(tail)
+            age_waiter(owner, tail, 21)
         for candidate in range(6):
             pages = (98 + (index + candidate * 3) % 26) if requested_pressure else (2 + candidate * 2)
             add_request(owner, _request(f"{index}-{candidate}", (), pages * owner.block_size - 1, max_tokens=16))
         result = owner.schedule()
-        assert not result.preempted_req_ids and not owner.failed_decodes
+        preemptions += len(result.preempted_req_ids)
+        failed_decodes += len(owner.failed_decodes)
+        assert not preemptions and not failed_decodes
         policy.forward_steps.clear()
         scheduled = result.num_scheduled_tokens
-        assert scheduled.get("resident") == 1
-        resident.num_computed_tokens -= 1
+        resident_tokens = scheduled.get("resident", 0)
+        assert scheduled and resident_tokens <= 1
+        resident.num_computed_tokens -= resident_tokens
         for request in tuple(owner.waiting):
             owner.waiting.remove_request(request)
             del owner.requests[request.request_id]
@@ -137,17 +144,16 @@ def measure(name, output, warmup, ticks):
             tree.forget_v8_child(request.request_id)
         del owner.running[1:]
         restore_cache()
-        return requested_pressure, policy.pressured, len(scheduled) - 1
+        return requested_pressure, bool(policy.winner_plans), len(scheduled) - bool(resident_tokens)
 
     freeze_gc_heap()
-    with patch.object(clean_joint_v9, "finite_release", release_with_groups):
-        for index in range(warmup):
-            tick(index)
-        policy.sched_cpu_ns = cpu = Samples()
-        policy.native_quote_ns = quotes = Samples()
-        policy.inline_dma_ns = dma = Samples()
-        start_release = release_calls
-        signals = [tick(index + warmup) for index in range(ticks)]
+    for index in range(warmup):
+        tick(index)
+    policy.sched_cpu_ns = cpu = Samples()
+    policy.native_quote_ns = quotes = Samples()
+    policy.inline_dma_ns = dma = Samples()
+    start_projections = projections
+    signals = [tick(index + warmup) for index in range(ticks)]
     path = output / f"{name}-ticks.csv"
     with path.open("w", newline="") as stream:
         writer = csv.writer(stream)
@@ -166,7 +172,8 @@ def measure(name, output, warmup, ticks):
 
     assert len(cpu.raw) == len(quotes.raw) == ticks
     assert sum(pressured for _, pressured, _ in signals) >= ticks // 2
-    assert release_calls > start_release
+    assert projections > start_projections
+    assert not policy.loser_plans and policy.max_winner_plans == 1
     pressured = [i for i, flag in enumerate(signals) if flag[1]]
     return {
         "slots": capacity,
@@ -176,7 +183,13 @@ def measure(name, output, warmup, ticks):
         "warmup": warmup,
         "admissions": sum(row[2] for row in signals),
         "pressured_admissions": sum(signals[i][2] for i in pressured),
-        "release_calls": release_calls - start_release,
+        "grouped_drain_projections": projections - start_projections,
+        "preemptions": preemptions,
+        "failed_decodes": failed_decodes,
+        "future_oracle_reads": policy.state.future_oracle_reads,
+        "loser_plans": policy.loser_plans,
+        "max_winner_plans": policy.max_winner_plans,
+        "winner_plans_total": policy.total_winner_plans,
         "sched_cpu_ns": stats(cpu.raw),
         "quote_ns": stats(quotes.raw),
         "pressured_sched_cpu_ns": stats(cpu.raw[i] for i in pressured),
