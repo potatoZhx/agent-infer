@@ -1450,3 +1450,102 @@ def test_r6_store_walk_matches_heap_plan_at_parent_boundary(boundary):
     assert tree.host.free_uncached() == (0 if boundary == "host" else 1)
     assert stem.block_id in tree.device.by_id
     assert all(block.block_id not in tree.device.by_id for block in (parent, leaf))
+
+
+def test_r61_certificate_skips_equal_gain_and_replans_for_larger_gain(cpu_worker, monkeypatch):
+    from agentinfer.agentcache.mori import clean_joint_v9
+
+    owner = make_owner(MoriSyncSchedulerBridge, 512, version="v9")
+    tree, resident = owner.tree_cache, _request("resident", (), 17, max_tokens=128)
+    policy = tree.v8.v9
+    add_request(owner, resident)
+    assert owner.schedule().num_scheduled_tokens == {"resident": 17}
+    resident.append_output_token_ids(1)
+    insert_v8(tree, range(1, 511))
+    add_request(owner, _request("waiter", (), 500, max_tokens=80))
+    gain, planned = 0.5, []
+    native_plan = tree.plan_v8
+
+    def plan(shortage, context, **kwargs):
+        planned.append(context.request.request_id)
+        return native_plan(shortage, context, **kwargs)
+
+    monkeypatch.setattr(tree, "plan_v8", plan)
+    monkeypatch.setattr(policy, "snapshot", lambda: (0, 0, 0, 0, 0))
+    monkeypatch.setattr(policy, "quote", lambda *args: (0.0, 0.0))
+    monkeypatch.setattr(policy, "exact_loss", lambda plan, dd: 0.5)
+    monkeypatch.setattr(clean_joint_v9, "batching_gain", lambda *args: gain)
+
+    assert owner.schedule().num_scheduled_tokens == {"resident": 1}
+    assert planned == ["waiter"]
+    resident.num_computed_tokens -= 1
+    assert owner.schedule().num_scheduled_tokens == {"resident": 1}
+    assert planned == ["waiter"] and policy.certificate_hits == 1
+    resident.num_computed_tokens -= 1
+    gain = 0.51
+    assert set(owner.schedule().num_scheduled_tokens) == {"resident", "waiter"}
+    assert planned == ["waiter", "waiter"]
+
+
+def test_r61_drain_allows_safe_backfill_and_prioritizes_large_tail(cpu_worker):
+    owner = make_owner(MoriSyncSchedulerBridge, 4096, threads=4, version="v9")
+    running = _request("blocker", (), 30_000, max_tokens=128)
+    add_request(owner, running)
+    while running.num_computed_tokens < running.num_prompt_tokens:
+        assert owner.schedule().num_scheduled_tokens
+    running.append_output_token_ids(1)
+
+    tail = _request("tail", (), 43_000, max_tokens=16)
+    young = _request("young", (), 512, max_tokens=64)
+    oversized = _request("oversized-backfill", (), 24_000, max_tokens=64)
+    for request in (tail, young, oversized):
+        add_request(owner, request)
+    age_waiter(owner, tail, 21)
+    assert set(owner.schedule().num_scheduled_tokens) == {"blocker", "young"}
+    assert owner.tree_cache.v8.drain.blockers == {"blocker"}
+    assert "oversized-backfill" not in owner.schedule().num_scheduled_tokens
+    assert owner.tree_cache.v8.drain.blockers == {"blocker"}
+
+    owner.running.remove(running)
+    owner._inflight_prefills.discard(running)
+    running.status = RequestStatus.FINISHED_ABORTED
+    owner.requests.pop(running.request_id)
+    owner.kv_cache_manager.free(running)
+    assert "tail" in owner.schedule().num_scheduled_tokens
+    assert owner.tree_cache.v8.drain is None and not owner.failed_decodes
+
+
+def test_r61_released_host_suffix_is_cold_dropped_under_v9():
+    tree = make_owner(MoriSyncSchedulerBridge, 24, version="v9", host_pages=2).tree_cache
+    install_cpu_writeback(tree)
+    ref = add_acting_program(tree, "released", since=0, hold_s=0)
+    stem, leaf = insert_v8(tree, (1, 2), ref)
+    (copy,) = backup(tree, [leaf])
+    tree.device.pool.evict_blocks({leaf.block_id})
+    tree.placement.release(ref)
+    tree.v8.retire(ref)
+    context = V8Protection(protect_hot=False, request=_request("donor", (), 16))
+    plan = tree.plan_v8(1, context)
+    assert plan.discard == [stem.block_id] and not plan.stores
+    assert plan.host_victims == [copy.block_id] and plan.steps == [(stem.block_id, 1)]
+    assert tree.v9_reachable(plan, context) and tree.stage_v8(1, context, plan=plan) == ()
+    assert not tree.pages
+
+
+def test_r61_full_host_store_walk_matches_heap_plan():
+    tree = make_owner(MoriSyncSchedulerBridge, 24, version="v9", host_pages=3).tree_cache
+    controller = install_cpu_writeback(tree)
+    controller.inline_eviction_writeback = lambda *_: None
+    host_sources = insert_v8(tree, (1, 2, 3))
+    copies = backup(tree, host_sources)
+    tree.device.pool.evict_blocks({block.block_id for block in host_sources})
+    ref = add_acting_program(tree, "returning", since=0, hold_s=0)
+    tree.v8.v9.state.prefixes[ref] = (b"prefix",) * 500
+    stem, parent, leaf = insert_v8(tree, (4, 5, 6), ref)
+    context = V8Protection(device=frozenset({stem.block_id}), protect_hot=False)
+    assert tree.host.free_uncached() == 0
+    plan = tree.plan_v8(2, context)
+    assert plan == tree.plan_v8(2, context, extra_batch=1)
+    assert plan.stores == [leaf.block_id, parent.block_id]
+    assert plan.host_victims == [copies[2].block_id, copies[1].block_id]
+    assert tree.v9_reachable(plan, context) and tree.stage_v8(2, context, plan=plan) == ()

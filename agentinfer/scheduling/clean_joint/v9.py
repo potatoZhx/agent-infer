@@ -3,10 +3,11 @@
 
 """Causal GPU-second accounting for CleanJoint R6."""
 
+from bisect import bisect_left
 from collections import Counter
 from dataclasses import dataclass, field
-from itertools import combinations
-from math import inf, isfinite, log2
+from itertools import accumulate
+from math import isfinite, log2
 from typing import ClassVar
 
 from agentinfer.scheduling.clean_joint.core import quadratic_prefill_cost
@@ -14,25 +15,8 @@ from agentinfer.scheduling.clean_joint.v8 import CleanJointV8Components, CleanJo
 from agentinfer.scheduling.factors import StrategyFactors
 
 
-def batching_gain(first, longest, incoming, t0, x_now=0.0, x_delay=0.0):
-    return (max(longest, first + incoming) - max(longest, incoming)) * t0 + x_delay - x_now
-
-
-def deficits(need, free, unused_reserve, garbage=0):
-    return max(0, need - free), max(0, need - free - unused_reserve - garbage)
-
-
-def small_cover(units, deficit):
-    """Exact loss for up to three disjoint, indivisible reclaim units."""
-    return min(
-        (
-            sum(cost for _, cost in group)
-            for n in range(4)
-            for group in combinations(units, n)
-            if sum(pages for pages, _ in group) >= deficit
-        ),
-        default=inf,
-    )
+def batching_gain(first, longest, incoming, t0):
+    return (max(longest, first + incoming) - max(longest, incoming)) * t0
 
 
 def ema(old, new):
@@ -43,6 +27,17 @@ def ema(old, new):
 class Survival:
     scale: float = 3.5
     returned: float = 0.85
+    closed_exposure: float = 0.0
+    closed_returns: int = 0
+
+    def refresh(self, open_exposure):
+        exposure = self.closed_exposure + open_exposure
+        self.scale = min(60.0, max(1.0, exposure / max(1.0, self.closed_returns)))
+
+    def close(self, age, returned):
+        self.closed_exposure += max(0.0, age)
+        self.closed_returns += returned
+        self.returned = ema(self.returned, float(returned))
 
     def within(self, age, horizon):
         return self.returned * (1 - (1 + horizon / (self.scale + age)) ** -1.2)
@@ -80,7 +75,7 @@ class PhysicalSeconds:
     def observe_step(self, dt, prefill, decode, marginal):
         if not prefill and decode:
             dw, dy = decode - self.width, min(dt, 0.25) - self.step
-            self.width, self.step = ema(self.width, decode), ema(self.step, min(dt, 0.25))
+            self.width, self.step = ema(self.width, decode), self.step + 0.1 * dy
             self.variance = 0.9 * self.variance + 0.09 * dw * dw
             self.covariance = 0.9 * self.covariance + 0.09 * dw * dy
             if self.variance >= 0.05:
@@ -89,47 +84,42 @@ class PhysicalSeconds:
         elif prefill >= 1024 and marginal:
             model = self.t0 + decode * self.cb
             self.s_pf = ema(self.s_pf, min(100.0, max(1.0, (dt - model) / marginal)))
-        # Workload flux uses completed contexts and logical prefix growth.
         decay = min(dt / 60, 1.0)
         self.context_flux = (1 - decay) * self.context_flux + self.context_pages / 60
         self.new_flux = (1 - decay) * self.new_flux + self.new_pages / 60
         self.context_pages = self.new_pages = 0
 
     def horizons(self, hbm, dram):
-        return (
-            max(2.0, hbm / (self.context_flux + hbm / 10)),
-            max(30.0, (hbm + dram) / (self.new_flux + (hbm + dram) / 120)),
-        )
+        total = hbm + dram
+        return max(2.0, hbm / (self.context_flux + hbm / 10)), max(30.0, total / (self.new_flux + total / 120))
 
 
 class Latency:
     def __init__(self):
         self.buckets = Counter()
-        self.maximum = self.count = 0
+        self.maximum = 0
 
     def observe(self, ns):
         self.buckets[int(log2(max(1, ns)) * 16)] += 1
         self.maximum = max(self.maximum, ns)
-        self.count += 1
 
     def summary(self):
-        result = {"p50": 0, "p99": 0, "max": self.maximum, "count": self.count}
-        for name, fraction in (("p50", 0.5), ("p99", 0.99)):
-            rank = self.count * fraction
-            for bucket, count in sorted(self.buckets.items()):
-                rank -= count
-                if rank <= 0:
-                    result[name] = min(self.maximum, round(2 ** ((bucket + 1) / 16)))
-                    break
-        return result
+        buckets = sorted(self.buckets)
+        counts = list(accumulate(self.buckets[b] for b in buckets))
+        total = counts[-1] if counts else 0
+        values = {"count": total, "max": self.maximum}
+        for name, rank in (("p50", total * 0.5), ("p99", total * 0.99)):
+            upper = 2 ** ((buckets[bisect_left(counts, rank)] + 1) / 16) if total else 0
+            values[name] = min(self.maximum, round(upper))
+        return values
 
 
 @dataclass
 class CleanJointV9State(CleanJointV8State):
-    future_oracle_reads: ClassVar[int] = 0
     aging_threshold_s: ClassVar[None] = None
     prefixes: dict = field(default_factory=dict)
     continuation: dict = field(default_factory=dict)
+    restored: dict = field(default_factory=dict)
     survival: Survival = field(default_factory=Survival)
 
     def hold_time(self, program, turns):
@@ -157,19 +147,16 @@ class CleanJointV9Strategy(CleanJointV8Strategy):
         state = factors.global_factors
         program = factors.for_program(event.program)
         if program is not None and program.acting_since is not None:
-            age = min(120.0, max(0.25, event.occurred_at_monotonic_s - program.acting_since))
-            scale = state.survival.scale
-            state.survival.scale = min(60.0, max(0.5, scale * (age / scale) ** 0.1))
-            state.survival.returned = ema(state.survival.returned, 1.0)
+            state.survival.close(event.occurred_at_monotonic_s - program.acting_since, True)
         super().on_request_arrived(factors, event)
 
     def on_program_released(self, factors, event):
         state = factors.global_factors
         program = factors.for_program(event.program)
         if program is not None and program.acting_since is not None:
-            state.survival.returned = ema(state.survival.returned, 0.0)
-        state.prefixes.pop(event.program, None)
-        state.continuation.pop(event.program, None)
+            state.survival.close(event.occurred_at_monotonic_s - program.acting_since, False)
+        for observations in (state.prefixes, state.continuation, state.restored):
+            observations.pop(event.program, None)
         super().on_program_released(factors, event)
 
 

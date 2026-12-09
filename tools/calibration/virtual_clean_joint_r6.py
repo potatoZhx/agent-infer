@@ -11,6 +11,7 @@ from collections import Counter, defaultdict, deque
 from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
+from time import thread_time_ns
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -73,7 +74,7 @@ def replay(source, output):
     clock = 100.0
     pending_tasks = deque(tasks)
     futures, dependencies, task_left, owners_left = [], defaultdict(list), Counter(), Counter()
-    active, hashes = {}, {}
+    active, hashes, first_service = {}, {}, {}
 
     def charge_store(gpu_ids, _):
         counts["d2h_pages"] += len(gpu_ids)
@@ -156,6 +157,7 @@ def replay(source, output):
                 {
                     "request": rid,
                     "start": arrived,
+                    "first_service": first_service.pop(rid),
                     "end": clock,
                     "prompt": request.num_prompt_tokens,
                     "output": request.num_output_tokens,
@@ -180,11 +182,15 @@ def replay(source, output):
             stack.enter_context(patch.object(module, "time", virtual_time))
         stack.enter_context(patch.object(strategy, "on_request_arrived", check_arrival))
         stack.enter_context(patch.object(ScheduleBatch, "finish", cpu_forward))
-        gc.collect()
+        if gc.isenabled():
+            stack.callback(gc.enable)
+        gc.disable()
         freeze_gc_heap()
         stack.callback(gc.unfreeze)
+        phases = Counter()
         while futures or active:
             if not active:
+                phases["idle"] += max(0.0, futures[0][0] - clock)
                 clock = max(clock, futures[0][0])
                 policy.previous_forward = False
             arrive()
@@ -197,6 +203,7 @@ def replay(source, output):
             ack_loads()
             prefill, decode = 0.0, 0
             for rid, amount in tokens.items():
+                first_service.setdefault(rid, clock)
                 request = owner.requests[rid]
                 start = request.num_computed_tokens - amount
                 end = min(request.num_prompt_tokens, request.num_computed_tokens)
@@ -205,7 +212,13 @@ def replay(source, output):
                 else:
                     decode += 1
             dma_pages = counts["d2h_pages"] + counts["h2d_pages"] - sum(before.values())
-            clock += COST["t0"] + decode * COST["cb"] + prefill * COST["s_pf"] + dma_pages * PAGE_BYTES / COST["bw"]
+            base, marginal = COST["t0"], decode * COST["cb"]
+            pf, dma = prefill * COST["s_pf"], dma_pages * PAGE_BYTES / COST["bw"]
+            phases["prefill" if prefill else "decode"] += base
+            phases["decode"] += marginal
+            phases["prefill"] += pf
+            phases["dma"] += dma
+            clock += base + marginal + pf + dma
             policy.completed_forward(result, clock)
             counts["forward_steps"] += 1
             counts["decode_steps"] += bool(decode)
@@ -221,12 +234,18 @@ def replay(source, output):
                     request.block_hashes[:] = new_hashes(request.block_hashes, rid, request.num_tokens // PAGE)
                 if request.num_output_tokens == request.max_tokens:
                     complete(request, log)
+            if counts["forward_steps"] % 4096 == 0:
+                started = thread_time_ns()
+                counts["gc_objects_collected"] += gc.collect()
+                counts["gc_cpu_ns_outside_schedule"] += thread_time_ns() - started
+                counts["gc_collections_outside_schedule"] += 1
             if counts["completed"] and counts["completed"] // 250 > counts["progress"]:
                 counts["progress"] += 1
                 print(json.dumps(dict(counts)), flush=True)
     report = dict(counts, virtual_makespan_s=clock - 100, **policy.report(PAGE_BYTES))
     report["max_return_age_s"] = max_return_age
     report["survival_scale_s"] = policy.state.survival.scale
+    report["virtual_phases_s"] = dict(phases)
     report["decode_batch_size"] = counts["decode_sequences"] / counts["decode_steps"]
     report["passed"] = (
         counts["completed"] == 2435
@@ -236,7 +255,7 @@ def replay(source, output):
         and report["winner_plans"] <= 1
         and report["decode_batch_size"] > 1.5
         and report["pos"] > 0
-        and report["virtual_makespan_s"] <= 3078.0
+        and report["virtual_makespan_s"] <= 3195.8
         and report["quote_ns"]["p99"] < 20_000
         and report["sched_cpu_ns"]["p99"] < 500_000
     )

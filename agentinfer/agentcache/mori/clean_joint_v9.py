@@ -3,7 +3,7 @@
 
 """CleanJoint R6 native admission, bucket quotes, and winner validation."""
 
-from bisect import bisect_left
+from heapq import heapify, heappop
 from itertools import chain
 from math import inf
 from operator import itemgetter
@@ -11,74 +11,71 @@ from time import perf_counter_ns, thread_time_ns
 
 from agentinfer.agentcache.mori.hiradix import LOAD_BACK_THRESHOLD
 from agentinfer.agentcache.mori.programs import request_program
-from agentinfer.scheduling.clean_joint.v9 import Latency, PhysicalSeconds, batching_gain, deficits, ema, small_cover
+from agentinfer.scheduling.clean_joint.v8 import DrainWitness
+from agentinfer.scheduling.clean_joint.v9 import Latency, PhysicalSeconds, batching_gain, ema
 
 
-def quote_curve(rows, host_free, write, protected_host):
-    """Price a reclaim prefix while consuming disjoint Host credits."""
-    supply, unbacked, host = [], [], []
-    for backed, remaining, only, cb, cold, ch in rows:
-        if backed:
-            supply.append((cb, backed))
-        if remaining:
-            unbacked.append((cb, cold, remaining))
-        if only:
-            host.append((ch, only))
-    closed = [(n, n * rate) for rate, n in supply] if len(rows) <= 3 else ()
-    host.sort()
-    credit, available, ch = 0, host_free, 0.0
-    for cb, cold, remaining in sorted(unbacked):
-        while remaining:
-            while not available and credit < len(host):
-                ch, pages = host[credit]
-                credit += 1
-                skip = min(protected_host, pages)
-                protected_host -= skip
-                available = pages - skip
-            store = write + cb + ch
-            if not available or store >= cold:
-                supply.append((cold, remaining))
+def quote_curve(rows, host_free, write):
+    """Assign Host slots by savings and index the resulting physical supply."""
+    fixed = [(cb, n) for n, _, _, cb, _, _ in rows if n]
+    choices = [(write + cb - cold, write + cb, cold, n) for _, n, _, cb, cold, _ in rows if n]
+    fixed.extend((cold, n) for loss, _, cold, n in choices if loss >= 0)
+    host = sorted((ch, n) for _, _, n, _, _, ch in rows if n)
+    unbacked = sorted(row for row in choices if row[0] < 0)
+
+    def supplies(protected):
+        yield from fixed
+        credits = iter(host)
+        available, ch = host_free, 0.0
+        for _, store, cold, remaining in unbacked:
+            while remaining:
+                if not available and (credit := next(credits, None)) is not None:
+                    ch, pages = credit
+                    skipped = min(pages, protected)
+                    protected -= skipped
+                    available = pages - skipped
+                    continue
+                if not available or store + ch >= cold:
+                    yield cold, remaining
+                    break
+                pages = min(remaining, available)
+                yield store + ch, pages
+                available, remaining = available - pages, remaining - pages
+
+    supply = sorted(supplies(0))
+    capacity = sum(n for _, n in supply)
+
+    def quote(dn, dd, protected=0):
+        if dn > capacity:
+            return inf, 0.0
+        available = iter(supply)
+        if protected and host and unbacked and host_free < capacity:
+            changed = list(supplies(protected))
+            heapify(changed)
+            available = (heappop(changed) for _ in range(len(changed)))
+        pages = now = later = 0
+        for rate, n in available:
+            now += rate * min(n, dn - pages)
+            later += rate * max(0, min(n, dd - pages))
+            pages += n
+            if pages >= dn:
                 break
-            pages = min(remaining, available)
-            supply.append((store, pages))
-            available -= pages
-            remaining -= pages
-    supply.sort()
-    ends, losses = [0], [0.0]
-    for rate, pages in supply:
-        ends.append(ends[-1] + pages)
-        losses.append(losses[-1] + pages * rate)
+        return now, later
 
-    def loss(deficit):
-        if deficit <= 0:
-            return 0.0
-        if deficit > ends[-1]:
-            return inf
-        i = bisect_left(ends, deficit) - 1
-        value = losses[i] + (deficit - ends[i]) * supply[i][0]
-        return min(value, small_cover(closed, deficit)) if closed else value
-
-    return loss
+    return quote
 
 
 def finite_release(tree, ledger, request, steps):
-    """Credit unused reservations and private tail slots with no reusable hash."""
-    rid = request.request_id
-    final = request.num_tokens + steps
-    garbage = set()
-    growth = 0
+    rid, final, garbage, growth = request.request_id, request.num_tokens + steps, set(), 0
+    cached, watched = tree.device.by_id, tree.device.pool._reuse_watchers
     for manager in ledger.manager.coordinator.single_type_managers:
         blocks, page_size = manager.req_to_blocks.get(rid, ()), manager.block_size
         growth += max(0, (final + page_size - 1) // page_size - len(blocks))
-        garbage.update(
-            b.block_id
-            for b in blocks[final // page_size :]
-            if not b.is_null
-            and b.ref_cnt == 1
-            and b.block_hash is None
-            and b.block_id not in tree.device.by_id
-            and b.block_id not in tree.device.pool._reuse_watchers
-        )
+        for block in blocks[final // page_size :]:
+            slot = block.block_id
+            private = not block.is_null and block.ref_cnt == 1 and block.block_hash is None
+            if private and slot not in cached and slot not in watched:
+                garbage.add(slot)
     return max(0, ledger.outstanding[rid] - growth), len(garbage)
 
 
@@ -86,23 +83,25 @@ class NativeV9:
     def __init__(self, tree, index):
         self.tree, self.index, self.state = tree, index, index.factors.global_factors
         self.physical = PhysicalSeconds()
-        self.output_estimate = 128.0
-        self.h_hbm, self.h_as = 10.0, 120.0
+        self.output_estimate, self.h_hbm, self.h_as = 128.0, 10.0, 120.0
         self.prices, self.forward_steps = {}, {}
         self.last_forward, self.previous_forward = None, False
         self.sched_cpu_ns, self.native_quote_ns, self.inline_dma_ns = Latency(), Latency(), Latency()
         self.pressured_sched_cpu_ns, self.plan_ns = Latency(), Latency()
         self.step_started = self.quote_elapsed = self.inline_dma_elapsed = self.inline_dma_cpu = 0
-        self.curves, self.quote_revision, self.price_epoch, self.pressured = {}, None, -1, False
-        self.winner_plans = self.pos = self.total_winner_plans = 0
+        self.curve, self.quote_revision, self.price_epoch = None, None, None
+        self.rejections, self.drain_room, self.tail_horizon = {}, 0, 0
+        self.winner_plans = self.pos = self.total_winner_plans = self.rejected = self.certificate_hits = 0
 
-    def start_step(self):
-        self.step_started, self.pressured = thread_time_ns(), False
+    def start_step(self, started, now):
+        self.step_started, self.pressured = started, False
         self.quote_elapsed = self.inline_dma_elapsed = self.inline_dma_cpu = self.winner_plans = 0
-        epoch = int(self.index.now * 4)
+        epoch = int(now * 4)
         if epoch != self.price_epoch:
             self.prices.clear()
             self.price_epoch = epoch
+            gaps = (p.acting_since for _, p in self.index.factors.program_factors)
+            self.state.survival.refresh(sum(max(0.0, now - gap) for gap in gaps if gap is not None))
 
     def finish_step(self):
         cpu = max(0, thread_time_ns() - self.step_started - self.inline_dma_cpu)
@@ -130,29 +129,28 @@ class NativeV9:
         self.last_forward = now
 
     def note_arrival(self, request):
-        depth = request.num_prompt_tokens // self.tree.page_size
         ref = request_program(request)
-        self.physical.new_pages += depth - (self.state.observe_prefix(ref, request.block_hashes) if ref else 0)
+        reused = self.state.observe_prefix(ref, request.block_hashes) if ref else 0
+        self.physical.new_pages += request.num_prompt_tokens // self.tree.page_size - reused
 
     def note_completion(self, ref, request):
-        depth = request.num_tokens // self.tree.page_size
-        self.physical.context_pages += depth
+        self.physical.context_pages += (depth := request.num_tokens // self.tree.page_size)
         self.physical.new_pages += request.num_output_tokens // self.tree.page_size
         self.output_estimate = ema(self.output_estimate, request.num_output_tokens)
         if ref is not None:
             self.state.prefixes[ref] = tuple(request.block_hashes[:depth])
 
     def report(self, _page_bytes):
+        timings = ("plan_ns", "sched_cpu_ns", "inline_dma_ns", "pressured_sched_cpu_ns")
         return {
             "future_oracle_reads": self.state.future_oracle_reads,
             "loser_plans": 0,
             "winner_plans": min(1, self.total_winner_plans),
             "winner_plans_total": self.total_winner_plans,
             "pos": self.pos,
-            "plan_ns": self.plan_ns.summary(),
-            "sched_cpu_ns": self.sched_cpu_ns.summary(),
-            "inline_dma_ns": self.inline_dma_ns.summary(),
-            "pressured_sched_cpu_ns": self.pressured_sched_cpu_ns.summary(),
+            "plan_rejections": self.rejected,
+            "rejection_certificate_hits": self.certificate_hits,
+            **{key: getattr(self, key).summary() for key in timings},
             "quote_ns": self.native_quote_ns.summary(),
             "turnover_horizon_s": {"hbm": self.h_hbm, "dram": self.h_as},
             "calibration": {key: getattr(self.physical, key) for key in ("t0", "cb", "s_pf", "bw_h2d", "bw_d2h")},
@@ -167,11 +165,12 @@ class NativeV9:
             program = self.index.factors.for_program(ref)
             if ref is not None and (program is None or not self.tree.placement.has_program(ref)):
                 continue
-            probability = state.p_cont(ref)
-            depth = max(depth, len(state.prefixes.get(ref, ())))
-            if program is not None and program.acting_since is None:
-                hbm += probability
-                active += probability
+            probability, prefix = state.p_cont(ref), len(state.prefixes.get(ref, ()))
+            depth = max(depth, prefix)
+            recent = self.index.now - state.restored.get(ref, -inf) <= self.h_hbm
+            if program is not None and (program.acting_since is None or recent):
+                weight = 1.0 if prefix or recent else probability
+                hbm, active = hbm + weight, active + weight
             else:
                 age = 0 if program is None else max(0, self.index.now - program.acting_since)
                 hbm += probability * state.survival.within(age, self.h_hbm)
@@ -179,145 +178,159 @@ class NativeV9:
         recompute = model.prefill((depth + 1) * p) - model.prefill(depth * p)
         load = model.transfer(1, p, "h2d")
         cb = hbm * min(load, recompute)
-        result = cb, max(cb, active * recompute), active * max(0.0, recompute - load)
-        self.prices[bucket] = result
+        result = self.prices[bucket] = cb, max(cb, active * recompute), active * max(0.0, recompute - load)
         return result
 
-    def retention(self, bucket, host, backed):
+    def retention(self, bucket, host, backed, ch_floor=0.0):
         cb, cold, ch = self.tier_costs(bucket)
         write = self.physical.transfer(1, self.tree.page_size, "d2h")
-        return 0, ch if host else cb if backed else min(write + cb, cold)
+        return 0, ch if host else cb if backed else min(write + cb + ch_floor, cold)
 
-    def quote(self, dn, dd, protected_host):
+    def snapshot(self):
+        index = self.index
+        return index.revision, index.readiness, self.state.revision, self.price_epoch, self.tree.host.free_uncached()
+
+    def quote(self, dn, dd, protected_host, snapshot=None):
         started = perf_counter_ns()
-        tree = self.tree
-        index, host_free = self.index, tree.host.free_uncached()
-        snapshot = index.revision, index.readiness, self.state.revision, self.price_epoch, host_free
+        snapshot = snapshot or self.snapshot()
         if snapshot != self.quote_revision:
-            self.curves.clear()
-            self.quote_revision = snapshot
-        if protected_host not in self.curves:
-            rows = [(b.dev_backed, b.dev_unbacked, b.host_only, *self.tier_costs(b)) for b in index.reclaimable]
-            write = self.physical.transfer(1, tree.page_size, "d2h") if tree.cache_controller else inf
-            self.curves[protected_host] = quote_curve(rows, host_free, write, protected_host)
-        curve = self.curves[protected_host]
-        losses = curve(dn), curve(dd)
+            rows = [(b.dev_backed, b.dev_unbacked, b.host_only, *self.tier_costs(b)) for b in self.index.reclaimable]
+            write = self.physical.transfer(1, self.tree.page_size, "d2h") if self.tree.cache_controller else inf
+            self.curve, self.quote_revision = quote_curve(rows, snapshot[-1], write), snapshot
+        losses = self.curve(dn, dd, protected_host)
         self.quote_elapsed += perf_counter_ns() - started
         return losses
 
-    def exact_loss(self, plan):
-        tree, buckets = self.tree, self.index.by_node
+    def exact_loss(self, plan, dd):
+        """Charge the part beyond the feasible delayed prefix of this plan."""
+        tree, costs, nodes = self.tree, self.tier_costs, self.index.by_node
         write = self.physical.transfer(1, tree.page_size, "d2h")
-        costs, dev, host = self.tier_costs, tree.device.by_id, tree.host.by_id
-        return (
-            sum(costs(buckets.get(dev[slot]))[slot in plan.cold] for slot in plan.discard)
-            + sum(write + costs(buckets.get(dev[slot]))[0] for slot in plan.stores)
-            + sum(costs(buckets.get(host[slot]))[2] for slot in plan.host_victims)
-        )
+        stores = set(plan.stores)
+        dd = dd if dd <= len(plan.steps) else 0
+        host_start = plan.steps[dd - 1][1] if dd else 0
+        return sum(
+            (write if slot in stores else 0) + costs(nodes.get(tree.device.by_id[slot]))[slot in plan.cold]
+            for slot, _ in plan.steps[dd:]
+        ) + sum(costs(nodes.get(tree.host.by_id[slot]))[2] for slot in plan.host_victims[host_start:])
 
     def remaining(self, request):
         return max(1, min(request.max_tokens, int(self.output_estimate)) - request.num_output_tokens)
 
     def admissions(self, scheduler, selected, waiting, holding, ledger, batch):
-        tree, index = self.tree, self.index
+        tree, index, model, p = self.tree, self.index, self.physical, self.tree.page_size
         limit = min(selected.remaining(scheduler._prefill_step_budget()), scheduler.max_prefill_tokens - batch.tokens)
-        busy = bool(scheduler.running)
-        full = len(ledger.requests) + ledger.external_slots >= scheduler.max_num_active_reqs
-        if limit <= 0 or tree.evictions_pending() or full and not holding:
+        capacity, max_slots = tree.device.pool.num_gpu_blocks - 1, scheduler.max_num_active_reqs
+        full = len(ledger.requests) + ledger.external_slots >= max_slots
+        if limit <= 0 or tree.evictions_pending():
             return False
-        if busy:
-            forecasts = {r: self.remaining(r) for r in scheduler.running}
+        forecasts = {r: self.remaining(r) for r in scheduler.running}
+        if forecasts:
             retiring = min(forecasts, key=forecasts.get)
             first, longest, released = forecasts[retiring], max(forecasts.values()), None
         unused, free = tree.device.free_uncached(), tree.device.pool.get_num_free_blocks()
-        revision = index.revision, index.readiness, self.state.revision
-        best, model, p = None, self.physical, tree.page_size
+        snapshot, witness, oldest = self.snapshot(), index.drain, None
         active_loras = {r.lora_request.lora_int_id for r in scheduler.running if r.lora_request}
         lora_full = scheduler.lora_config and len(active_loras) >= scheduler.lora_config.max_loras
         candidates = []
         for request in chain(holding, waiting):
             rid = request.request_id
-            held = rid in ledger.requests
+            held, age = rid in ledger.requests, self.state.queued.get(rid)
             lora = request.lora_request
-            if not scheduler._v8_ready(request):
-                continue
-            if not held and (full or lora_full and lora and lora.lora_int_id not in active_loras):
+            lora_blocked = lora_full and lora and lora.lora_int_id not in active_loras
+            if not scheduler._v8_ready(request) or not held and lora_blocked:
                 continue
             local, host, blocked = tree.peek_prefix(request, cache=True)
             resident = ledger.pages - ledger.outstanding.get(rid, 0)
             horizon, _ = ledger.horizon(request, request.num_tokens, scheduler.num_lookahead_tokens)
-            if (
-                blocked
-                or busy
-                and scheduler.dense_kv
-                and resident + horizon - local - ledger.manager.v8_attached(rid) > free
-            ):
+            demand = horizon - local - ledger.manager.v8_attached(rid)
+            tail = witness is not None and witness.child == rid
+            physical = forecasts and scheduler.dense_kv and resident + demand > free
+            aged = age and index.now - age.queued_since >= index.config.swap_wait_s
+            if not witness and physical and not held and not blocked and horizon <= capacity and aged:
+                if oldest is None or age.order < oldest[0]:
+                    oldest = age.order, rid, horizon
+            self.tail_horizon = horizon if tail else self.tail_horizon
+            if blocked or not held and (full or physical):
                 continue
             host = host if host * p >= LOAD_BACK_THRESHOLD else 0
             matched = max(request.num_computed_tokens, (local + host) * p)
-            restore = model.transfer(host, p, "h2d")
             prefill = max(0.0, model.prefill(request.num_prompt_tokens) - model.prefill(matched))
-            service = max(0.05, prefill + restore)
-            gain = 0.0
-            if busy:
-                duration = first * (model.t0 + len(forecasts) * model.cb)
-                penalty = min(1.0, duration / self.h_hbm) * model.transfer(local, p, "h2d")
-                gain = batching_gain(first, longest, self.remaining(request), model.t0, restore, restore + penalty)
-            rank = gain / service if busy else 1 / service
+            service = max(0.05, prefill + model.transfer(host, p, "h2d"))
+            gain = batching_gain(first, longest, self.remaining(request), model.t0) if forecasts else 0.0
+            rank = inf if tail else (gain if forecasts and not held else 1.0) / service
             if rank > 0:
-                candidates.append((rank, request, held, resident, host, matched, gain, service))
-        for rank, request, held, resident, host, matched, gain, service in sorted(
-            candidates, key=itemgetter(0), reverse=True
-        ):
-            if rank <= (best[0] if best else 0.0):
+                candidates.append((rank, request, held, resident, gain, service))
+        if oldest:
+            witness = DrainWitness(oldest[1], frozenset(ledger.requests))
+            self.tail_horizon = oldest[2]
+        if witness:
+            retired = witness.retire(ledger.requests.keys())
+            survivors = ledger.requests.keys() - retired.blockers
+            attached = sum(ledger.manager.v8_attached(rid) for rid in survivors)
+            if oldest or retired != witness:
+                released_pages = scheduler._v8_project_release(ledger, retired.blockers, frozenset())
+                self.drain_room = min(capacity, free + len(released_pages) + attached)
+            index.drain = witness = retired
+            charge = attached + sum(ledger.outstanding[r] for r in survivors)
+            room = self.drain_room - charge - self.tail_horizon - ledger.manager.watermark_blocks
+            spare_slot = len(survivors) + ledger.external_slots + 1 < max_slots
+        best = None
+        for rank, request, held, resident, gain, service in sorted(candidates, key=itemgetter(0), reverse=True):
+            rid = request.request_id
+            if best and rank <= best[0]:
                 break
             offer, reason = scheduler._v8_offer(request, ledger, limit, bypass=True)
             if offer is None:
                 if reason == "native_prompt_limit":
-                    scheduler.failed_decodes.add(request.request_id)
+                    scheduler.failed_decodes.add(rid)
                 continue
-            if scheduler._v8_fit(offer, resident, check_reclaim=False)[0]:
+            priority = held or witness is not None and rid == witness.child
+            if witness and not priority and (not spare_slot or offer.demand + offer.repins > room):
+                continue
+            if scheduler._v8_fit(offer, resident, check_reclaim=False)[0] is not None:
                 continue
             needed = max(0, offer.issue - offer.repins - unused)
-            if not busy and needed and (tree.v8_transfers_pending() or scheduler.deferred_frees):
+            if not forecasts and needed and (tree.v8_transfers_pending() or scheduler.deferred_frees):
                 continue
-            quoted_now = quoted_later = dn = 0
-            if busy:
-                demand = min(offer.demand, host + (request.num_tokens - matched + self.remaining(request) + p - 1) // p)
-                need = max(offer.issue - offer.repins, resident + demand)
-                if need > unused and released is None:
-                    released = finite_release(tree, ledger, retiring, first)
-                dn, dd = deficits(need, unused, *(released or (0, 0)))
-                self.pressured |= bool(dn)
-                if dn:
-                    quoted_now, quoted_later = self.quote(dn, dd, len(offer.protection.host))
-                    if quoted_now == inf:
-                        continue
-                rank = (gain - (quoted_now - quoted_later)) / service
+            loss, dd = 0.0, needed
+            if forecasts and needed and not priority:
+                released = sum(finite_release(tree, ledger, retiring, first)) if released is None else released
+                dd = max(0, needed - released)
+                key = snapshot, offer.protection, needed, dd
+                if (cert := self.rejections.get(rid)) and cert[0] == key and gain <= cert[1]:
+                    self.certificate_hits += 1
+                    continue
+                if dd != needed:
+                    path = offer.protection.match[1]
+                    protected = bool(tree.host.by_id[path[-1].block_id].host_only) if path else False
+                    now, later = self.quote(needed, dd, protected, snapshot)
+                    rank = (gain - (loss := now - later)) / service
             if rank > (best[0] if best else 0.0):
-                best = rank, offer, held, needed, gain, quoted_now - quoted_later, quoted_later, dn
-        if best is None or revision != (index.revision, index.readiness, self.state.revision):
+                best = rank, offer, held, needed, gain, loss, dd, priority
+        if best is None or snapshot != self.snapshot():
             return False
-        _, offer, held, needed, gain, loss, quoted_later, dn = best
+        _, offer, held, needed, gain, loss, dd, priority = best
         if needed:
             self.pressured = True
             started = perf_counter_ns()
             assert not self.winner_plans
-            self.winner_plans = 1
-            self.total_winner_plans += 1
+            self.winner_plans, self.total_winner_plans = 1, self.total_winner_plans + 1
             plan = tree.plan_v8(needed, offer.protection)
             self.plan_ns.observe(perf_counter_ns() - started)
-            if plan is None or revision != (index.revision, index.readiness, self.state.revision):
+            if snapshot != self.snapshot():
                 return False
-            if busy and (loss := max(loss, self.exact_loss(plan) - quoted_later)) >= gain:
-                return False
-            if tree.stage_v8(needed, offer.protection, plan=plan) != ():
+            if forecasts and not priority:
+                loss = inf if plan is None else self.exact_loss(plan, dd)
+                if loss >= gain:
+                    self.rejections[offer.request.request_id] = (snapshot, offer.protection, needed, dd), loss
+                    self.rejected += 1
+                    return False
+            if plan is None or tree.stage_v8(needed, offer.protection, plan=plan) != ():
                 return False
         queue = scheduler.kv_holding_waiting if held else scheduler.waiting
         if scheduler._v8_try(selected, queue, offer.request, offer, ledger, batch, holding=held) is not None:
             return False
-        self.pos += busy and bool(dn)
+        self.pos += bool(forecasts and needed and gain > loss)
         if (trace := scheduler.policy_trace) is not None:
-            rid, chunk = offer.request.request_id, offer.tokens
-            trace.emit("v9_action", request=rid, delta_j=gain - loss, busy=busy, pressured=bool(dn), chunk=chunk)
+            trace.emit("v9_action", request=offer.request.request_id, delta_j=gain - loss, chunk=offer.tokens)
         return True

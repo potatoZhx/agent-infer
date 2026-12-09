@@ -92,6 +92,7 @@ class _EvictionPlan:
     host_victims: list[int] = field(default_factory=list)
     cold: set[int] = field(default_factory=set)
     snapshot: tuple[int, int, V8Protection] | None = None
+    steps: list[tuple[int, int]] = field(default_factory=list)
 
 
 class _V8Index:
@@ -172,6 +173,7 @@ class _V8Index:
     def changed(self, ref, program):
         if self.v9 is not None:
             self.v9.prices.clear()
+            self.v9.price_epoch = None
             return
         self.densities.clear()
         self.last_no_admit_state = None
@@ -452,6 +454,8 @@ class HiRadix:
             index.offers.clear()
             index.factors.global_factors.dequeue(request_id)
             index.capped.discard(request_id)
+            if index.v9 is not None:
+                index.v9.rejections.pop(request_id, None)
             if index.drain is not None and index.drain.child == request_id:
                 index.drain = None
             if index.drain_cohort is not None and index.drain_cohort.child == request_id:
@@ -769,6 +773,10 @@ class HiRadix:
                 if (page := self.device.by_id.get(block)) is not None
             }
         host_free = self.host.free_uncached()
+        ch_floor = 0.0
+        if policy is not None and not host_free:
+            ch_floor = min((policy.tier_costs(b)[2] for b in index.reclaimable if b.host_only), default=float("inf"))
+        price_steps = policy is not None and context.request is not None and not extra_batch
         host_heap = None
         removed_children = defaultdict(int)
         projected = {self.device.by_id[block_id] for block_id in released_pins if block_id in self.device.by_id}
@@ -829,7 +837,11 @@ class HiRadix:
             key = owner if policy is None else (owner, backed is not None)
             rank = owner_priorities.get(key)
             if rank is None:
-                rank = owner_priorities[key] = index._retention(owner, False, backed is not None)
+                rank = owner_priorities[key] = (
+                    index._retention(owner, False, backed is not None)
+                    if policy is None
+                    else policy.retention(owner, False, backed is not None, ch_floor)
+                )
             retention, density = rank
             if protect_live and retention >= 3:
                 return None
@@ -843,6 +855,22 @@ class HiRadix:
         def queue_host(page, *, priority=None, stream=None):
             key = index.priority(page, True, False) if priority is None else priority
             heappush(host_heap, (key, next(host_sequence), page, stream))
+
+        def eligible_host(page, priority, cold_only):
+            ids = page.host.keys() - host_removed
+            if (
+                not ids
+                or ids & host_held
+                or page in self._loading
+                or cold_only
+                and index.is_hot(page)
+                or context.hbm_return
+                and priority[1] >= 3
+            ):
+                return None
+            if all(self.host.pool.is_idle_cached_block(block_id) for block_id in ids):
+                return priority, page, ids
+            return None
 
         def host_victim(*, cold_only):
             nonlocal host_heap
@@ -866,33 +894,45 @@ class HiRadix:
                     continue
                 if stream is not None:
                     queue_host(None, priority=(0, priority[1], 0, priority[3], 0, -1, b""), stream=stream)
-                ids = page.host.keys() - host_removed
-                if (
-                    not ids
-                    or ids & host_held
-                    or page in self._loading
-                    or cold_only
-                    and index.is_hot(page)
-                    or context.hbm_return
-                    and priority[1] >= 3
-                ):
-                    continue
-                if not all(self.host.pool.is_idle_cached_block(block_id) for block_id in ids):
-                    continue
-                return priority, page, ids
+                if (victim := eligible_host(page, priority, cold_only)) is not None:
+                    return victim
             return None
 
-        def take_host(victim):
+        def take_host(victim, *, walk=False):
             _, page, ids = victim
             remove_host(sorted(ids))
             parent = page.parent
+            following = None
             if (
                 parent.host
                 and not parent.device
                 and all(not child.device and child.host.keys() <= host_removed for child in parent.children.values())
             ):
-                queue_host(parent)
-            return len(ids)
+                priority = index.priority(parent, True, False)
+                if walk and index.by_node.get(parent) is index.by_node.get(page):
+                    if not host_heap or priority < host_heap[0][0]:
+                        following = eligible_host(parent, priority, False)
+                if following is None:
+                    queue_host(parent, priority=priority)
+            return len(ids), following
+
+        def refill_host_free(target, max_price):
+            """Assign slots to the already-eligible store walk in eviction order."""
+            nonlocal host_free
+            following = None
+            try:
+                for _ in range(target):
+                    if not host_free:
+                        following = following or host_victim(cold_only=False)
+                        if following is None or following[0][3] > max_price:
+                            break
+                        available, following = take_host(following, walk=True)
+                        host_free += available
+                    host_free -= 1
+                    yield len(plan.host_victims)
+            finally:
+                if following is not None:
+                    queue_host(following[1], priority=following[0])
 
         streams = {}
         if policy is None or projected:
@@ -906,7 +946,8 @@ class HiRadix:
             for bucket in index.reclaimable:
                 for backed, leaves in enumerate(bucket.dev_leaves):
                     if leaves:
-                        retention, price = index._retention(bucket, False, bool(backed))
+                        retention, price = policy.retention(bucket, False, bool(backed), ch_floor)
+                        owner_priorities[bucket, bool(backed)] = retention, price
                         priority = retention, price, not backed, -1, b""
                         heap.append((priority, None, len(heap), iter(leaves), None, None))
         heapify(heap)
@@ -946,8 +987,8 @@ class HiRadix:
                         heappush(heap, candidate)
                         break
                 continue
-            if host_revision != len(host_removed) and (
-                backed is not None or not index.paths.get(page, (False, False))[0]
+            if backed in host_removed or (
+                host_revision != len(host_removed) and not index.paths.get(page, (False, False))[0]
             ):
                 candidate = entry(page, competing=True)
                 if candidate is None:
@@ -967,20 +1008,51 @@ class HiRadix:
                 cb, cold, _ = policy.tier_costs(owner)
                 store_cost = write_cost + cb
                 direct_cold = backed is None and (controller is None or cold < store_cost) and cold_safe(page)
-                direct_store = backed is None and controller is not None and host_free and store_cost <= cold
-                if backed is not None or direct_cold or direct_store:
+                released = index.released(page)
+                direct_store = backed is None and controller is not None and not released and store_cost <= cold
+                if direct_store:
+                    walk = [(page, ids[0])]
+                    cursor = page
+                    for _ in range(1, min(shortage, 64)):
+                        parent = cursor.parent
+                        if (
+                            parent.device_children != 1
+                            or len(parent.device) != 1
+                            or index.by_node.get(parent) is not owner
+                            or parent.shared
+                            or parent.host
+                            or heap
+                            and (*priority[:3], parent.accessed, parent.key) >= heap[0][0]
+                        ):
+                            break
+                        slot = next(iter(parent.device))
+                        if slot in device_held or not device_idle_cached(slot):
+                            break
+                        walk.append((parent, slot))
+                        cursor = parent
+                    stored = False
+                    credits = list(refill_host_free(len(walk), cold - store_cost))
+                    for (node, slot), host_end in zip(walk, credits, strict=False):
+                        plan.stores.append(slot)
+                        pending_backing.add(node)
+                        if price_steps:
+                            plan.steps.append((slot, host_end))
+                        shortage -= 1
+                        page, stored = node, True
+                    if stored:
+                        if shortage:
+                            promote(page)
+                        continue
+                if (backed is not None or direct_cold) and not (released and not cold_safe(page)):
                     slot = ids[0]
                     while True:
-                        if direct_store:
-                            plan.stores.append(slot)
-                            pending_backing.add(page)
-                            host_free -= 1
+                        plan.discard.append(slot)
+                        if direct_cold:
+                            plan.cold.add(slot)
                         else:
-                            plan.discard.append(slot)
-                            if direct_cold:
-                                plan.cold.add(slot)
-                            else:
-                                host_held.add(backed)
+                            host_held.add(backed)
+                        if price_steps:
+                            plan.steps.append((slot, len(plan.host_victims)))
                         shortage -= 1
                         parent = page.parent
                         if (
@@ -988,14 +1060,10 @@ class HiRadix:
                             or parent.device_children != 1
                             or len(parent.device) != 1
                             or index.by_node.get(parent) is not owner
-                            or direct_store
-                            and (not host_free or parent.shared or parent.host)
                         ):
                             break
                         slot = next(iter(parent.device))
                         if slot in device_held or not device_idle_cached(slot):
-                            break
-                        if direct_store and heap and (*priority[:3], parent.accessed, parent.key) >= heap[0][0]:
                             break
                         parent_copy = backing(parent, [slot]) if backed is not None else None
                         if direct_cold and not cold_safe(parent) or backed is not None and parent_copy is None:
@@ -1024,7 +1092,12 @@ class HiRadix:
             last = len(ids) == len(page.device)
             if last:
                 released_suffix = None
-                if policy is None and retention == 0:
+                if (policy is None and retention == 0) or (
+                    policy is not None
+                    and page not in pending_backing
+                    and page not in self._loading
+                    and index.released(page)
+                ):
                     released_suffix = self._v8_released_suffix(
                         page, host_held, host_removed, released_clean, released_blocked
                     )
@@ -1040,6 +1113,8 @@ class HiRadix:
                     released_clean.update(checked)
                     if page not in self._loading:
                         released_clean.add(page)
+                    if policy is not None:
+                        plan.cold.update(ids)
                 else:
                     if retention == 0 and backed is None:
                         backed = backing(page, ids)
@@ -1066,7 +1141,8 @@ class HiRadix:
                                 plan.cold.update(ids)
                                 discard_cold = True
                         if not discard_cold and victim is not None:
-                            host_free += take_host(victim)
+                            taken, _ = take_host(victim)
+                            host_free += taken
                         if not discard_cold and (controller is None or not host_free):
                             if mandatory:
                                 continue
@@ -1080,7 +1156,11 @@ class HiRadix:
                             plan.stores.append(ids.pop())
                             pending_backing.add(page)
                             shortage -= 1
+                            if price_steps:
+                                plan.steps.append((plan.stores[-1], len(plan.host_victims)))
             plan.discard.extend(ids)
+            if price_steps:
+                plan.steps.extend((slot, len(plan.host_victims)) for slot in ids)
             shortage -= len(ids)
             if can_pad:
                 padding_owner = owner
@@ -1143,7 +1223,12 @@ class HiRadix:
     def stage_v8(self, shortage: int, context: V8Protection, *, plan=None) -> tuple[int, ...] | None:
         v9 = self.v8.v9
         if plan is None:
-            batch = V8_RECLAIM_BATCH_PAGES if v9 is None else 0
+            batch = V8_RECLAIM_BATCH_PAGES
+            if v9 is not None:
+                capacity = self.device.pool.num_gpu_blocks - 1
+                page_bytes = v9.physical.page_bytes
+                target = min(128 << 20, max(16 << 20, capacity * page_bytes // 64))
+                batch = max(1, min(batch, target // page_bytes if page_bytes else capacity // 64))
             extra_batch = 0 if context.hbm_return else max(0, batch - shortage)
             plan = self.plan_v8(shortage, context, extra_batch=extra_batch)
         certified = plan is not None and plan.snapshot == (self.v8.revision, self.v8.readiness, context)
@@ -1462,13 +1547,18 @@ class HiRadix:
         invalid: set[int],
         copies: dict[int, BlockHashWithGroupId],
     ) -> None:
-        edges = self._exclusive_load_edges.get(request_id)
-        if not edges:
-            return
         # A gap invalidates the rest of the radix prefix.
         valid = len(gpu_ids)
         if invalid:
             valid = next((i for i, block in enumerate(gpu_ids) if block in invalid), valid)
+        if valid and self.v8 is not None and (policy := self.v8.v9) is not None:
+            queued = policy.state.queued.get(request_id)
+            if queued is not None and queued.program is not None:
+                policy.state.restored[queued.program] = self.v8.now
+                self.v8.changed(queued.program, None)
+        edges = self._exclusive_load_edges.get(request_id)
+        if not edges:
+            return
         pool = self.host.pool
         for block_id in self._host_blocks_to_release(cpu_ids, edges, valid):
             if (block_hash := pool.blocks[block_id].block_hash) is not None:

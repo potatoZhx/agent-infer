@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from time import monotonic
+from time import monotonic, thread_time_ns
 
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
@@ -1292,9 +1292,10 @@ class MoriScheduler(Scheduler):
         tree = self.tree_cache
         index = tree.v8
         v9 = index.v9
-        if v9 is not None:
-            v9.start_step()
+        started = thread_time_ns() if v9 is not None else 0
         selected = ScheduleBatch(self, throttle_prefills)
+        if v9 is not None:
+            v9.start_step(started, selected.timestamp)
         batch = PrefillBatch()
         index.begin(selected.timestamp, self._v8_running_refs(index))
         pool = tree.device.pool
