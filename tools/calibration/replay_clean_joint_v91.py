@@ -22,6 +22,9 @@ CELLS = {
     "swe": (7, 43871, 2420.83, 2396.86, 0.80),
     "agentx64": (6, 43872, 2228.08, 2206.02, 0.90),
 }
+CHECKPOINT_INTERVAL_S = 15
+QUOTA_RETRY_S = 60
+QUOTA_LIMIT_S = 30 * 60
 
 
 def read_json(path):
@@ -46,6 +49,7 @@ class Cell:
     output: Path
     commit: str
     input_tokens: int
+    gpu_id: int
     proc: subprocess.Popen
     attempt: int
     folder: Path | None = None
@@ -64,8 +68,7 @@ class Cell:
             return
         candidate = Path(candidates[-1])
         manifest = read_json(candidate.parents[2] / "experiment.json")
-        gpu, _, _, _, _ = CELLS[self.name]
-        if manifest["git_commit"] != self.commit or manifest["gpu_id"] != gpu:
+        if manifest["git_commit"] != self.commit or manifest["gpu_id"] != self.gpu_id:
             raise RuntimeError(f"Unexpected cell identity in {candidate}")
         self.folder = candidate
 
@@ -135,8 +138,8 @@ class Cell:
         if status_path.is_file():
             row.update(read_json(status_path))
             return row
-        gpu, port, limit, _, minimum_reuse = CELLS[self.name]
-        row["expected_gpu"] = gpu
+        _, port, limit, _, minimum_reuse = CELLS[self.name]
+        row["expected_gpu"] = self.gpu_id
         gpu_rows = tail(self.folder / "gpu-telemetry.jsonl").splitlines()
         if gpu_rows and gpu_rows[-1].startswith("{"):
             row["gpu"] = json.loads(gpu_rows[-1])
@@ -176,6 +179,8 @@ class Cell:
             row["preemptions"] = policy.get("stats", {}).get("preempted_requests", 0)
             row["future_oracle_reads"] = v9.get("future_oracle_reads", policy.get("future_oracle_reads"))
             row["sched_cpu_ns"] = v9.get("sched_cpu_ns")
+            row["native_quote_ns"] = v9.get("native_quote_ns")
+            row["budget_stops"] = v9.get("anytime_budget_stops")
         except (OSError, ValueError) as exc:
             row["policy_error"] = str(exc)
 
@@ -200,7 +205,7 @@ def submit(name, directory, contract, attempt):
     output.mkdir(parents=True)
     with (output / "broker.log").open("w") as log:
         proc = subprocess.Popen(contract["command"], stdout=log, stderr=subprocess.STDOUT)
-    return Cell(name, output, contract["commit"], contract["input_tokens"], proc, attempt)
+    return Cell(name, output, contract["commit"], contract["input_tokens"], contract["gpu_id"], proc, attempt)
 
 
 def quota_rejected(cell):
@@ -215,7 +220,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--workload", choices=("all", *CELLS), default="all")
+    parser.add_argument("--gpu-id", type=int, choices=(6, 7), help="Override the GPU for a single workload")
     args = parser.parse_args()
+    if args.workload == "all" and args.gpu_id is not None:
+        parser.error("--gpu-id requires a single --workload")
     args.output.mkdir(parents=True, exist_ok=False)
     args.output = args.output.resolve()
     runner = args.results / "stage_a_v4/run_v9_anygpu.sh"
@@ -227,6 +236,9 @@ def main():
         raise RuntimeError("D3 requires a clean candidate")
     contracts = {}
     for name, (gpu, port, guard, parity, reuse) in CELLS.items():
+        if args.workload not in ("all", name):
+            continue
+        gpu = args.gpu_id if args.gpu_id is not None else gpu
         base = [
             str(runner),
             "--gpu-id",
@@ -247,6 +259,7 @@ def main():
         contracts[name] = {
             "command": [*base, "--execute"],
             "commit": commit,
+            "gpu_id": gpu,
             "input_tokens": tokens,
             "makespan_guard_s": guard,
             "parity_s": parity,
@@ -255,6 +268,8 @@ def main():
         }
     write_json(args.output / "contracts.json", contracts)
     cells = {name: submit(name, args.output, contract, 1) for name, contract in contracts.items()}
+    quota_since = {}
+    quota_blocked = set()
     checkpoint_at = monotonic()
     with (args.output / "checkpoints.jsonl").open("a", buffering=1) as stream:
         while True:
@@ -265,19 +280,30 @@ def main():
                 except (OSError, ValueError) as exc:
                     observation = {"wall_time_s": time(), "monitor_error": str(exc)}
                 if quota_rejected(cell):
+                    now = monotonic()
+                    started = quota_since.setdefault(name, now)
                     if cell.retry_at is None:
-                        cell.retry_at = monotonic() + 60
+                        cell.retry_at = now + QUOTA_RETRY_S
+                    observation["quota_wait_s"] = round(now - started, 1)
                     observation["status"] = "waiting_for_broker_quota"
-                    pending = True
-                    if monotonic() >= cell.retry_at:
-                        cells[name] = submit(name, args.output, contracts[name], cell.attempt + 1)
+                    if now - started >= QUOTA_LIMIT_S:
+                        observation["status"] = "broker_quota_blocked"
+                        quota_blocked.add(name)
+                    else:
+                        pending = True
+                        if now >= cell.retry_at:
+                            cells[name] = submit(name, args.output, contracts[name], cell.attempt + 1)
                 elif cell.proc.poll() is None:
                     pending = True
                 stream.write(json.dumps({"workload": name, "attempt": cell.attempt, **observation}) + "\n")
             if not pending:
                 break
-            checkpoint_at += 10
+            checkpoint_at += CHECKPOINT_INTERVAL_S
             sleep(max(0, checkpoint_at - monotonic()))
+    if quota_blocked:
+        for command in ("status", "queue"):
+            with (args.output / f"broker-final-{command}.log").open("w") as log:
+                subprocess.run(["gpu", command], stdout=log, stderr=subprocess.STDOUT, check=False, timeout=30)
     verdicts = {}
     for cell in cells.values():
         result = {
@@ -301,9 +327,17 @@ def main():
                         "zero_preemptions": not (metrics["preemptions"] or metrics["prom_preemptions"]),
                         "zero_oracle_reads": metrics["v9"]["future_oracle_reads"] == 0,
                         "cpu_p99": metrics["v9"]["sched_cpu_ns"]["p99"] < 1_000_000,
+                        "gpu_isolation": metrics["validation"]["gpu_samples_with_no_competitors_or_unknown_gaps"],
+                        "prometheus_counters": metrics["validation"]["no_prometheus_counter_resets"],
                     }
                 except (OSError, ValueError, RuntimeError, KeyError, AssertionError) as exc:
                     result["reduction_failure"] = str(exc)
+        if cell.name in quota_blocked:
+            result["status"] = "broker_quota_blocked"
+        elif (anomaly := cell.output / "anomaly.json").is_file():
+            result["status"] = "aborted"
+            result["abort_reason"] = read_json(anomaly)["reason"]
+            result["anomaly"] = str(anomaly)
         verdicts[cell.name] = result
     write_json(args.output / "verdicts.json", verdicts)
     print(json.dumps(verdicts, indent=2), flush=True)

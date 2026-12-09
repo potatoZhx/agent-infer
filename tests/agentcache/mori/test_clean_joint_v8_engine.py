@@ -1387,13 +1387,76 @@ def test_v91_cold_reclaim_never_strands_pending_backing(cpu_worker):
     assert tree.stage_v8(2, context, plan=plan) == ()
 
 
-def test_v91_free_admission_packs_waiters_and_prefers_full_prefill(cpu_worker):
+def test_v91_free_admission_packs_waiters_and_prefers_full_prefill(cpu_worker, monkeypatch):
     owner = make_owner(MoriSyncSchedulerBridge, 512, budget=4096, version="v9")
+    policy = owner.tree_cache.v8.v9
+    native_quote = policy._native_quote
+
+    def quote(offer, needed, **kwargs):
+        assert needed == 0
+        return native_quote(offer, needed, **kwargs)
+
+    monkeypatch.setattr(policy, "_native_quote", quote)
+    monkeypatch.setattr("agentinfer.agentcache.mori.clean_joint_v9.perf_counter_ns", lambda: 0)
     for name, tokens in (("long", 2305), ("short", 65), ("middle", 129)):
         add_request(owner, _request(name, (), tokens))
     output = owner.schedule()
     assert output.num_scheduled_tokens == {"short": 65, "middle": 129, "long": 2305}
     assert list(output.num_scheduled_tokens) == ["short", "middle", "long"]
+
+
+def test_v91_immediate_reclaim_ends_admission_packing(cpu_worker, monkeypatch):
+    monkeypatch.setattr("agentinfer.agentcache.mori.clean_joint_v9.perf_counter_ns", lambda: 0)
+    owner = make_owner(MoriSyncSchedulerBridge, 64, budget=1024, version="v9")
+    owner.scheduler_config.enable_chunked_prefill = False
+    tree = owner.tree_cache
+    for key_start in (1, 32):
+        insert_v8(tree, range(key_start, key_start + 31))
+    assert tree.device.free_uncached() == 2
+    for name in ("first", "second"):
+        add_request(owner, _request(name, (), 65, max_tokens=16))
+
+    assert owner.schedule().num_scheduled_tokens == {"first": 65}
+    assert [request.request_id for request in owner.waiting] == ["second"]
+    assert tree.v8.v9.budget_stops == 0
+
+
+@pytest.mark.parametrize("time_left_ns", [50_000, 0])
+def test_v91_admission_miss_uses_actual_deadline_after_quote(cpu_worker, monkeypatch, time_left_ns):
+    clock_ns = 0
+    monkeypatch.setattr("agentinfer.agentcache.mori.clean_joint_v9.perf_counter_ns", lambda: clock_ns)
+    monkeypatch.setattr("agentinfer.agentcache.mori.schedule_batch.monotonic", lambda: 100.0)
+    owner = make_owner(MoriSyncSchedulerBridge, 64, budget=1024, version="v9")
+    owner.scheduler_config.enable_chunked_prefill = False
+    resident = _request("resident", (), 129, max_tokens=32)
+    add_request(owner, resident)
+    assert owner.schedule().num_scheduled_tokens == {"resident": 129}
+    tree = owner.tree_cache
+    insert_v8(tree, range(1, 49))
+    add_request(owner, _request("waiter", (), 257, max_tokens=16))
+    policy = tree.v8.v9
+    policy.commit_cpu_ns = 400_000
+
+    def deny(offer, ledger, forecasts, expected, avail, plan, expired, **kwargs):
+        nonlocal clock_ns
+        assert forecasts and expected[-1] > 0
+        assert not expired()
+        clock_ns = policy.deadline() - time_left_ns
+        return None, 0.0
+
+    monkeypatch.setattr(policy, "_compare", deny)
+    resident.append_output_token_ids(1)
+    assert owner.schedule().num_scheduled_tokens == {"resident": 1}
+    if time_left_ns:
+        assert policy.miss is not None
+        assert policy.budget_stops == 0
+        monkeypatch.setattr(owner, "_v8_ready", lambda *_: pytest.fail("cached miss walked the ready queue"))
+        resident.append_output_token_ids(1)
+        assert owner.schedule().num_scheduled_tokens == {"resident": 1}
+        assert policy.miss_hits == 1
+    else:
+        assert policy.miss is None
+        assert policy.budget_stops == 1
 
 
 def test_v91_chunk_fit_is_checked_after_the_full_offer_fails(cpu_worker, monkeypatch):
@@ -1476,6 +1539,26 @@ def test_v91_crowding_charges_only_incremental_excess_from_other_acting_holders(
     assert policy._crowding(offer, 1, 1, 1.0, 0.0, lambda: False, set()) > 0
     request._mori_program_ref = ref
     assert policy._crowding(offer, 1, 1, 1.0, 0.0, lambda: False, set()) == 0
+
+
+def test_v91_crowding_scales_small_requests_by_mean_holder_depth(cpu_worker):
+    owner = make_owner(MoriSyncSchedulerBridge, 2048, version="v9")
+    tree = owner.tree_cache
+    policy = tree.v8.v9
+    holders = {add_acting_program(tree, name, since=0.1, hold_s=0) for name in ("left", "right")}
+    for number, ref in enumerate(holders):
+        start = 1 + number * 1000
+        insert_v8(tree, range(start, start + 1000), ref)
+        policy.boundaries[ref] = (key(start + 999), 1000, 0.1)
+    tree.v8.begin(0.2, set())
+    offer = SimpleNamespace(request=_request("waiter", (), 17))
+
+    def cost(demand, running_refs=frozenset()):
+        return policy._crowding(offer, 0, demand, 1.0, 0.0, lambda: False, running_refs)
+
+    assert cost(8) == pytest.approx(8 / 1000)
+    assert cost(32) == pytest.approx(32 / 1000)
+    assert cost(8, holders) == 0.0
 
 
 def test_v91_non_retiring_store_defers_resident_exhaustion(cpu_worker, monkeypatch):

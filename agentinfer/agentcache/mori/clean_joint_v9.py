@@ -38,6 +38,7 @@ from agentinfer.scheduling.clean_joint.v9 import (
 
 _MAX_RELEASE_EVENTS = 3
 _REPLAN_INTERVAL_S = 0.125
+_MIN_COMMIT_HEADROOM_NS = 100_000
 _DEAD = object()
 
 
@@ -973,6 +974,7 @@ class NativeV9:
             return 0.0
         ref = request_program(offer.request)
         midpoint, endpoint = 0.0, 0.0
+        holder_pages_sum, holder_count = 0, 0
         for owner, (boundary, depth, _) in self.boundaries.items():
             if expired():
                 return inf
@@ -986,15 +988,21 @@ class NativeV9:
             program = self.index.factors.for_program(owner)
             if program is None:
                 continue
+            holder_pages_sum += depth
+            holder_count += 1
             fit = self.state.survival(owner, program.turns_observed + int(program.native_acting))
             weight = depth * self.state.p_cont(owner) * (1 - fit.returns_within(age, delay))
             midpoint += weight * fit.returns_within(age + delay, service / 2)
             endpoint += weight * fit.returns_within(age + delay, service)
 
+        if holder_count == 0:
+            return 0.0
+        mean_ret_pages = holder_pages_sum / holder_count
+
         def extra(load):
             return max(0.0, load - avail + demand) - max(0.0, load - avail)
 
-        return service * (extra(0.0) + 4 * extra(midpoint) + extra(endpoint)) / (6 * max(1, demand))
+        return service * (extra(0.0) + 4 * extra(midpoint) + extra(endpoint)) / (6 * max(1.0, mean_ret_pages))
 
     def _compare(self, offer, ledger, forecasts, expected, avail, plan, expired, *, idle_available=True):
         _, demand, cached, need = expected
@@ -1207,8 +1215,11 @@ class NativeV9:
         while candidates and limit > 0 and not expired():
             free, unused = tree.device.pool.get_num_free_blocks(), tree.device.free_uncached()
             best = None
+            stop_quotes = False
+            if ledger.requests:
+                commit_headroom = _MIN_COMMIT_HEADROOM_NS
             for request in candidates:
-                if expired():
+                if stop_quotes or expired():
                     break
                 quote_started = perf_counter_ns()
                 rid = request.request_id
@@ -1269,12 +1280,16 @@ class NativeV9:
                     # During decode, preserve part of the measured native commit
                     # time for installing an eligible pressured action.
                     quote_headroom = min(200_000, self.commit_cpu_ns // 2) if need and busy else 0
+                    quote_deadline = deadline - max(commit_headroom, quote_headroom)
                     if need and not busy:
                         plan = self._idle_quote(trial, immediate, need, expired)
                     else:
                         plan = self._native_quote(trial, need, expired=expired)
                     if plan is None:
                         quote_headroom = 0
+                        if need and busy and perf_counter_ns() >= quote_deadline:
+                            stop_quotes = True
+                            break
                         continue
                     score, _ = self._compare(
                         trial,
@@ -1286,6 +1301,7 @@ class NativeV9:
                         expired,
                         idle_available=idle_available,
                     )
+                    quote_headroom = 0
                     if score is not None:
                         rank = score, is_holding
                         if best is None or rank > best[0]:
@@ -1293,7 +1309,7 @@ class NativeV9:
                             # Preserve time for the winning native allocation and
                             # prefix updates inside the same step budget.
                             touched = ceil(trial.tokens / tree.page_size) + immediate + trial.repins + trial.host_pages
-                            commit_headroom = min(400_000, 100_000 + 2_500 * touched)
+                            commit_headroom = min(400_000, _MIN_COMMIT_HEADROOM_NS + 2_500 * touched)
                     elif not expired():
                         if aged_head and rid == head and ledger.requests and index.drain is None:
                             witness = DrainWitness(rid, frozenset(ledger.requests))
@@ -1301,6 +1317,9 @@ class NativeV9:
                                 index.drain = witness
                         if plan.actions and deferred is None:
                             deferred = plan
+                    if need and busy and perf_counter_ns() >= quote_deadline:
+                        stop_quotes = True
+                        break
                 self.quote_elapsed += perf_counter_ns() - quote_started
             if best is None:
                 if deferred is not None and not expired():
@@ -1331,8 +1350,12 @@ class NativeV9:
                 self.overtaken += 1
             if (trace := scheduler.policy_trace) is not None:
                 trace.emit("v9_action", request=rid, delta_j=rank[0], chunk=offer.tokens, victims=len(plan.actions))
+            if immediate > 0:
+                break
             limit = limit_now()
             deadline = self.deadline()
+        quote_headroom = commit_headroom = 0
+        deadline = self.deadline()
         if expired():
             self.budget_stops += 1
         elif (
