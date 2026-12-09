@@ -660,21 +660,28 @@ class HybridHiRadix:
         controller = self.cache_controller
         if controller is None:
             return None
-        pending: list[int] = []
 
-        def demote(victims: list[int]) -> int:
-            staged, _skip = self._demote_device_victims(victims, protected_host)
-            pending.extend(staged)
-            return len(victims) - len(_skip)
+        # Reserve Host space once per victim priority instead of scanning Host for each sparse page.
+        victims: list[int] = []
 
-        self.device.visit_eviction_victims(need, protected, demote)
-        if (
-            not pending
-            and self.device.free_reclaimable() < count + reserved_hbm
-            and (self.evictions_pending() or controller.has_pending_prefetches())
-        ):
+        def collect(edge: list[int]) -> int:
+            victims.extend(edge)
+            return len(edge)
+
+        excluded = protected
+        while need > 0:
+            self.device.visit_eviction_victims(need, excluded, collect)
+            if not victims:
+                break
+            pending, skipped = self._demote_device_victims(victims, protected_host)
+            if pending:
+                return tuple(pending)
+            excluded = excluded.union(skipped)
+            victims.clear()
+            need = count + reserved_hbm - self.device.free_reclaimable()
+        if need > 0 and (self.evictions_pending() or controller.has_pending_prefetches()):
             return None
-        return tuple(pending)
+        return ()
 
     def _demote_device_victims(
         self,
@@ -719,18 +726,21 @@ class HybridHiRadix:
 
         staged: list[int] = []
         for priority, copies in to_copy.items():
-            destinations = self._reserve_host_pages(len(copies), protected_host, max_priority=priority)
-            if destinations:
-                gpu_ids = []
-                for page, bid in copies:
-                    page.write_epoch = self.epoch
-                    gpu_ids.append(bid)
+            destinations = self._reserve_host_pages(
+                len(copies), protected_host, max_priority=priority, allow_partial=True
+            )
+            gpu_ids = []
+            for page, bid in copies[: len(destinations)]:
+                page.write_epoch = self.epoch
+                gpu_ids.append(bid)
+            if gpu_ids:
                 controller.queue_writeback(gpu_ids, destinations)
                 staged.extend(gpu_ids)
-            elif priority == 0.0:
-                pool.evict_blocks({bid for _, bid in copies})
+            overflow = {bid for _, bid in copies[len(destinations) :]}
+            if priority == 0.0:
+                pool.evict_blocks(overflow)
             else:
-                skip.update(bid for _, bid in copies)
+                skip.update(overflow)
         return staged, skip
 
     def _is_cold_replica(self, page: HybridRadixNode, group_id: int) -> bool:
@@ -749,7 +759,12 @@ class HybridHiRadix:
         )
 
     def _reserve_host_pages(
-        self, count: int, protected: frozenset[int], *, max_priority: float | None = None
+        self,
+        count: int,
+        protected: frozenset[int],
+        *,
+        max_priority: float | None = None,
+        allow_partial: bool = False,
     ) -> list[KVCacheBlock]:
         if count <= 0:
             return []
@@ -761,15 +776,19 @@ class HybridHiRadix:
         if pinned:
             pool.touch(pinned)
         try:
-            if count > pool.get_num_free_blocks():
+            available = pool.get_num_free_blocks()
+            if count > available and not allow_partial:
                 return []
+            count = min(count, available)
             need = count - host.free_reclaimable()
             if need > 0:
                 groups = host.plan(need, protected, include_uncached=False, max_priority=max_priority)
                 victims = {bid for group in groups for bid in group}
-                if len(victims) < need:
+                if len(victims) < need and not allow_partial:
                     return []
-                pool.evict_blocks(victims)
+                if victims:
+                    pool.evict_blocks(victims)
+                count = min(count, host.free_reclaimable())
             return controller.reserve_host_pages(count)
         finally:
             if pinned:
@@ -1052,12 +1071,14 @@ class _HybridTierIndex:
         for page in self.full_leaves:
             if page is not self.tree.root:
                 prio = self._full_priority(page)
-                heappush(heap, (prio, 0, page.key, page))
+                if max_priority is None or prio[0] <= max_priority:
+                    heappush(heap, (prio, 0, page.key, page))
         for bid, (page, gid) in tuple(self.protected_sparse.items()):
             if bid in protected or bid not in self.ready or self.pool.dma_pins[bid]:
                 continue
             sp = self._sparse_priority(bid, page, gid)
-            heappush(heap, (sp, 1, bid, (bid, page, gid)))
+            if max_priority is None or sp[0] <= max_priority:
+                heappush(heap, (sp, 1, bid, (bid, page, gid)))
 
         children_left: dict[HybridRadixNode, int] = {}
         while heap and count > 0:

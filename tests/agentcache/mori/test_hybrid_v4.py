@@ -618,6 +618,41 @@ def test_gpu_demotion_deduplicates_writeback_and_keeps_the_inflight_source():
         scheduler.shutdown()
 
 
+def test_demotion_batches_host_spill_and_copies_available_inactive_victims(monkeypatch):
+    scheduler = _make_scheduler("qwen", gpu_blocks=32, cpu_blocks=6)
+    try:
+        tree = scheduler.hybrid_tree
+        pool = tree.device.pool
+        idle = _admit_ref(scheduler, "idle")
+        tree.placement.mark(idle, ProgramPlacement.ASYNC.value)
+        idle_blocks = [
+            _seed_tree_tier(tree, [BlockHash(key(i))], {0: (0,)}, host=True, program=idle)[0, 0] for i in (1, 2)
+        ]
+        for i in (3, 4, 5):
+            _seed_tree_tier(tree, [BlockHash(key(i))], {0: (0,)}, host=True, program=None)
+        gpu_blocks = [
+            _seed_tree_tier(tree, [BlockHash(key(i))], {0: (0,)}, program=None)[0, 0] for i in (10, 11, 12, 13)
+        ]
+        pressure = pool.get_new_blocks(tree.device.free_reclaimable())
+        calls = []
+        native_plan = tree.host.plan
+
+        def plan(need, protected, **options):
+            calls.append((need, options["max_priority"]))
+            return native_plan(need, protected, **options)
+
+        monkeypatch.setattr(tree.host, "plan", plan)
+        staged = tree.stage_evictions(4)
+        assert calls == [(4, 0.0)]
+        assert len(staged) == 3
+        assert sum(block.block_hash is None for block in gpu_blocks) == 1
+        assert all(block.block_hash is not None for block in idle_blocks)
+        _drive_ack(scheduler, scheduler.schedule())
+        pool.free_blocks(pressure)
+    finally:
+        scheduler.shutdown()
+
+
 def test_idle_checkpoint_writeback_is_proportional_to_gpu_capacity():
     scheduler = _make_scheduler("qwen", gpu_blocks=1484, cpu_blocks=128)
     try:

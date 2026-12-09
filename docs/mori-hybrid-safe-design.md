@@ -467,7 +467,8 @@ stateDiagram-v2
 - **`v4.1` 解决方案**：
   - 禁用 eager store，保留驱逐写回。`IDLE` 后台写回同时受 `256`、`max(16, GPU 块数 // 32)` 及 Host 可直接回收量约束。
   - 每个 `(node, group)` 最多写回一个副本。仅被强制冷却且已 `INACTIVE` 的所有者触发冷副本判定。
-    Host 只为容量缺口驱逐，且受 GPU 受害块优先级上限约束。优先级为 0 的写回失败时允许直接释放 GPU 块。
+    同批受害块按优先级合并申请 Host 槽位。Host 只为容量缺口驱逐，且受 GPU 受害块优先级上限约束。
+    部分可用槽先用于写回；余下优先级为 0 的 GPU 块可直接释放。
   - `get_num_new_matched_tokens` 直接返回 `(plan.target_tokens - num_computed_tokens, True)`，原生记入
     `external_prefix_cache_hits_total`；若关键 `(node, group)` 正在途 `_loading` 则返回 `(None, False)` 退避防重入。
   - `allocate_slots` 通过 coordinator 钩子 Phase 1 `touch(plan.gpu_deps)`（零拷贝锁已有 Full 依赖防被自家 dst 挤兑）、
