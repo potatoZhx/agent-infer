@@ -668,9 +668,11 @@ class HybridHiRadix:
             victims.extend(edge)
             return len(edge)
 
+        pool_size = self.device.pool.num_gpu_blocks
+        batch_floor = min(64, max(16, pool_size // 512)) if pool_size >= 512 and self.host.free_reclaimable() else 0
         excluded = protected
         while need > 0:
-            self.device.visit_eviction_victims(need, excluded, collect)
+            self.device.visit_eviction_victims(max(need, batch_floor), excluded, collect)
             if not victims:
                 break
             pending, skipped = self._demote_device_victims(victims, protected_host)
@@ -679,9 +681,7 @@ class HybridHiRadix:
             excluded = excluded.union(skipped)
             victims.clear()
             need = count + reserved_hbm - self.device.free_reclaimable()
-        if need > 0 and (self.evictions_pending() or controller.has_pending_prefetches()):
-            return None
-        return ()
+        return None if need > 0 else ()
 
     def _demote_device_victims(
         self,
@@ -702,7 +702,7 @@ class HybridHiRadix:
             if bound is None:
                 continue
             page, gid = bound
-            if not pool.is_idle_cached_block(bid) or controller.writeback_inflight(bid):
+            if pool.blocks[bid].ref_cnt > 0 or pool.dma_pins[bid] > 0 or controller.writeback_inflight(bid):
                 skip.add(bid)
                 continue
             has_host = bool(page.host_groups[gid])
@@ -721,14 +721,14 @@ class HybridHiRadix:
                 )
                 to_copy[priority].append((page, bid))
 
-        if cold_evict:
-            pool.evict_blocks(cold_evict)
-
         staged: list[int] = []
+        unbacked_overflow: set[int] = set()
         for priority, copies in to_copy.items():
             destinations = self._reserve_host_pages(
                 len(copies), protected_host, max_priority=priority, allow_partial=True
             )
+            if len(destinations) < len(copies):
+                copies.sort(key=lambda copy: copy[0].depth)
             gpu_ids = []
             for page, bid in copies[: len(destinations)]:
                 page.write_epoch = self.epoch
@@ -736,12 +736,33 @@ class HybridHiRadix:
             if gpu_ids:
                 controller.queue_writeback(gpu_ids, destinations)
                 staged.extend(gpu_ids)
-            overflow = {bid for _, bid in copies[len(destinations) :]}
-            if priority == 0.0:
-                pool.evict_blocks(overflow)
-            else:
-                skip.update(overflow)
+            unbacked_overflow.update(bid for _, bid in copies[len(destinations) :])
+        skip.update(self._evict_device_victims(cold_evict | unbacked_overflow, unbacked_overflow))
         return staged, skip
+
+    def _evict_device_victims(self, victims: set[int], unbacked_overflow: set[int] | None = None) -> set[int]:
+        """Remove sparse victims and retire Full replicas from leaves toward the root."""
+        pool = self.device.pool
+        overflow = unbacked_overflow or set()
+        full = []
+        sparse = set()
+        for bid in victims:
+            page, gid = self.device.by_id[bid]
+            if gid in self._full_groups:
+                full.append((page, gid, bid))
+            else:
+                sparse.add(bid)
+        if sparse:
+            pool.evict_blocks(sparse)
+        skipped: set[int] = set()
+        full.sort(key=lambda item: (-item[0].depth, item[2] in overflow, item[2]))
+        for page, gid, bid in full:
+            has_full_child = page.device_full_children or (bid in overflow and page.host_full_children)
+            if len(page.device_groups[gid]) == 1 and has_full_child:
+                skipped.add(bid)
+            else:
+                pool.evict_blocks({bid})
+        return skipped
 
     def _is_cold_replica(self, page: HybridRadixNode, group_id: int) -> bool:
         if group_id in self.sparse_groups:
@@ -803,12 +824,13 @@ class HybridHiRadix:
         retired = {
             bid
             for bid in gpu_ids
-            if pool.is_idle_cached_block(bid)
+            if pool.blocks[bid].ref_cnt == 0
+            and not pool.dma_pins[bid]
             and (bound := self.device.by_id.get(bid)) is not None
             and bool(bound[0].host_groups[bound[1]])
         }
         if retired:
-            pool.evict_blocks(retired)
+            self._evict_device_victims(retired)
 
 
 class _HybridTierIndex:
@@ -823,6 +845,7 @@ class _HybridTierIndex:
         self.reclaimable_sparse: OrderedDict[int, None] = OrderedDict()
         self.ready: set[int] = set()
         self.full_leaves: set[HybridRadixNode] = set()
+        self.full_duplicates: set[HybridRadixNode] = set()
         self.protected_sparse: dict[int, tuple[HybridRadixNode, int]] = {}
 
     def groups_for_page(self, page: HybridRadixNode) -> tuple[dict[int, KVCacheBlock], ...]:
@@ -869,6 +892,8 @@ class _HybridTierIndex:
         had_full = is_full and self._has_any_full(page)
         groups[group_id][bid] = block
         self._set_group_bit(page, group_id, True)
+        if is_full and len(groups[group_id]) > 1:
+            self.full_duplicates.add(page)
         if is_full and not had_full and page.parent is not None:
             self._inc_full_children(page.parent, 1)
             self.refresh(page.parent)
@@ -969,6 +994,8 @@ class _HybridTierIndex:
         self.protected_sparse.pop(bid, None)
         groups = self.groups_for_page(page)
         groups[group_id].pop(bid, None)
+        if is_full and page in self.full_duplicates and not any(len(groups[g]) > 1 for g in self.tree.full):
+            self.full_duplicates.discard(page)
         if not groups[group_id]:
             self._set_group_bit(page, group_id, False)
             if is_full and not self._has_any_full(page) and page.parent is not None:
@@ -988,16 +1015,20 @@ class _HybridTierIndex:
     def discard_released_replicas(self, blocks: list[KVCacheBlock]) -> None:
         redundant = set()
         for block in blocks:
-            bound = self.by_id.get(block.block_id)
-            if bound is None:
+            bid = block.block_id
+            bound = self.by_id.get(bid)
+            if bound is None or block.ref_cnt or self.pool.dma_pins[bid] or block.block_hash is None:
                 continue
             page, gid = bound
             replicas = self.groups_for_page(page)[gid]
             if len(replicas) < 2:
                 continue
-            canonical = next(iter(replicas.values()))
-            if canonical is not block and canonical.block_hash == block.block_hash:
-                redundant.add(block.block_id)
+            # Released replicas are considered in order, so a pinned or referenced copy always survives.
+            if any(
+                other != bid and other not in redundant and replica.block_hash == block.block_hash
+                for other, replica in replicas.items()
+            ):
+                redundant.add(bid)
         if redundant:
             self.pool.evict_blocks(redundant)
 
@@ -1007,6 +1038,7 @@ class _HybridTierIndex:
         self.reclaimable_sparse.clear()
         self.protected_sparse.clear()
         self.full_leaves.clear()
+        self.full_duplicates.clear()
         self.unused.clear()
         self.ready.clear()
 
@@ -1068,7 +1100,7 @@ class _HybridTierIndex:
         if count <= 0:
             return
         heap: list[tuple[tuple, int, bytes | int, object]] = []
-        for page in self.full_leaves:
+        for page in self.full_leaves | self.full_duplicates:
             if page is not self.tree.root:
                 prio = self._full_priority(page)
                 if max_priority is None or prio[0] <= max_priority:
@@ -1081,6 +1113,7 @@ class _HybridTierIndex:
                 heappush(heap, (sp, 1, bid, (bid, page, gid)))
 
         children_left: dict[HybridRadixNode, int] = {}
+        planned_full: set[int] = set()
         while heap and count > 0:
             _prio, kind, _tie, item = heappop(heap)
             if max_priority is not None and _prio[0] > max_priority:
@@ -1093,9 +1126,8 @@ class _HybridTierIndex:
                 continue
 
             leaf: HybridRadixNode = item
-            # A read-only plan can exhaust a parent's children before any slot is physically freed.
-            if leaf not in self.full_leaves and children_left.get(leaf) != 0:
-                continue
+            # An internal node may supply duplicates while its children remain resident.
+            remove_page = leaf in self.full_leaves or children_left.get(leaf) == 0
             page = leaf
             edge: list[int] = []
             promote: HybridRadixNode | None = None
@@ -1104,18 +1136,11 @@ class _HybridTierIndex:
                     break
                 if self.host and any((page, g) in self.tree._loading for g in self.tree.full):
                     break
-                groups = self.groups_for_page(page)
-                ids = [
-                    bid
-                    for g in self.tree.full
-                    for bid in groups[g]
-                    if bid in self.ready and not self.pool.dma_pins[bid] and bid not in protected
-                ]
+                ids, removes_page = self._full_victims(page, protected, planned_full, remove_page)
                 if not ids:
                     break
                 edge.extend(ids)
-                total_full_replicas = sum(len(groups[g]) for g in self.tree.full)
-                if len(ids) != total_full_replicas:
+                if not removes_page:
                     break
                 parent = page.parent
                 child_count = self._full_children_count(parent)
@@ -1129,11 +1154,28 @@ class _HybridTierIndex:
             if not edge:
                 continue
             removed = visit(edge)
+            planned_full.update(islice(edge, removed))
             count -= removed
             if promote is not None and removed == len(edge):
                 children_left[promote] -= 1
                 if children_left[promote] == 0:
                     heappush(heap, (self._full_priority(promote), 0, promote.key, promote))
+
+    def _full_victims(
+        self, page: HybridRadixNode, protected: frozenset[int], planned: set[int], remove_page: bool
+    ) -> tuple[list[int], bool]:
+        groups = self.groups_for_page(page)
+        remaining = [[bid for bid in groups[g] if bid not in planned] for g in self.tree.full]
+        ready = [
+            [bid for bid in group if bid in self.ready and not self.pool.dma_pins[bid] and bid not in protected]
+            for group in remaining
+        ]
+        whole = remove_page and all(len(ids) == len(group) for ids, group in zip(ready, remaining, strict=True))
+        if not whole:
+            for ids, group in zip(ready, remaining, strict=True):
+                if ids and len(ids) == len(group):
+                    ids.pop()
+        return [bid for ids in ready for bid in ids], whole
 
     def plan(
         self,

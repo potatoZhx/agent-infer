@@ -210,7 +210,11 @@ def test_layout_ledger_and_relief_in_physical_blocks(kind, size, count, bound):
     assert layout.hbm_working_set_blocks(tokens, decode_horizon=0) == 12 + count * bound
     assert layout.hbm_working_set_blocks(tokens) == 13 + count * bound
     assert layout.hbm_working_set_blocks(tokens, steady_swa=True) == 13 + count * steady
-    assert layout.dram_resident_blocks(tokens) == 12 * (count + 1)
+    swa = layout.swa_hit_blocks or layout.swa_steady_blocks or layout.swa_window_blocks
+    dram_blocks = 12 * layout.full_groups + 2 * (sum(min(12, b) for b in swa) + len(layout.mamba_active_blocks))
+    assert layout.dram_resident_blocks(tokens) == dram_blocks
+    assert layout.dram_resident_blocks(0) == 0
+    assert layout.dram_resident_blocks(0, decode_horizon=1) == 1 + 2 * (len(swa) + len(layout.mamba_active_blocks))
     assert layout.shared_prefix_blocks(tokens - 1) == 11
 
     snapshot, factors, a, b, warm, holder = ledger_inputs(tokens)
@@ -221,12 +225,12 @@ def test_layout_ledger_and_relief_in_physical_blocks(kind, size, count, bound):
     ledger.update_shared_prefix(10)
     footprint = 14 + count * bound
     assert ledger.hbm_room == 200 - 2 * footprint
-    assert ledger.dram_room == 12 * (count + 1)
+    assert ledger.dram_room == dram_blocks
     assert ledger.future_release == footprint
     assert list(ledger.release_prefixes((a, b), 10)) == [footprint, 2 * footprint]
     assert displacement_plan(ledger, (a,), holder)[0].placement is ProgramPlacement.ASYNC
     assert displacement_plan(ledger, (a, b), holder)[1].program == warm
-    assert ledger.program_dram_blocks(warm) == 12 * (count + 1)
+    assert ledger.program_dram_blocks(warm) == dram_blocks
     state.first_step_tokens[holder] = 10**9
     assert age_holder(ledger, 5) is None
     assert ledger.backfill_room(holder, room=2) == 0

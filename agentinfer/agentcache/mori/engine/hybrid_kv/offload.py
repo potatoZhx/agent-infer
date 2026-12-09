@@ -61,6 +61,12 @@ class HybridMoriHiCacheController(SimpleCPUOffloadScheduler):
     def has_pending_prefetches(self) -> bool:
         return bool(self._active_restore_pairs)
 
+    def has_draining_prefetches(self) -> bool:
+        return any(
+            (state := self._reqs_to_load.get(req_id)) is not None and state.finished
+            for req_id in self._active_restore_pairs
+        )
+
     def peek_pending_restore(self, req_id: str) -> HybridRestorePlan | None:
         pending = self._pending_restore.get(req_id)
         return pending[0] if pending is not None else None
@@ -71,7 +77,9 @@ class HybridMoriHiCacheController(SimpleCPUOffloadScheduler):
     def writeback_inflight(self, gpu_id: int) -> bool:
         return gpu_id in self._in_flight_store_gpu_blocks
 
-    def queue_writeback(self, gpu_ids: list[int], cpu_blocks: list[KVCacheBlock]) -> None:
+    def queue_writeback(
+        self, gpu_ids: list[int], cpu_blocks: list[KVCacheBlock], *, evict_on_complete: bool = True
+    ) -> None:
         assert len(gpu_ids) == len(cpu_blocks)
         if not gpu_ids:
             return
@@ -84,7 +92,8 @@ class HybridMoriHiCacheController(SimpleCPUOffloadScheduler):
         cpu_ids = [block.block_id for block in cpu_blocks]
         cpu_pool.pin_dma(cpu_ids, 1)
         self._in_flight_store_gpu_blocks.update(gpu_ids)
-        self._eviction_store_gpu_ids.update(gpu_ids)
+        if evict_on_complete:
+            self._eviction_store_gpu_ids.update(gpu_ids)
         self._pending_finished_stores.append(
             TransferMeta(
                 gpu_ids,
@@ -108,7 +117,12 @@ class HybridMoriHiCacheController(SimpleCPUOffloadScheduler):
         return
 
     def prepare_store_specs(self, scheduler_output: SchedulerOutput):
-        self._queue_idle_checkpoint_stores(limit=256)
+        tree = self._tree
+        if tree is not None and not self._active_restore_pairs and not self._in_flight_store_gpu_blocks:
+            headroom = max(16, tree.device.pool.num_gpu_blocks // 32)
+            limit = min(256, tree.device.free_reclaimable() - headroom)
+            if limit > 0:
+                self._queue_idle_checkpoint_stores(limit=limit)
         return super().prepare_store_specs(scheduler_output)
 
     def _queue_idle_checkpoint_stores(self, *, limit: int) -> None:
@@ -172,7 +186,7 @@ class HybridMoriHiCacheController(SimpleCPUOffloadScheduler):
         if selected_gpu:
             cpu_blocks = tree._reserve_host_pages(len(selected_gpu), frozenset())
             if len(cpu_blocks) == len(selected_gpu):
-                self.queue_writeback(selected_gpu, cpu_blocks)
+                self.queue_writeback(selected_gpu, cpu_blocks, evict_on_complete=False)
             elif cpu_blocks:
                 cpu_pool.free_blocks(cpu_blocks)
 

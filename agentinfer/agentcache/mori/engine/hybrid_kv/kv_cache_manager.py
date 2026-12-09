@@ -234,7 +234,15 @@ class HybridMoriKVCacheManager(KVCacheManager):
     ) -> bool:
         tree = self.hiradix
         assert tree is not None
-        if count <= tree.device.free_reclaimable():
+        if count <= 0 or count + reserved > self.block_pool.get_num_free_blocks():
+            return False
+        protected = frozenset(
+            block.block_id for group in hits for block in group if not block.is_null and not block.ref_cnt
+        )
+        device = tree.device
+        protected_reclaimable = sum(bid in device.unused or bid in device.reclaimable_sparse for bid in protected)
+        new_need = max(0, count - len(protected))
+        if new_need <= device.free_reclaimable() - protected_reclaimable:
             self._eviction_stores.pop(request_id, None)
             return False
         if request_id in self._eviction_stores:
@@ -243,12 +251,7 @@ class HybridMoriKVCacheManager(KVCacheManager):
             ):
                 return True
             del self._eviction_stores[request_id]
-        if count <= 0 or count + reserved > self.block_pool.get_num_free_blocks():
-            return False
-        protected = frozenset(
-            block.block_id for group in hits for block in group if not block.is_null and not block.ref_cnt
-        )
-        staged = tree.stage_evictions(count, protected)
+        staged = tree.stage_evictions(new_need + protected_reclaimable, protected)
         if staged is None:
             return True
         if staged:

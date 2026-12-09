@@ -6,7 +6,7 @@ from vllm.utils.math_utils import round_up
 
 from agentinfer.agentcache.mori.engine.kv.hiradix import HiRadix
 from agentinfer.agentcache.mori.runtime.controller import BackendObservation, ProgramOperation
-from agentinfer.scheduling.domain import ProgramRef
+from agentinfer.scheduling.domain import ProgramRef, ProgramStatus
 from agentinfer.scheduling.transitions import ProgramPlacement
 
 
@@ -159,8 +159,25 @@ class HybridHiRadixProgramCache:
         cache = self.scheduler.kv_cache_manager
         budget = self.scheduler.hybrid_budget
         free = cache.block_pool.get_num_free_blocks() - cache.watermark_blocks
-        quotes, _ = self._active_continuation()
-        return free - budget.aggregate(quotes)
+        quotes, by_program = self._active_continuation()
+        room = free - budget.aggregate(quotes)
+        admission = getattr(self.scheduler, "program_admission", None)
+        runtime = getattr(admission, "runtime", None)
+        if runtime is None:
+            return room
+        for ref in active:
+            if ref in by_program:
+                continue
+            factors = runtime.strategy_factors.for_program(ref)
+            if factors is None or getattr(factors, "native_teardown_pending", False):
+                continue
+            program = runtime.registry.get(ref)
+            idle = (
+                program.status is ProgramStatus.ACTING if program is not None else ref in self.tree.active_checkpoints
+            )
+            if idle:
+                room -= self.kv_layout.hbm_hit_bundle_blocks(factors.tokens) + self.kv_layout.buffer_blocks
+        return room
 
     def admission_need(self, ref: ProgramRef, active=()) -> int | None:
         cache = self.scheduler.kv_cache_manager

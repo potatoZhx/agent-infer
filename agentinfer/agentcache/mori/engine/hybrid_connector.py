@@ -59,9 +59,7 @@ class HybridMoriCPUOffloadConnector(SimpleCPUOffloadConnector):
 
     def has_pending_block_frees(self) -> bool:
         manager = self.scheduler_manager
-        if manager is not None and (manager.has_pending_evictions() or manager.has_pending_prefetches()):
-            return True
-        return super().has_pending_block_frees()
+        return manager is not None and (manager.has_pending_evictions() or manager.has_draining_prefetches())
 
     def has_pending_push_work(self) -> bool:
         manager = self.scheduler_manager

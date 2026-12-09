@@ -40,10 +40,11 @@ class MoriHybridKVLayout:
         )
 
     def dram_resident_blocks(self, prompt_tokens: int, decode_horizon: int = 0) -> int:
-        # The CPU LRU can retain historical window pages and aligned state
-        # checkpoints after they have rotated out of a live GPU block table.
-        groups = self.full_groups + len(self.swa_window_blocks) + len(self.mamba_active_blocks)
-        return self.sequence_blocks(prompt_tokens + decode_horizon) * groups
+        # Share the Full prefix between the prompt replay and turn-end checkpoints.
+        pages = self.sequence_blocks(prompt_tokens + decode_horizon)
+        swa = self.swa_hit_blocks or self.swa_steady_blocks or self.swa_window_blocks
+        sparse = sum(min(pages, bound) for bound in swa) + (len(self.mamba_active_blocks) if pages else 0)
+        return pages * self.full_groups + 2 * sparse
 
     def shared_prefix_blocks(self, prefix_tokens: int) -> int:
         # A common prefix length alone proves neither overlapping SWA windows

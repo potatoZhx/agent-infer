@@ -441,7 +441,8 @@ stateDiagram-v2
 - **Delete**：两层共用优先序 **`unused (-1) -> Zone 0 reclaimable_sparse (0 D2H) -> Zone 1 (INACTIVE..SHARED)`**；
   某稀疏依赖失去两层最后一个副本时，应由反向索引释放所有依赖它的检查点。
   任一必要 Full 组失去最后一个副本时，应释放该节点及后代的检查点。
-  驱逐计划耗尽 Full 子节点时，可把父节点纳入同次分配计划。
+  驱逐计划耗尽 Full 子节点时，可把父节点纳入同次分配计划。内部节点可回收多余副本，仍保留可执行前缀。
+  分配先扣除受保护命中占用的槽位。可回收量不足时返回 `None`，由原生调度器处理。
   稀疏优先级仅计算活跃所有者，并与 Full 共用加载、设备副本、写回和 LRU 排序。
 
 ### 4.3 与 SGLang `UnifiedRadixCache (URC)` 对比
@@ -450,15 +451,15 @@ stateDiagram-v2
 - 差异与原因：vLLM HMA 为单一物理共池且 MORI 需跨回合 `IDLE / BUSY` Checkpoint 保护（不同于 SGLang URC 运行态
   `lock_ref` 易造成 4.2× 膨胀）；后续扩展 3 组以上异构模型时，将 `_cut()` 替换为插件化验证器列表即可对齐。
 
-### 4.4 `v4.2` 消融路线规划：FlashStates 原子 Checkpoint 驱逐联动 (`attempt 07`)
+### 4.4 `v4.2` 消融路线规划：FlashStates 原子 Checkpoint 驱逐联动
 
-为了干净对比当前 `v4.1` 块级驱逐基线（`attempt 06`）与 FlashStates 论文思想，规划 **`v4.2` (`attempt 07`)** 消融：
+为了对比 `v4.1` 块级驱逐基线与 FlashStates 论文思想，规划后续 **`v4.2`** 消融：
 
 - **动机**：在长程多分支下，`Full(T1..T2]` 中间段若在无 D2H 情形下被部分回收，可能使依赖更深检查点的前序失去完整语义；
   反之若仅孤立淘汰尾端稀疏 Checkpoint 而保留大量孤立中间 Full 块，也会浪费空闲槽位。
 - **设计要点**：非 D2H 驱逐触发时，将相邻检查点区间 `(T1..T2]` 之间的 Full 段与对应 `HybridCheckpoint.sparse_deps`
   建立逻辑原子联动，整段同退；但当 `IDLE` 检查点需要落盘保护时，受限于 DRAM 目标端可用连续余量，仍坚持以物理块为单位执行
-  `IDLE` D2H 搬运。先跑通 `v4.1` (`attempt 06`) 确立忠实基线，再以 `attempt 07` 做严格控制变量消融。
+  `IDLE` D2H 搬运。先用 `attempt 07` 验证 `v4.1` 修正，再做严格控制变量消融。
 
 ---
 
@@ -467,10 +468,12 @@ stateDiagram-v2
 - **对原生退化及 DRAM 缺 Full KV 的分析**：原生 vLLM (`0.31.0`) 本地交集一旦在 SWA/Mamba 尾端断层即收缩坍缩；
   若 Host DRAM 未保留 `[0..T]` Full KV 仅存 State，原生连接器无法凑齐成段外部哈希而回退全量重算。
 - **`v4.1` 解决方案**：
-  - 禁用 eager store，保留驱逐写回。`IDLE` 后台写回同时受 `256`、`max(16, GPU 块数 // 32)` 及 Host 可直接回收量约束。
+  - `IDLE` 后台写回保留 GPU 源块，仅在无 H2D/D2H 在途且 GPU 可回收槽有余量时启动。
+    每步上限受 `256`、`max(16, GPU 块数 // 32)` 及 Host 可直接回收量约束。
   - 每个 `(node, group)` 最多写回一个副本。仅被强制冷却且已 `INACTIVE` 的所有者触发冷副本判定。
     同批受害块按优先级合并申请 Host 槽位。Host 只为容量缺口驱逐，且受 GPU 受害块优先级上限约束。
-    部分可用槽先用于写回；余下优先级为 0 的 GPU 块可直接释放。
+    槽位不足时优先写回浅层块。溢出稀疏块可直接回收，Full 从深到浅回收，并保护仍有 GPU 或 Host 后继的路径。
+    D2H 完成后仅从叶向根退役 GPU 源块。对大池的小缺口，驱逐计划使用有上限的 D2H 批量。
   - `get_num_new_matched_tokens` 直接返回 `(plan.target_tokens - num_computed_tokens, True)`，原生记入
     `external_prefix_cache_hits_total`；若关键 `(node, group)` 正在途 `_loading` 则返回 `(None, False)` 退避防重入。
   - `allocate_slots` 通过 coordinator 钩子 Phase 1 `touch(plan.gpu_deps)`（零拷贝锁已有 Full 依赖防被自家 dst 挤兑）、
@@ -478,6 +481,7 @@ stateDiagram-v2
   - `update_state_after_alloc` 绑定 `(node, g, gpu_dst, cpu_src)` 并对称递增 GPU/CPU `dma_pins(+1)` 与 `reserve_load`；
   - `update_connector_output` 直接把已完成 H2D 的 `gpu_dst` 发布进 `HybridHiRadix` 并 `touch_prefix`，随后由
     `_cleanup_load_request` 在 `super()` 之前对称解除 `dma_pins(-1)`。
+  - 活跃 H2D 保持引擎推进。仅驱逐写回或已结束 H2D 的清理会标记待释放 GPU 槽位。
 
 ---
 
@@ -487,6 +491,9 @@ stateDiagram-v2
 `_UnbornSibling`）；坚持 `aging_threshold_s=None` 与 Dense `acf04ca7` `MoriStrategy` 优先序，并在
 [`on_program_finished`](file:///data/zx/agent-kvc/.worktrees/mori-hybrid-safe/agentinfer/scheduling/mori/strategy.py)
 对 `kv_layout is not None` 立即执行 `_displace_idle` + `_admit_parked`。
+
+活跃 `ACTING` Program 的 HBM 预算包含命中块和缓冲，与 `MoriLedger` 释放额度一致。
+Host 预算计一份共享 Full 前缀及提示重放和轮末检查点的两份稀疏尾窗。
 
 ---
 

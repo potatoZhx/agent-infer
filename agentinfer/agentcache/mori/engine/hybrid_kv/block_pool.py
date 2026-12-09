@@ -179,6 +179,8 @@ class HybridMoriBlockPool(BlockPool):
         self.free_block_queue.append_n(released)
         for block in released:
             index.on_block_ready(block.block_id)
+        if not index.host and not self.enable_kv_cache_events:
+            index.discard_released_replicas(released)
 
     def is_idle_cached_block(self, block_id: int) -> bool:
         block = self.blocks[block_id]
