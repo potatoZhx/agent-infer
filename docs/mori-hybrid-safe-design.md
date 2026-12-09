@@ -356,7 +356,7 @@ sequenceDiagram
     Offload->>Pool: "touch + pin_dma(+1) CPU 源与 GPU 目的槽; 释放临时 _pending_restore pins"
     Offload->>Tree: "reserve_load([(node, g, dst, src)]) 防 Host 写回或淘汰踩踏"
 
-    Sched->>Offload: "prepare_store_specs()：补充 _queue_idle_checkpoint_stores(limit=256)"
+    Sched->>Offload: "prepare_store_specs()：IDLE 写回按 GPU 容量和 Host 空间限流"
     Offload->>Worker: "KVConnectorMetadata（仅缺失 (node, g) H2D + IDLE 检查点异步 D2H）"
 
     Worker-->>Sched: "update_from_output(finished_recving, ready_stores)"
@@ -376,16 +376,17 @@ stateDiagram-v2
         BUSY_REASONING --> ACTING_IDLE: "请求完成 (STOP) -> 标记 IDLE (ASYNC) 并触发回填"
         ACTING_IDLE --> WARM: "携带 HBM 前缀命中新回合到达"
         WARM --> BUSY_REASONING: "LPM 最高优先恢复"
-        BUSY_REASONING --> INACTIVE: "Program 结束 / abort"
-        ACTING_IDLE --> INACTIVE: "被 _displace_idle 驱逐或结束"
-        INACTIVE --> [*]: "release_program_checkpoints()"
+        BUSY_REASONING --> INACTIVE: "正常 release，检查点保留"
+        ACTING_IDLE --> INACTIVE: "正常 release，检查点保留"
+        BUSY_REASONING --> INACTIVE: "强制冷却通过原子验证，释放检查点"
+        ACTING_IDLE --> INACTIVE: "强制冷却通过原子验证，释放检查点"
     }
 
     state "GPU / Host 物理块驱逐生命周期 (_HybridTierIndex)" as PoolSM {
         [*] --> UNUSED: "无 block_hash 空闲块 (Priority -1)"
         [*] --> ZONE0_SPARSE: "无稀疏 owner 的过期 SWA/Mamba 块 (Priority 0, 0 D2H)"
         ZONE0_SPARSE --> ZONE1_SPARSE: "stamp_checkpoint 挂入 active_checkpoints"
-        ZONE1_SPARSE --> ZONE0_SPARSE: "被新回合新检查点替代或 Program INACTIVE"
+        ZONE1_SPARSE --> ZONE0_SPARSE: "最后一个检查点 owner 因替代、失效或强制冷却释放"
         [*] --> FULL_INTERNAL: "device_full_children 或 host_full_children > 0 (树干块)"
         FULL_INTERNAL --> ZONE1_FULL_LEAF: "全部 Full 后继叶子回收归零"
         ZONE1_FULL_LEAF --> EVICTED: "Priority: INACTIVE(0) < IDLE(1) < BUSY(2) < SHARED(3)"
@@ -426,8 +427,8 @@ stateDiagram-v2
    各自 $O(1)$ 维护 Full 前缀严格无空洞。
 2. **什么是 `HybridCheckpoint`**：
    记录 Program 某活跃分支叶 `tip` 上可执行恢复所需的最小尾部稀疏槽 `sparse_deps`。`stamp_checkpoint` 严格执行
-   **Acquire-before-Release**（先保护新叶尾窗入 Zone 1 `protected_sparse`，再把被超越的同枝祖先稀疏槽归入 Zone 0
-   `reclaimable_sparse`），兄弟分支互不影响。
+   **Acquire-before-Release**。先保护新叶尾窗，再释放被新切点超越的同枝祖先检查点。
+   轮末检查点保留本轮的提示重放切点，兄弟分支互不影响。
 
 ### 4.2 CRUD 闭环
 
