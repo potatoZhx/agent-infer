@@ -440,6 +440,7 @@ stateDiagram-v2
 - **Delete**：两层共用优先序 **`unused (-1) -> Zone 0 reclaimable_sparse (0 D2H) -> Zone 1 (INACTIVE..SHARED)`**；
   某稀疏依赖失去两层最后一个副本时，应由反向索引释放所有依赖它的检查点。
   任一必要 Full 组失去最后一个副本时，应释放该节点及后代的检查点。
+  驱逐计划耗尽 Full 子节点时，可把父节点纳入同次分配计划。
   稀疏优先级仅计算活跃所有者，并与 Full 共用加载、设备副本、写回和 LRU 排序。
 
 ### 4.3 与 SGLang `UnifiedRadixCache (URC)` 对比

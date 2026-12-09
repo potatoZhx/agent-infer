@@ -653,6 +653,21 @@ def test_demotion_batches_host_spill_and_copies_available_inactive_victims(monke
         scheduler.shutdown()
 
 
+def test_full_parent_promoted_by_plan_can_supply_the_same_allocation():
+    scheduler = _make_scheduler("qwen", gpu_blocks=3, cpu_blocks=8)
+    try:
+        tree = scheduler.hybrid_tree
+        hashes = [BlockHash(key(i)) for i in (1, 2)]
+        blocks = _seed_tree_tier(tree, hashes, {0: (0, 1)})
+        parent = tree.pages[hashes[0]]
+        parent.boundary = True
+        assert parent not in tree.device.full_leaves
+        assert tree.device.pool.get_num_free_blocks() == 2
+        assert tree.device.pool.get_new_blocks(2) == [blocks[0, 1], blocks[0, 0]]
+    finally:
+        scheduler.shutdown()
+
+
 def test_idle_checkpoint_writeback_is_proportional_to_gpu_capacity():
     scheduler = _make_scheduler("qwen", gpu_blocks=1484, cpu_blocks=128)
     try:

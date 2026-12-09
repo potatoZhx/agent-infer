@@ -1093,7 +1093,8 @@ class _HybridTierIndex:
                 continue
 
             leaf: HybridRadixNode = item
-            if leaf not in self.full_leaves:
+            # A read-only plan can exhaust a parent's children before any slot is physically freed.
+            if leaf not in self.full_leaves and children_left.get(leaf) != 0:
                 continue
             page = leaf
             edge: list[int] = []
