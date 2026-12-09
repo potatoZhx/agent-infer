@@ -11,7 +11,7 @@ from agentinfer.agentcache.core.vllm_logging import attach_agentinfer_to_vllm_lo
 from agentinfer.agentcache.mori.engine.scheduler import MoriAsyncScheduler, MoriScheduler
 from agentinfer.agentcache.mori.ipc import install_core_utility, native_finished_requests
 from agentinfer.agentcache.mori.runtime.controller import MoriProgramAdmissionController
-from agentinfer.agentcache.mori.runtime.program_cache import HiRadixProgramCache, HybridProgramCache
+from agentinfer.agentcache.mori.runtime.program_cache import HiRadixProgramCache, HybridHiRadixProgramCache
 from agentinfer.agentcache.mori.runtime.timer import install_mori_timer
 
 
@@ -73,22 +73,19 @@ class MoriAsyncSchedulerBridge(_MoriProgramAdmissionMixin, MoriAsyncScheduler):
 class _MoriHybridProgramAdmissionMixin(_MoriProgramAdmissionMixin):
     def _install_program_admission(self, settings, backend_id):
         if settings.get("mori_hybrid_p0") is not True:
-            raise ValueError("The MORI hybrid scheduler bridge requires the hybrid P0 serving profile")
+            raise ValueError("The MORI hybrid scheduler bridge requires the hybrid v4 serving profile")
+        tree = self.tree_cache
         self.program_admission = MoriProgramAdmissionController.from_settings(
-            HybridProgramCache(self, self.kv_layout),
+            HybridHiRadixProgramCache(tree, self, self.kv_layout),
             settings,
             backend_id,
             kv_layout=self.kv_layout,
-            holder_needs_peer=self.holder_needs_peer,
-            native_program_refs=self.native_program_refs,
         )
-        if self.program_admission.config.hybrid_admission in ("physical", "fair"):
-            self.hybrid_budget_reserves = self.program_admission.cache.native_reserves
-            self.hybrid_can_start = self.program_admission.cache.can_start
+        tree.placement.current_ref = self.program_admission.runtime.registry.current_ref
 
     def _detach_program_admission(self):
-        # Native pools have no Program ownership callback to detach.
-        pass
+        if hasattr(self, "tree_cache") and self.tree_cache is not None:
+            self.tree_cache.placement.current_ref = None
 
 
 def __getattr__(name: str):
@@ -96,11 +93,14 @@ def __getattr__(name: str):
     if name not in ("MoriHybridSyncSchedulerBridge", "MoriHybridAsyncSchedulerBridge"):
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-    from agentinfer.agentcache.mori.engine.hybrid import MoriHybridAsyncScheduler, MoriHybridScheduler
+    from agentinfer.agentcache.mori.engine.hybrid_scheduler import (
+        HybridMoriAsyncScheduler,
+        HybridMoriScheduler,
+    )
 
     for bridge_name, engine in (
-        ("MoriHybridSyncSchedulerBridge", MoriHybridScheduler),
-        ("MoriHybridAsyncSchedulerBridge", MoriHybridAsyncScheduler),
+        ("MoriHybridSyncSchedulerBridge", HybridMoriScheduler),
+        ("MoriHybridAsyncSchedulerBridge", HybridMoriAsyncScheduler),
     ):
         globals()[bridge_name] = type(bridge_name, (_MoriHybridProgramAdmissionMixin, engine), {"__module__": __name__})
     return globals()[name]

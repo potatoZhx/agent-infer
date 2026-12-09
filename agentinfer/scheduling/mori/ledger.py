@@ -161,10 +161,6 @@ class MoriLedger:
         need = self.physical_need(ref) if self.physical_need is not None else None
         return self.safety_required(ref) if need is None else need
 
-    def holder_peer_room(self, holder: ProgramRef) -> int | float:
-        # hbm_room already charges the active holder's working set.
-        return self.hbm_room - (self.safety_required(holder) - self.required(holder))
-
     def backfill_room(self, holder: ProgramRef, *, room: int | float | None = None) -> int:
         state = self.factors.global_factors
         # Physical sharing of unfinished requests can make the net release

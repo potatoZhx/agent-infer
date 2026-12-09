@@ -18,7 +18,7 @@ from agentinfer.scheduling.mori.config import parse_mori_program_config
 
 _MORI_BRIDGE = "agentinfer.agentcache.mori.runtime.bridge"
 _MORI_CONNECTOR = "agentinfer.agentcache.mori.engine.connector"
-_MORI_HYBRID_CONNECTOR = "agentinfer.agentcache.mori.engine.hybrid"
+_MORI_HYBRID_CONNECTOR = "agentinfer.agentcache.mori.engine.hybrid_connector"
 _MORI_MIDDLEWARE = "agentinfer.agentcache.mori.serving.admission_api.MoriSchedulingMiddleware"
 
 
@@ -56,7 +56,7 @@ def _configure_kv(namespace: Namespace, *, hybrid_p0: bool = False) -> None:
     transfer = getattr(namespace, "kv_transfer_config", None)
     connectors = ("SimpleCPUOffloadConnector", "MoriCPUOffloadConnector")
     if hybrid_p0:
-        connectors += ("MoriHybridCPUOffloadConnector",)
+        connectors += ("MoriHybridCPUOffloadConnector", "HybridMoriCPUOffloadConnector")
     if (
         transfer is None
         or transfer.kv_connector not in connectors
@@ -66,7 +66,7 @@ def _configure_kv(namespace: Namespace, *, hybrid_p0: bool = False) -> None:
         raise AgentInferServeError("MORI requires a RAM CPU offload --kv-transfer-config with kv_role=kv_both")
     namespace.kv_transfer_config = replace(
         transfer,
-        kv_connector="MoriHybridCPUOffloadConnector" if hybrid_p0 else "MoriCPUOffloadConnector",
+        kv_connector="HybridMoriCPUOffloadConnector" if hybrid_p0 else "MoriCPUOffloadConnector",
         kv_connector_module_path=_MORI_HYBRID_CONNECTOR if hybrid_p0 else _MORI_CONNECTOR,
     )
 
@@ -85,7 +85,7 @@ def configure_embedded(namespace: Namespace) -> ServeProfile:
         "hybrid_p0",
     }
     if settings.get("hybrid_p0") is True:
-        supported.update({"remote_parking_cap", "hybrid_admission", "hybrid_bypass_quota"})
+        supported.update({"remote_parking_cap"})
     if unknown := set(settings) - supported:
         raise AgentInferServeError(f"Unknown agentcache.mori settings: {sorted(unknown)}")
     for key in ("joint_flashinfer_sampling", "sglang_unseeded_chat", "sglang_text_chat", "hybrid_p0"):
@@ -101,11 +101,8 @@ def configure_embedded(namespace: Namespace) -> ServeProfile:
         "policy": policy,
         "aging_threshold_s": settings.get("aging_threshold_s"),
     }
-    if hybrid_p0:
-        program_options["hybrid_admission"] = settings.get("hybrid_admission", "fair")
-        program_options["hybrid_bypass_quota"] = settings.get("hybrid_bypass_quota", 8)
-        if program_options["hybrid_admission"] is None:
-            raise AgentInferServeError("Hybrid MORI requires a hybrid_admission mode")
+    if hybrid_p0 and program_options["aging_threshold_s"] is not None:
+        raise AgentInferServeError("Hybrid MORI requires aging_threshold_s=None")
     try:
         parse_mori_program_config(program_options)
     except ValueError as exc:
@@ -114,7 +111,6 @@ def configure_embedded(namespace: Namespace) -> ServeProfile:
         _configure_kv(namespace, hybrid_p0=True)
     else:
         _configure_kv(namespace)
-    # vLLM exposes this parsed Namespace to its API workers as app.state.args.
     namespace.agentinfer_mori_chat_mode = next(
         (key for key in ("sglang_unseeded_chat", "sglang_text_chat") if settings.get(key)), None
     )
@@ -122,10 +118,8 @@ def configure_embedded(namespace: Namespace) -> ServeProfile:
         agentcache = {**agentcache, "mori_joint_flashinfer_sampling": settings.get("joint_flashinfer_sampling", True)}
     if "max_prefill_tokens" in settings:
         agentcache = {**agentcache, "mori_max_prefill_tokens": settings["max_prefill_tokens"]}
-    # vLLM installs --middleware entries in order; the last wraps the response wire.
     if _MORI_MIDDLEWARE in (getattr(namespace, "middleware", None) or ()):
         namespace.middleware = [name for name in namespace.middleware if name != _MORI_MIDDLEWARE]
-    # The EngineCore Program controller consumes these normalized options.
     agentcache = {
         **agentcache,
         "strategy": "mori",

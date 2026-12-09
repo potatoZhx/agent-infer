@@ -1,555 +1,1123 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AgentInfer project
-"""Shadow radix for hybrid prefix coverage under native LRU."""
+"""Sole authoritative two-tier (GPU + Host) HiRadix tree for hybrid attention models."""
 
-from collections import defaultdict
+from __future__ import annotations
+
+from collections import OrderedDict, defaultdict
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from heapq import heappop, heappush
 from itertools import count, islice
-from math import inf
+from typing import TYPE_CHECKING
 
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, SlidingWindowSpec
+
+from agentinfer.agentcache.mori.engine.kv.programs import CacheClass, MoriProgramRegistry
+from agentinfer.scheduling.transitions import ProgramPlacement
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.request import Request
+
+    from agentinfer.agentcache.mori.engine.hybrid_kv.block_pool import HybridMoriBlockPool
+    from agentinfer.agentcache.mori.engine.hybrid_kv.offload import HybridMoriHiCacheController
+    from agentinfer.scheduling.domain import ProgramRef
+
+_DEVICE_ORDER = {CacheClass.INACTIVE: 0, CacheClass.IDLE: 1, CacheClass.BUSY: 2}
+_HOST_ORDER = {CacheClass.INACTIVE: 0, CacheClass.IDLE: 2, CacheClass.BUSY: 2.5}
+LOAD_BACK_THRESHOLD = 1
+logger = init_logger("vllm.agentinfer.mori.hybrid_hiradix")
 
 
 @dataclass(slots=True, eq=False)
 class HybridRadixNode:
-    parent: "HybridRadixNode | None" = None
-    children: dict = field(default_factory=dict)
-    key: bytes | None = None
-    users: int = 0
+    """One logical block-page node indexing multi-group GPU and Host replicas."""
+
+    parent: HybridRadixNode | None
+    num_groups: int
+    children: dict[bytes, HybridRadixNode] = field(default_factory=dict)
+    key: bytes = b""
     depth: int = 0
-    full_ok: bool = False
-    branch: bytes | None = None
     boundary: bool = False
+    program: str | ProgramRef | None = None
+    shared: bool = False
+    stamped_for: ProgramRef | None = None
     accessed: int = 0
-    device_groups: dict = field(default_factory=lambda: defaultdict(dict))
-    host_groups: dict = field(default_factory=lambda: defaultdict(dict))
+    load_epoch: int = -1
+    write_epoch: int = -1
+    device_mask: int = 0
+    host_mask: int = 0
+    device_full_children: int = 0
+    host_full_children: int = 0
+    device_groups: tuple[dict[int, KVCacheBlock], ...] = field(init=False)
+    host_groups: tuple[dict[int, KVCacheBlock], ...] = field(init=False)
+    sparse_owners: dict[int, dict[ProgramRef, int]] = field(default_factory=dict)
 
-
-@dataclass(slots=True)
-class _NominationContext:
-    full_hit: bool | None = None
-    dependencies: dict[int, bool] = field(default_factory=dict)
+    def __post_init__(self) -> None:
+        self.device_groups = tuple({} for _ in range(self.num_groups))
+        self.host_groups = tuple({} for _ in range(self.num_groups))
 
 
 @dataclass(frozen=True, slots=True)
-class HybridCut:
-    hbm: int
-    mixed: int
-    full_hbm: int
-    mixed_host_blocks: int
+class HybridCheckpoint:
+    """Active executable checkpoint pinning sparse tails (SWA window or Mamba state)."""
+
+    program: ProgramRef
+    branch_key: bytes
+    tip: HybridRadixNode
+    sparse_deps: tuple[tuple[HybridRadixNode, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class HybridRestorePlan:
+    """Exact per-(group, slot) Host -> GPU placement required to make mixed_cut executable on GPU."""
+
+    target_tokens: int
+    target_pages: int
+    gpu_rows: tuple[tuple[KVCacheBlock | None, ...], ...]
+    gpu_deps: tuple[KVCacheBlock, ...]
+    missing_copies: tuple[tuple[int, int, HybridRadixNode, KVCacheBlock], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class HybridLookupResult:
+    """Authoritative result of one unified GPU+Host prefix match."""
+
+    hbm_tokens: int
+    mixed_tokens: int
+    full_hbm_tokens: int
+    hbm_blocks: tuple[list[KVCacheBlock], ...]
+    restore_plan: HybridRestorePlan | None = None
+    pinned_full: tuple[int, ...] = ()
 
     @property
-    def divergent(self):
-        return self.mixed > self.hbm and self.full_hbm >= self.mixed
+    def missing_host_blocks(self) -> int:
+        return len(self.restore_plan.missing_copies) if self.restore_plan is not None else 0
+
+    @property
+    def divergent(self) -> bool:
+        return self.mixed_tokens > self.hbm_tokens and self.full_hbm_tokens >= self.mixed_tokens
 
 
 class HybridHiRadix:
-    def __init__(self, specs, occupancy):
-        self.root = HybridRadixNode(full_ok=True)
-        self.pages = {}
-        self._request_tails = {}
-        self._clock = count(1)
-        self.occupancy = occupancy
-        self.block_size = specs[0].block_size
-        self.full = tuple(g for g, spec in enumerate(specs) if isinstance(spec, FullAttentionSpec))
+    """Authoritative two-tier radix tree managing Full, SWA, and Mamba KV caches."""
+
+    def __init__(self, gpu: HybridMoriBlockPool, cpu: HybridMoriBlockPool, specs: Sequence, page_size: int):
+        self.placement = MoriProgramRegistry()
+        self.cache_controller: HybridMoriHiCacheController | None = None
+        self.specs = tuple(specs)
+        self.num_groups = len(self.specs)
+        self.page_size = page_size
+        self.epoch = 0
+        self.clock = count(1)
+
+        self.full = tuple(g for g, spec in enumerate(self.specs) if isinstance(spec, FullAttentionSpec))
         self._full_groups = frozenset(self.full)
+        self._full_mask = 0
+        for g in self.full:
+            self._full_mask |= 1 << g
+
         self.swa = {
             g: max(1, cdiv(spec.sliding_window - 1, spec.block_size))
-            for g, spec in enumerate(specs)
+            for g, spec in enumerate(self.specs)
             if isinstance(spec, SlidingWindowSpec)
         }
         swa_by_window = defaultdict(list)
-        for group, window in self.swa.items():
-            swa_by_window[window].append(group)
+        for g, window in self.swa.items():
+            swa_by_window[window].append(g)
         self._swa_by_window = tuple((window, tuple(groups)) for window, groups in swa_by_window.items())
-        self._max_swa_window = max(self.swa.values(), default=0)
-        self.mamba = tuple(g for g, spec in enumerate(specs) if isinstance(spec, MambaSpec))
-        self.shadow_cut_mismatches = 0
-        self.p0_garbage_nominations = 0
-        self._nominated = set()
-        self._nominations_by_scope = defaultdict(set)
-        self._node_nominations = {}
-        self.occupancy.on_alias_change = self._on_alias_change
-        self.occupancy.on_adopt = self._on_adopt
+        self.mamba = tuple(g for g, spec in enumerate(self.specs) if isinstance(spec, MambaSpec))
+        self.sparse_groups = frozenset(self.swa.keys()) | frozenset(self.mamba)
+        self._mamba_mask = 0
+        for g in self.mamba:
+            self._mamba_mask |= 1 << g
 
-    def _node(self, key):
-        if (node := self.pages.get(key)) is None:
-            node = self.pages[key] = HybridRadixNode(key=key)
-        return node
+        self.root = HybridRadixNode(None, self.num_groups)
+        self.pages: dict[bytes, HybridRadixNode] = {}
+        self.device = _HybridTierIndex(self, gpu, host=False)
+        self.host = _HybridTierIndex(self, cpu, host=True)
+        self._loading: dict[tuple[HybridRadixNode, int], KVCacheBlock] = {}
+        self.forced_cold_programs: set[ProgramRef] = set()
+        self.active_checkpoints: dict[ProgramRef, dict[bytes, HybridCheckpoint]] = defaultdict(dict)
+        self._tips_by_node: dict[HybridRadixNode, list[HybridCheckpoint]] = defaultdict(list)
 
-    def _on_alias_change(self, slot, old):
-        if len(slot.aliases) > 1 and slot.key in self._nominated:
-            for page_key, group in slot.aliases | old:
-                if (node := self.pages.get(page_key)) is not None:
-                    self._discard_nominations(node, group, (slot.key,))
-        soft = getattr(self.occupancy, "soft_bundles", False)
-        tier = self.occupancy.tier_for(slot.key) if soft else slot.key.tier
-        attribute = "device_groups" if tier == "hbm" else "host_groups"
-        bid = slot.block.block_id if soft else slot.key.block_id
-        for key, group in slot.aliases - old:
-            node = self._node(key)
-            replicas = getattr(node, attribute)[group]
-            replicas[bid] = slot.key
-            if group in self.full:
-                self._sync_full_ok(node)
-                if soft and tier == "hbm":
-                    tokens = slot.block.block_hash_num_tokens or self.block_size
-                    self.occupancy.depth_changed(slot.block, max(1, tokens // self.block_size))
-            self._invalidate_publish(node, group)
-            if not self.occupancy._reclaimable_slot(slot):
-                self._clear_pinned_swa_ancestors(node)
-        for key, group in old - slot.aliases:
-            node = self.pages[key]
-            groups = getattr(node, attribute)
-            replicas = groups[group]
-            replicas.pop(bid, None)
-            if group in self.full:
-                self._sync_full_ok(node)
-            self._discard_nominations(node, group, (slot.key,))
-            # A nomination can have depended on the disappearing replica.
-            self._revalidate_node(node)
-            if not replicas:
-                del groups[group]
-            self._prune(node)
+    @classmethod
+    def with_controller(
+        cls,
+        gpu: HybridMoriBlockPool,
+        page_size: int,
+        vllm_config: VllmConfig,
+        kv_cache_config: KVCacheConfig,
+        cpu_capacity_per_rank: int,
+    ) -> HybridHiRadix:
+        """Create the Host controller + HybridMoriBlockPool and bind them cleanly."""
+        from vllm.v1.core import kv_cache_coordinator
 
-    def _on_adopt(self, slot):
-        if slot.key in self._nominated:
-            for key, group in slot.aliases:
-                self._discard_nominations(self.pages[key], group, (slot.key,))
-        for page_key, group in slot.aliases:
-            if (node := self.pages.get(page_key)) is None:
-                continue
-            # A pin can invalidate an equivalent replica on this node only
-            # in the adopted group. Descendant pins are handled below.
-            self._revalidate_node(node, (group,))
-            self._clear_pinned_swa_ancestors(node)
+        from agentinfer.agentcache.mori.engine.hybrid_kv.block_pool import HybridMoriBlockPool as _Pool
+        from agentinfer.agentcache.mori.engine.hybrid_kv.offload import HybridMoriHiCacheController
+        from agentinfer.agentcache.mori.engine.kv.hiradix import HiRadix as _DenseSentinel  # noqa: F401
 
-    def _clear_pinned_swa_ancestors(self, node):
-        if not (
-            self._nominated
-            and self.swa
-            and node.parent is not None
-            and node.parent.full_ok
-            and any((node.branch, group) in self._nominations_by_scope for group in self.swa)
-        ):
-            return
-        ancestor = node.parent
-        for distance in range(1, self._max_swa_window):
-            if ancestor is None or ancestor is self.root:
-                break
-            if (by_group := self._node_nominations.get(ancestor)) is not None:
-                for group, keys in tuple(by_group.items()):
-                    if self.swa.get(group, 0) > distance:
-                        stale = {key for key in keys if not self._has_equivalent(ancestor, group, key)}
-                        if stale:
-                            self._discard_nominations(ancestor, group, stale)
-            ancestor = ancestor.parent
-
-    def _discard_nominations(self, node, group, keys):
-        groups = self._node_nominations.get(node)
-        if groups is None or group not in groups:
-            return
-        nominations = groups[group]
-        removed = nominations.intersection(keys)
-        nominations.difference_update(removed)
-        self._nominated.difference_update(removed)
-        scope = (node.branch, group)
-        scoped = self._nominations_by_scope[scope]
-        scoped.difference_update(removed)
-        if not scoped:
-            del self._nominations_by_scope[scope]
-        if not nominations:
-            del groups[group]
-            if not groups:
-                del self._node_nominations[node]
-
-    def _has_full(self, node) -> bool:
-        return all(self._has(node, group, True) for group in self.full)
-
-    def _sync_full_ok(self, node):
-        want = node.parent is not None and node.parent.full_ok and self._has_full(node)
-        if want == node.full_ok:
-            return
-        node.full_ok = want
-        frontier = [node]
-        while frontier:
-            for child in frontier.pop().children.values():
-                if child.full_ok != want and (not want or self._has_full(child)):
-                    child.full_ok = want
-                    frontier.append(child)
-
-    def _revalidate_node(self, node, group_ids=None):
-        if (groups := self._node_nominations.get(node)) is None:
-            return
-        context = _NominationContext()
-        for group, keys in tuple(groups.items()):
-            if group_ids is None or group in group_ids:
-                stale = {key for key in keys if not self._nomination_eligible(node, group, key, context)}
-                if stale:
-                    self._discard_nominations(node, group, stale)
-
-    def _revalidate_swa_ancestors(self, node, distance):
-        ancestor = node.parent
-        for _ in range(distance):
-            if ancestor is None or ancestor is self.root:
-                break
-            self._revalidate_node(ancestor, self.swa)
-            ancestor = ancestor.parent
-
-    def _revalidate_full_descendants(self, node):
-        frontier = list(node.children.values())
-        while frontier:
-            child = frontier.pop()
-            if child.full_ok:
-                self._revalidate_node(child)
-                frontier.extend(child.children.values())
-
-    def _invalidate_publish(self, node, group, *, attached=False):
-        self._revalidate_node(node)
-        if group in self.full:
-            if not self._nominated or not node.full_ok:
-                return
-            replicas = len(node.device_groups.get(group, ())) + len(node.host_groups.get(group, ()))
-            if not attached and replicas != 1:
-                return
-            if self.swa and any((node.branch, g) in self._nominations_by_scope for g in self.swa):
-                self._revalidate_swa_ancestors(node, self._max_swa_window - 1)
-            if any((node.branch, g) in self._nominations_by_scope for g in (*self.full, *self.swa, *self.mamba)):
-                self._revalidate_full_descendants(node)
-            return
-        if group not in self.swa or not any(
-            (node.branch, g) in self._nominations_by_scope for g in (*self.swa, *self.full)
-        ):
-            return
-        distance = self._max_swa_window - 1
-        self._revalidate_swa_ancestors(node, distance)
-        frontier = list(node.children.values())
-        for _ in range(distance):
-            if not frontier:
-                break
-            for descendant in frontier:
-                self._revalidate_node(descendant, (*self.swa, *self.full))
-            frontier = [child for descendant in frontier for child in descendant.children.values()]
-
-    def _prune(self, node):
-        while node is not self.root and not (node.children or node.users or node.device_groups or node.host_groups):
-            self.pages.pop(node.key)
-            parent = node.parent
-            if parent is None:
-                break
-            del parent.children[node.key]
-            node = parent
-
-    def track_request(self, request_id, hashes):
-        previous = self._request_tails.get(request_id)
-        if previous is not None and hashes and previous.key == hashes[-1]:
-            return
-        if hashes:
-            nodes = self.extend_path(
-                hashes,
-                previous.depth
-                if previous is not None and len(hashes) >= previous.depth and hashes[previous.depth - 1] == previous.key
-                else 0,
+        original_pool_cls = kv_cache_coordinator.BlockPool
+        kv_cache_coordinator.BlockPool = _Pool
+        try:
+            controller = HybridMoriHiCacheController(
+                vllm_config,
+                kv_cache_config,
+                cpu_capacity_per_rank,
+                scheduler_block_size=page_size,
+                hash_block_size=page_size,
             )
-            tail = nodes[-1] if nodes else self.pages[hashes[-1]]
-            tail.users += 1
-            self._request_tails[request_id] = tail
-        else:
-            self._request_tails.pop(request_id, None)
-        if previous is not None:
-            previous.users -= 1
-            self._prune(previous)
+        finally:
+            kv_cache_coordinator.BlockPool = original_pool_cls
 
-    def forget_request(self, request_id):
-        if (tail := self._request_tails.pop(request_id, None)) is not None:
-            tail.users -= 1
-            self._prune(tail)
+        controller.bind_gpu_block_pool(gpu)
+        specs = [group.kv_cache_spec for group in kv_cache_config.kv_cache_groups]
+        cpu_pool = controller.cpu_block_pool
+        assert isinstance(cpu_pool, _Pool)
+        tree = cls(gpu, cpu_pool, specs, page_size)
+        tree.cache_controller = controller
+        controller.bind_tree(tree)
+        return tree
 
-    def register_path(self, hashes):
-        return self.extend_path(hashes, 0)
+    def close_transfers(self) -> None:
+        controller = self.cache_controller
+        if controller is not None:
+            controller.unbind_tree(self)
+        self._loading.clear()
 
-    def extend_path(self, hashes, start):
-        parent = self.pages.get(hashes[start - 1]) if start else self.root
-        if parent is None or (parent is not self.root and parent.parent is None):
-            parent, start = self.root, 0
+    def evictions_pending(self) -> bool:
+        return self.cache_controller is not None and self.cache_controller.has_pending_evictions()
+
+    def _mask_has_all(self, mask: int, wanted_mask: int) -> bool:
+        return (mask & wanted_mask) == wanted_mask
+
+    def extend_path(self, hashes: Sequence[bytes]) -> list[HybridRadixNode]:
+        parent = self.root
         nodes = []
-        for key in hashes[start:]:
-            node = self._node(key)
-            if node.parent is None:
-                if parent.children and parent is not self.root and not parent.boundary:
-                    self._split_edge(parent)
-                parent.children[key] = node
-                node.depth = parent.depth + 1
-                node.branch = node.key if parent is self.root else parent.branch
-                node.parent = parent
-                self._sync_full_ok(node)
-                self._revalidate_node(parent)
-                for group in node.device_groups.keys() | node.host_groups.keys():
-                    self._invalidate_publish(node, group, attached=True)
-            elif node.parent is not parent:
-                raise ValueError("Hybrid KV hash has incompatible parents")
-            nodes.append(node)
-            parent = node
+        for i, key in enumerate(hashes):
+            page = parent.children.get(key)
+            if page is None:
+                if (existing := self.pages.get(key)) is not None:
+                    if existing.parent is not parent:
+                        raise RuntimeError("Hybrid KV page hash has incompatible radix parents")
+                    page = existing
+                else:
+                    if parent.children and parent is not self.root and not parent.boundary:
+                        self._touch_edge_suffix(parent, next(self.clock))
+                        parent.boundary = True
+                        parent.accessed = next(self.clock)
+                    page = HybridRadixNode(parent, self.num_groups, key=key, depth=i + 1, accessed=next(self.clock))
+                    self.pages[key] = page
+                    parent.children[key] = page
+                    self.host.refresh(parent)
+            nodes.append(page)
+            parent = page
         return nodes
 
-    def _split_edge(self, node):
-        accessed = next(self._clock)
-        suffix = node
-        while not suffix.boundary and len(suffix.children) == 1:
-            suffix = next(iter(suffix.children.values()))
-            suffix.accessed = accessed
-        node.boundary = True
-        node.accessed = next(self._clock)
+    def publish(
+        self,
+        block: KVCacheBlock,
+        key: bytes,
+        parent_key: bytes | None,
+        group_id: int,
+        program_id: str | ProgramRef | None,
+    ) -> None:
+        parent = self.root if parent_key is None else self.pages.get(parent_key)
+        if parent is None:
+            raise RuntimeError("vLLM published a Hybrid page before its parent")
+        page = self.pages.get(key)
+        if page is None:
+            if parent.children and parent is not self.root and not parent.boundary:
+                self._touch_edge_suffix(parent, next(self.clock))
+                parent.boundary = True
+                parent.accessed = next(self.clock)
+            page = HybridRadixNode(
+                parent,
+                self.num_groups,
+                key=key,
+                depth=parent.depth + 1,
+                program=program_id,
+                accessed=next(self.clock),
+            )
+            self.pages[key] = page
+            parent.children[key] = page
+            self.host.refresh(parent)
+        elif page.parent is not parent:
+            raise RuntimeError("Hybrid page hash has incompatible radix parents")
+        self.device.bind(page, group_id, block)
 
-    def _touch(self, nodes, length):
-        accessed = next(self._clock)
-        for node in nodes[:length]:
-            if node.parent.boundary:
-                accessed = next(self._clock)
-            node.accessed = accessed
-        end = nodes[length - 1]
-        if end.children and not end.boundary:
-            self._split_edge(end)
+    def backup(self, gpu_id: int, cpu_block: KVCacheBlock) -> None:
+        bound = self.device.by_id.get(gpu_id)
+        if bound is not None:
+            page, group_id = bound
+            self.host.bind(page, group_id, cpu_block)
 
-    def _has(self, node, group, mixed, exclude=None):
-        slots = self.occupancy.slots
-        valid = getattr(self.occupancy, "valid_replica", None)
-        if replicas := node.device_groups.get(group):
-            for key in replicas.values():
-                if key != exclude and key in slots and (valid is None or valid(key, node.key, group)):
-                    return True
-        if mixed and (replicas := node.host_groups.get(group)):
-            for key in replicas.values():
-                if key != exclude and key in slots and (valid is None or valid(key, node.key, group)):
-                    return True
-        return False
+    def _stamp(self, page: HybridRadixNode, program_id: str | ProgramRef | None, ref: ProgramRef | None = None) -> None:
+        if program_id is None:
+            return
+        while page.parent is not None:
+            if ref is not None and page.stamped_for is ref:
+                break
+            if not page.shared and page.program is not program_id and page.program != program_id:
+                if self.placement.has_program(page.program):
+                    page.shared = True
+                else:
+                    page.program = program_id
+            page = page.parent
 
-    def _full_length(self, nodes, mixed):
-        groups = self._full_groups
+    def _collect_sparse_deps(self, tip: HybridRadixNode) -> tuple[tuple[HybridRadixNode, int], ...]:
+        deps: list[tuple[HybridRadixNode, int]] = []
+        for window, groups in self._swa_by_window:
+            node = tip
+            remaining = min(tip.depth, window)
+            while node is not self.root and remaining > 0:
+                for g in groups:
+                    deps.append((node, g))
+                node = node.parent
+                remaining -= 1
+        for g in self.mamba:
+            if tip is not self.root:
+                deps.append((tip, g))
+        return tuple(deps)
+
+    def _refresh_sparse_node(self, node: HybridRadixNode, group_id: int) -> None:
+        self.device.refresh_sparse(node, group_id)
+        self.host.refresh_sparse(node, group_id)
+
+    def _acquire_checkpoint(self, checkpoint: HybridCheckpoint) -> None:
+        prog = checkpoint.program
+        self._tips_by_node[checkpoint.tip].append(checkpoint)
+        for node, g in checkpoint.sparse_deps:
+            owners = node.sparse_owners.setdefault(g, {})
+            owners[prog] = owners.get(prog, 0) + 1
+            self._refresh_sparse_node(node, g)
+
+    def _release_checkpoint(self, checkpoint: HybridCheckpoint) -> None:
+        prog = checkpoint.program
+        if (tips := self._tips_by_node.get(checkpoint.tip)) is not None:
+            try:
+                tips.remove(checkpoint)
+            except ValueError:
+                pass
+            if not tips:
+                del self._tips_by_node[checkpoint.tip]
+        for node, g in checkpoint.sparse_deps:
+            owners = node.sparse_owners.get(g)
+            if owners is None:
+                continue
+            rem = owners.get(prog, 0) - 1
+            if rem > 0:
+                owners[prog] = rem
+            else:
+                owners.pop(prog, None)
+                if not owners:
+                    del node.sparse_owners[g]
+            self._refresh_sparse_node(node, g)
+
+    def drop_unbacked_checkpoints(self, page: HybridRadixNode) -> None:
+        """Detach checkpoints anchored at a node that now has zero physical backing on both tiers."""
+        if page.device_mask or page.host_mask:
+            return
+        tips = self._tips_by_node.get(page)
+        if not tips:
+            return
+        for cp in tuple(tips):
+            if branches := self.active_checkpoints.get(cp.program):
+                branches.pop(cp.branch_key, None)
+                if not branches:
+                    del self.active_checkpoints[cp.program]
+            self._release_checkpoint(cp)
+
+    def stamp_checkpoint(
+        self,
+        program_id: str | ProgramRef | None,
+        hashes: Sequence[bytes],
+        cut_tokens: int,
+    ) -> None:
+        """Atomically acquire latest executable checkpoint and demote superseded ancestor sparse tails."""
+        if program_id is None:
+            return
+        ref = self.placement.register(program_id)
+        if ref is None:
+            return
+        cut_pages = min(len(hashes), max(0, cut_tokens) // self.page_size)
+        if cut_pages <= 0:
+            return
+        nodes = self.extend_path(hashes[:cut_pages])
+        tip = nodes[-1]
+        self._stamp(tip, program_id, ref)
+        tip.stamped_for = ref
+
+        # Acquire new sparse checkpoint BEFORE releasing superseded ancestors.
+        branches = self.active_checkpoints[ref]
+        new_cp = HybridCheckpoint(ref, tip.key, tip, self._collect_sparse_deps(tip))
+        previous = branches.get(tip.key)
+        branches[tip.key] = new_cp
+        self._acquire_checkpoint(new_cp)
+        if previous is not None:
+            self._release_checkpoint(previous)
+
+        for key, cp in list(branches.items()):
+            if cp is new_cp:
+                continue
+            # Ancestor checkpoint along the same branch is superseded by T2.
+            if cp.tip.depth <= cut_pages and hashes[cp.tip.depth - 1] == key:
+                del branches[key]
+                self._release_checkpoint(cp)
+        self.device.refresh(tip)
+        self.host.refresh(tip)
+
+    def update_program_checkpoints(self, program: ProgramRef, placement: ProgramPlacement) -> None:
+        if placement is ProgramPlacement.INACTIVE:
+            self.release_program_checkpoints(program)
+            return
+        for cp in self.active_checkpoints.get(program, {}).values():
+            for node, g in cp.sparse_deps:
+                self._refresh_sparse_node(node, g)
+            self.device.refresh(cp.tip)
+            self.host.refresh(cp.tip)
+
+    def release_program_checkpoints(self, program: ProgramRef) -> None:
+        branches = self.active_checkpoints.pop(program, None)
+        if not branches:
+            return
+        for cp in branches.values():
+            self._release_checkpoint(cp)
+            self.device.refresh(cp.tip)
+            self.host.refresh(cp.tip)
+
+    def forget(self, page: HybridRadixNode) -> None:
+        while page.parent is not None and not (
+            page.children or page.device_mask or page.host_mask or page.sparse_owners
+        ):
+            parent = page.parent
+            del parent.children[page.key]
+            self.pages.pop(page.key, None)
+            self.host.refresh(parent)
+            self.device.refresh(parent)
+            page = parent
+
+    def _full_length(self, nodes: Sequence[HybridRadixNode], *, mixed: bool) -> int:
+        full_mask = self._full_mask
+        if not mixed:
+            for i, node in enumerate(nodes):
+                if (node.device_mask & full_mask) != full_mask:
+                    return i
+            return len(nodes)
         for i, node in enumerate(nodes):
-            if not self._has_lookup_groups(node, groups, mixed):
+            if ((node.device_mask | node.host_mask) & full_mask) != full_mask:
                 return i
         return len(nodes)
 
-    def _has_lookup_groups(self, node, groups, mixed):
-        # Lookup runs after alias updates, when each group entry has a live replica.
-        device = node.device_groups.keys()
-        if groups <= device:
-            return True
-        if not mixed or not node.host_groups:
-            return False
-        if not getattr(self.occupancy, "soft_bundles", False):
-            return groups <= device | node.host_groups.keys()
-        missing = groups - device
-        return missing <= node.host_groups.keys() and all(self._has(node, group, True) for group in missing)
-
-    def _cut(self, nodes, full, mixed):
+    def _cut(self, nodes: Sequence[HybridRadixNode], full_pages: int, *, mixed: bool) -> int:
+        if full_pages <= 0:
+            return 0
         if self.mamba:
-            for i in range(full - 1, -1, -1):
-                if all(self._has(nodes[i], g, mixed) for g in self.mamba):
+            want = self._mamba_mask
+            for i in range(full_pages - 1, -1, -1):
+                node = nodes[i]
+                mask = (node.device_mask | node.host_mask) if mixed else node.device_mask
+                if (mask & want) == want:
                     return i + 1
             return 0
-        # Equal-sized groups share a single right-to-left run. For unequal
-        # windows, converge independently at the progressively shorter cut.
-        while full:
-            cut = full
+
+        limit = full_pages
+        while limit > 0:
+            cut = limit
             for window, groups in self._swa_by_window:
-                wanted = frozenset(groups)
+                want = 0
+                for g in groups:
+                    want |= 1 << g
                 run = 0
                 for i in range(cut - 1, -1, -1):
-                    run = run + 1 if self._has_lookup_groups(nodes[i], wanted, mixed) else 0
-                    if run >= window:
-                        cut = i + run
-                        break
+                    node = nodes[i]
+                    mask = (node.device_mask | node.host_mask) if mixed else node.device_mask
+                    if (mask & want) == want:
+                        run += 1
+                        if run >= window:
+                            cut = i + run
+                            break
+                    else:
+                        run = 0
                 else:
                     cut = run
-            if cut == full:
+            if cut == limit:
                 break
-            full = cut
-        return full
+            limit = cut
+        return limit
 
-    def lookup(self, hashes, max_tokens, *, touch=False, nominate=False):
-        limit = min(len(hashes), max(0, max_tokens) // self.block_size)
-        if touch or nominate:
-            for i in range(limit - 1, -1, -1):
-                if hashes[i] in self.pages:
-                    nodes = self.register_path(hashes[: i + 1])
-                    break
+    def lookup_executable(
+        self,
+        request: Request,
+        max_tokens: int | None = None,
+        *,
+        touch: bool = False,
+        mark_load: bool = False,
+        include_blocks: bool = True,
+    ) -> HybridLookupResult:
+        """Read-only (by default) unified lookup across GPU and Host tiers."""
+        if request.skip_reading_prefix_cache or not request.block_hashes:
+            empty = tuple([] for _ in range(self.num_groups)) if include_blocks else ()
+            return HybridLookupResult(0, 0, 0, empty, None)
+        limit_tokens = request.num_tokens - 1 if max_tokens is None else max(0, max_tokens)
+        limit = min(len(request.block_hashes), max(0, limit_tokens) // self.page_size)
+        if limit <= 0:
+            empty = tuple([] for _ in range(self.num_groups)) if include_blocks else ()
+            return HybridLookupResult(0, 0, 0, empty, None)
+
+        nodes: list[HybridRadixNode] = []
+        parent = self.root
+        full_mask = self._full_mask
+        full_hbm = 0
+        full_hbm_open = True
+        full_mixed = 0
+        full_mixed_open = True
+        for key in islice(request.block_hashes, limit):
+            child = parent.children.get(key)
+            if child is None:
+                break
+            nodes.append(child)
+            if full_hbm_open:
+                if (child.device_mask & full_mask) == full_mask:
+                    full_hbm += 1
+                else:
+                    full_hbm_open = False
+            if full_mixed_open:
+                if ((child.device_mask | child.host_mask) & full_mask) == full_mask:
+                    full_mixed += 1
+                else:
+                    full_mixed_open = False
+            parent = child
+        if not nodes:
+            empty = tuple([] for _ in range(self.num_groups)) if include_blocks else ()
+            return HybridLookupResult(0, 0, 0, empty, None)
+
+        hbm = self._cut(nodes, full_hbm, mixed=False)
+        mixed = hbm if hbm == full_mixed else self._cut(nodes, full_mixed, mixed=True)
+
+        null_blk = self.device.pool.null_block
+        full_groups = self._full_groups
+        pinned_full: list[int] = [0] * self.num_groups
+        hbm_blocks: list[list[KVCacheBlock]] = []
+        if include_blocks:
+            for g in range(self.num_groups):
+                if hbm == 0:
+                    hbm_blocks.append([])
+                elif g in full_groups:
+                    row = [next(iter(nodes[i].device_groups[g].values())) for i in range(hbm)]
+                    pinned_full[g] = sum(blk.ref_cnt > 0 for blk in row)
+                    hbm_blocks.append(row)
+                elif g in self.swa:
+                    win = self.swa[g]
+                    skipped = max(0, hbm - win)
+                    row = [null_blk] * skipped
+                    row.extend(next(iter(nodes[i].device_groups[g].values())) for i in range(skipped, hbm))
+                    hbm_blocks.append(row)
+                else:
+                    row = [null_blk] * (hbm - 1)
+                    row.append(next(iter(nodes[hbm - 1].device_groups[g].values())))
+                    hbm_blocks.append(row)
+        elif hbm > 0:
+            for g in self.full:
+                pinned_full[g] = sum(next(iter(nodes[i].device_groups[g].values())).ref_cnt > 0 for i in range(hbm))
+
+        if touch and hbm > 0:
+            self.touch_prefix(request.block_hashes, hbm)
+
+        restore_plan: HybridRestorePlan | None = None
+        if mixed > hbm and (mixed - hbm) >= 0:
+            gpu_deps_seen: set[int] = set()
+            gpu_deps: list[KVCacheBlock] = []
+            gpu_rows: list[tuple[KVCacheBlock | None, ...]] = []
+            missing: list[tuple[int, int, HybridRadixNode, KVCacheBlock]] = []
+            for g in range(self.num_groups):
+                if g in full_groups:
+                    skip = 0
+                    indices = range(0, mixed)
+                elif g in self.swa:
+                    skip = max(0, mixed - self.swa[g])
+                    indices = range(skip, mixed)
+                else:
+                    skip = max(0, mixed - 1)
+                    indices = (mixed - 1,)
+                row: list[KVCacheBlock | None] = [null_blk] * skip
+                for idx in indices:
+                    node = nodes[idx]
+                    if node.device_groups[g]:
+                        blk = next(iter(node.device_groups[g].values()))
+                        row.append(blk)
+                        if blk.block_id not in gpu_deps_seen:
+                            gpu_deps_seen.add(blk.block_id)
+                            gpu_deps.append(blk)
+                    elif node.host_groups[g]:
+                        cpu_blk = next(iter(node.host_groups[g].values()))
+                        row.append(None)
+                        missing.append((g, idx, node, cpu_blk))
+                        if mark_load:
+                            node.load_epoch = self.epoch
+                    else:
+                        row.append(null_blk)
+                gpu_rows.append(tuple(row))
+            restore_plan = HybridRestorePlan(
+                target_tokens=mixed * self.page_size,
+                target_pages=mixed,
+                gpu_rows=tuple(gpu_rows),
+                gpu_deps=tuple(gpu_deps),
+                missing_copies=tuple(missing),
+            )
+
+        return HybridLookupResult(
+            hbm_tokens=hbm * self.page_size,
+            mixed_tokens=mixed * self.page_size,
+            full_hbm_tokens=full_hbm * self.page_size,
+            hbm_blocks=tuple(hbm_blocks),
+            restore_plan=restore_plan,
+            pinned_full=tuple(pinned_full) if hbm > 0 else (),
+        )
+
+    def touch_prefix(self, keys: Iterable[bytes], depth: int) -> int:
+        page = self.root
+        accessed = 0
+        device_pages = 0
+        for key in islice(keys, depth):
+            child = page.children.get(key)
+            if child is None:
+                break
+            if (child.device_mask & self._full_mask) == self._full_mask:
+                device_pages += 1
+            if page is self.root or page.boundary:
+                accessed = next(self.clock)
+            child.accessed = accessed
+            page = child
+        self._finish_touch(page, accessed)
+        return device_pages
+
+    def _finish_touch(self, page: HybridRadixNode, accessed: int) -> None:
+        if page is not self.root and not page.boundary:
+            self._touch_edge_suffix(page, accessed)
+            page.boundary = True
+            page.accessed = next(self.clock)
+
+    @staticmethod
+    def _touch_edge_suffix(page: HybridRadixNode, accessed: int) -> None:
+        while not page.boundary and len(page.children) == 1:
+            page = next(iter(page.children.values()))
+            page.accessed = accessed
+
+    def has_loading_pair(self, node: HybridRadixNode, group_id: int) -> bool:
+        return (node, group_id) in self._loading
+
+    def reserve_load(
+        self,
+        pairs: Sequence[tuple[HybridRadixNode, int, int, int]],
+    ) -> None:
+        """Register loading (node, group, gpu_id, cpu_id) destinations in flight."""
+        for node, group_id, gpu_id, _cpu_id in pairs:
+            dest = self.device.pool.blocks[gpu_id]
+            self._loading[(node, group_id)] = dest
+            self.host.refresh(node)
+
+    def release_load_pairs(self, pairs: Sequence[tuple[HybridRadixNode, int]]) -> None:
+        for node, group_id in pairs:
+            self._loading.pop((node, group_id), None)
+            self.host.refresh(node)
+
+    def stage_evictions(
+        self,
+        count: int,
+        protected: frozenset[int] = frozenset(),
+        *,
+        reserved_hbm: int = 0,
+        protected_host: frozenset[int] = frozenset(),
+    ) -> tuple[int, ...] | None:
+        """Reclaim Zone-0 uncached/superseded sparse blocks and stage D2H for IDLE/BUSY edges."""
+        need = count + reserved_hbm - self.device.free_reclaimable()
+        if need <= 0:
+            return ()
+        controller = self.cache_controller
+        if controller is None:
+            return None
+        pending: list[int] = []
+
+        def demote(victims: list[int]) -> int:
+            staged, _skip = self._demote_device_victims(victims, protected_host)
+            pending.extend(staged)
+            return len(victims) - len(_skip)
+
+        self.device.visit_eviction_victims(need, protected, demote)
+        return tuple(pending)
+
+    def _demote_device_victims(
+        self,
+        victims: list[int],
+        protected_host: frozenset[int],
+    ) -> tuple[list[int], set[int]]:
+        controller = self.cache_controller
+        assert controller is not None
+        pool = self.device.pool
+        victim_set = set(victims)
+        to_copy: list[tuple[HybridRadixNode, int, int]] = []
+        cold_evict: set[int] = set()
+        skip: set[int] = set()
+
+        for bid in victims:
+            bound = self.device.by_id.get(bid)
+            if bound is None:
+                continue
+            page, gid = bound
+            if not pool.is_idle_cached_block(bid):
+                skip.add(bid)
+                continue
+            has_host = bool(page.host_groups[gid])
+            cold = self._is_cold_replica(page, gid)
+            if gid in self.sparse_groups and not page.sparse_owners.get(gid):
+                # Superseded sparse state requires zero D2H writeback.
+                cold_evict.add(bid)
+                continue
+            if (
+                not has_host
+                and not cold
+                and not controller.writeback_inflight(bid)
+                and len(page.device_groups[gid]) == sum(b in victim_set for b in page.device_groups[gid])
+            ):
+                to_copy.append((page, gid, bid))
+            elif (
+                has_host
+                or len(page.device_groups[gid]) > 1
+                or cold
+                or (gid in self._full_groups and not page.device_full_children)
+            ):
+                cold_evict.add(bid)
             else:
-                return HybridCut(0, 0, 0, 0)
-        else:
-            nodes = []
-            for key in islice(hashes, limit):
-                if (node := self.pages.get(key)) is None:
-                    break
-                nodes.append(node)
-            if not nodes:
-                return HybridCut(0, 0, 0, 0)
-        full_hbm = self._full_length(nodes, False)
-        full_mixed = full_hbm if full_hbm == len(nodes) else self._full_length(nodes, True)
-        hbm = self._cut(nodes, full_hbm, False)
-        mixed = hbm if hbm == full_mixed else self._cut(nodes, full_mixed, True)
-        host = 0
-        if mixed > hbm:
-            for g in (*self.full, *self.swa, *self.mamba):
-                start = mixed - 1 if g in self.mamba else max(0, mixed - self.swa.get(g, mixed))
-                host += sum(not self._has(nodes[i], g, False) for i in range(max(0, start), mixed))
-        if touch and hbm:
-            self._touch(nodes, hbm)
-        if nominate:
-            self._nominate_suffix(nodes, mixed, full_mixed)
-        if touch or nominate:
-            self._prune(nodes[-1])
-        return HybridCut(hbm * self.block_size, mixed * self.block_size, full_hbm * self.block_size, host)
+                skip.add(bid)
 
-    def compare_native(self, request, coordinator):
-        _, native, _ = coordinator.find_longest_cache_hit(request.block_hashes, request.num_tokens - 1)
-        return self.observe_native(request, native)
+        if cold_evict:
+            pool.evict_blocks(cold_evict)
 
-    def observe_native(self, request, native_tokens):
-        cut = self.lookup(request.block_hashes, request.num_tokens - 1, touch=True, nominate=True)
-        self.shadow_cut_mismatches += cut.hbm != native_tokens
-        return cut
+        staged: list[int] = []
+        if to_copy:
+            destinations = self._reserve_host_pages(len(to_copy), protected_host)
+            if len(destinations) == len(to_copy):
+                for (page, _gid, bid), _cpu_blk in zip(to_copy, destinations, strict=True):
+                    page.write_epoch = self.epoch
+                    staged.append(bid)
+                controller.queue_writeback(staged, destinations)
+            else:
+                if destinations:
+                    self.host.pool.free_blocks(destinations)
+                for _page, _gid, bid in to_copy:
+                    skip.add(bid)
+        return staged, skip
 
-    def _nominate_suffix(self, nodes, mixed, full):
-        if mixed >= full:
-            return
-        forks = {i for i in range(mixed, full) if len(nodes[i].children) > int(i + 1 < full)} if self.swa else set()
-        spine_runs = []
-        if forks:
-            runs = (0,) * len(self._swa_by_window)
-            for i in range(full):
-                runs = self._advance_swa_runs(nodes[i], runs)
-                spine_runs.append(runs)
-
-        nearest_hit_depth = inf
-        for i in range(full - 1, mixed - 1, -1):
-            node = nodes[i]
-            if i in forks:
-                spine_next = nodes[i + 1] if i + 1 < full else None
-                fork_hit = self._offspine_hit_depth(node, spine_next, spine_runs[i], i + self._max_swa_window)
-                nearest_hit_depth = min(nearest_hit_depth, fork_hit)
-            context = _NominationContext(full_hit=False)
-            for groups in (node.device_groups, node.host_groups):
-                for group, replicas in groups.items():
-                    if group in self.swa:
-                        window = self.swa[group]
-                        context.dependencies[window] = nearest_hit_depth <= i + window
-                    for key in replicas.values():
-                        self.nominate(node, group, key, context)
-            if self.swa and self._has_pinned_slot(node):
-                nearest_hit_depth = min(nearest_hit_depth, i + 1)
-
-    def nominate(self, node, group, key, context=None):
-        if key in self._nominated or not self._nomination_eligible(node, group, key, context):
-            return False
-        self._nominated.add(key)
-        self._nominations_by_scope[node.branch, group].add(key)
-        self._node_nominations.setdefault(node, {}).setdefault(group, set()).add(key)
-        self.p0_garbage_nominations += 1
-        return True
-
-    def _nomination_eligible(self, node, group, key, context=None) -> bool:
-        slot = self.occupancy.slots.get(key)
-        if (
-            slot is None
-            or not self.occupancy._reclaimable_slot(slot)
-            or len(slot.aliases) != 1
-            or self.occupancy.has_reuse_watcher(key)
-            or node.parent is None
-        ):
-            return False
-        if self._has_equivalent(node, group, key):
-            return True
-        if group in self.full and node.children:
-            return False
-        if not node.full_ok:
-            return True
-        if context is None:
-            context = _NominationContext()
-        if group in self.full:
-            if context.full_hit is None:
-                context.full_hit = (
-                    all(self._has(node, g, True) for g in self.mamba)
-                    if self.mamba
-                    else self._has_swa_window(node.depth, self._swa_runs_at(node))
-                )
-            return not context.full_hit
-        if group in self.mamba:
-            return False
-        window = self.swa[group]
-        if window not in context.dependencies:
-            context.dependencies[window] = self._window_dependency(node, window)
-        return not context.dependencies[window]
-
-    def _has_equivalent(self, node, group, key):
-        # A ready alternate on the same tier leaves both coverage modes intact.
-        tier = key.tier if not getattr(self.occupancy, "soft_bundles", False) else self.occupancy.tier_for(key)
-        groups = node.device_groups if tier == "hbm" else node.host_groups
-        replicas = groups.get(group)
+    def _is_cold_replica(self, page: HybridRadixNode, group_id: int) -> bool:
+        if group_id in self.sparse_groups:
+            owners = page.sparse_owners.get(group_id)
+            if not owners:
+                return True
+            return all(
+                p in self.forced_cold_programs or self.placement.type_for_id(p) is CacheClass.INACTIVE for p in owners
+            )
         return (
-            replicas is not None
-            and len(replicas) > 1
-            and any(
-                other != key
-                and other not in self._nominated
-                and (alternate := self.occupancy.slots.get(other)) is not None
-                and self.occupancy._reclaimable_slot(alternate)
-                for other in replicas.values()
+            not page.shared
+            and page.program is not None
+            and (
+                page.program in self.forced_cold_programs
+                or self.placement.type_for_id(page.program) is CacheClass.INACTIVE
             )
         )
 
-    def _has_pinned_slot(self, node):
-        slots = self.occupancy.slots
-        reclaimable = self.occupancy._reclaimable_slot
-        return any(
-            (slot := slots.get(key)) is not None and not reclaimable(slot)
-            for groups in (node.device_groups, node.host_groups)
-            for replicas in groups.values()
-            for key in replicas.values()
-        )
+    def _reserve_host_pages(self, count: int, protected: frozenset[int]) -> list[KVCacheBlock]:
+        if count <= 0:
+            return []
+        if count > self.host.pool.get_num_free_blocks():
+            return []
+        if count > self.host.free_reclaimable():
+            groups = self.host.plan(count, protected, include_uncached=False)
+            victims = {bid for group in groups for bid in group}
+            if victims:
+                self.host.pool.evict_blocks(victims)
+        if count > self.host.free_reclaimable():
+            # Allow reclaiming clean Host replicas backed by protected_sparse/full if pool still needs room
+            extra = self.host.plan(count, protected, include_uncached=True)
+            victims = {bid for group in extra for bid in group}
+            if victims:
+                self.host.pool.evict_blocks(victims)
+        controller = self.cache_controller
+        assert controller is not None
+        if count > self.host.pool.get_num_free_blocks():
+            return []
+        return controller.reserve_host_pages(count)
 
-    def _swa_runs_at(self, node):
-        runs = []
-        for size, groups in self._swa_by_window:
-            run = 0
-            ancestor = node
-            while run < min(size, node.depth) and all(self._has(ancestor, group, True) for group in groups):
-                run += 1
-                ancestor = ancestor.parent
-            runs.append(run)
-        return runs
+    def register_writeback_replicas(self, gpu_ids: list[int], cpu_ids: list[int]) -> None:
+        for gpu_id, cpu_id in zip(gpu_ids, cpu_ids, strict=True):
+            self.backup(gpu_id, self.host.pool.blocks[cpu_id])
 
-    def _advance_swa_runs(self, node, runs):
-        return tuple(
-            min(size, run + 1) if all(self._has(node, group, True) for group in groups) else 0
-            for run, (size, groups) in zip(runs, self._swa_by_window, strict=True)
-        )
+    def retire_writeback_sources(self, gpu_ids: set[int]) -> None:
+        pool = self.device.pool
+        retired = {
+            bid
+            for bid in gpu_ids
+            if pool.is_idle_cached_block(bid)
+            and (bound := self.device.by_id.get(bid)) is not None
+            and bool(bound[0].host_groups[bound[1]])
+        }
+        if retired:
+            pool.evict_blocks(retired)
 
-    def _has_swa_window(self, depth, runs):
-        return all(run >= min(depth, size) for run, (size, _) in zip(runs, self._swa_by_window, strict=True))
 
-    def _window_dependency(self, node, window):
-        runs = self._swa_runs_at(node)
-        return (
-            self._has_swa_window(node.depth, runs)
-            or self._offspine_hit_depth(node, None, runs, node.depth + window - 1) != inf
-        )
+class _HybridTierIndex:
+    """Two-zone physical eviction & replica index for one pool (GPU or Host)."""
 
-    def _offspine_hit_depth(self, node, spine_next, base_runs, max_limit):
-        best = max_limit + 1
-        frontier = [(child, base_runs) for child in node.children.values() if child is not spine_next]
-        while frontier:
-            child, runs = frontier.pop()
-            if child.depth >= best:
+    def __init__(self, tree: HybridHiRadix, pool: HybridMoriBlockPool, *, host: bool):
+        self.tree = tree
+        self.pool = pool
+        self.host = host
+        self.by_id: dict[int, tuple[HybridRadixNode, int]] = {}
+        self.unused: OrderedDict[int, None] = OrderedDict()
+        self.reclaimable_sparse: OrderedDict[int, None] = OrderedDict()
+        self.ready: set[int] = set()
+        self.full_leaves: set[HybridRadixNode] = set()
+        self.protected_sparse: dict[int, tuple[HybridRadixNode, int]] = {}
+
+    def groups_for_page(self, page: HybridRadixNode) -> tuple[dict[int, KVCacheBlock], ...]:
+        return page.host_groups if self.host else page.device_groups
+
+    def valid_replica(self, block_id: int) -> bool:
+        return block_id in self.by_id
+
+    def _has_any_full(self, page: HybridRadixNode) -> bool:
+        mask = page.host_mask if self.host else page.device_mask
+        return (mask & self.tree._full_mask) != 0
+
+    def _set_group_bit(self, page: HybridRadixNode, group_id: int, present: bool) -> None:
+        bit = 1 << group_id
+        if self.host:
+            if present:
+                page.host_mask |= bit
+            else:
+                page.host_mask &= ~bit
+        else:
+            if present:
+                page.device_mask |= bit
+            else:
+                page.device_mask &= ~bit
+
+    def _full_children_count(self, page: HybridRadixNode) -> int:
+        return page.host_full_children if self.host else page.device_full_children
+
+    def _inc_full_children(self, page: HybridRadixNode, delta: int) -> None:
+        if self.host:
+            page.host_full_children += delta
+        else:
+            page.device_full_children += delta
+
+    def bind(self, page: HybridRadixNode, group_id: int, block: KVCacheBlock) -> None:
+        bid = block.block_id
+        existing = self.by_id.get(bid)
+        if existing is not None and existing == (page, group_id):
+            return
+        if existing is not None:
+            self.on_block_removed(bid)
+        groups = self.groups_for_page(page)
+        is_full = group_id in self.tree._full_groups
+        had_full = is_full and self._has_any_full(page)
+        groups[group_id][bid] = block
+        self._set_group_bit(page, group_id, True)
+        if is_full and not had_full and page.parent is not None:
+            self._inc_full_children(page.parent, 1)
+            self.refresh(page.parent)
+        self.by_id[bid] = (page, group_id)
+        self.unused.pop(bid, None)
+        self.refresh_block(bid)
+        if is_full and not self.host:
+            self.tree.host.refresh(page)
+
+    def refresh(self, page: HybridRadixNode) -> None:
+        if page is self.tree.root:
+            return
+        full_ready = False
+        if self._has_any_full(page) and self._full_children_count(page) == 0:
+            if not self.host or not any((page, g) in self.tree._loading for g in self.tree.full):
+                groups = self.groups_for_page(page)
+                full_ready = any(
+                    bid in self.ready and not self.pool.dma_pins[bid] for g in self.tree.full for bid in groups[g]
+                )
+        if full_ready:
+            self.full_leaves.add(page)
+        else:
+            self.full_leaves.discard(page)
+
+    def refresh_sparse(self, page: HybridRadixNode, group_id: int) -> None:
+        if group_id not in self.tree.sparse_groups:
+            return
+        replicas = self.groups_for_page(page)[group_id]
+        for bid in replicas:
+            self._classify_sparse_ready(bid, page, group_id)
+
+    def _classify_sparse_ready(self, bid: int, page: HybridRadixNode, group_id: int) -> None:
+        if bid not in self.ready or self.pool.dma_pins[bid] or (self.host and (page, group_id) in self.tree._loading):
+            self.reclaimable_sparse.pop(bid, None)
+            self.protected_sparse.pop(bid, None)
+            return
+        if page.sparse_owners.get(group_id):
+            self.reclaimable_sparse.pop(bid, None)
+            self.protected_sparse[bid] = (page, group_id)
+        else:
+            self.protected_sparse.pop(bid, None)
+            self.reclaimable_sparse[bid] = None
+
+    def refresh_block(self, bid: int) -> None:
+        bound = self.by_id.get(bid)
+        if bound is None:
+            if bid in self.ready and not self.pool.dma_pins[bid]:
+                self.unused[bid] = None
+            else:
+                self.unused.pop(bid, None)
+            return
+        page, g = bound
+        if g in self.tree.sparse_groups:
+            self._classify_sparse_ready(bid, page, g)
+        else:
+            self.refresh(page)
+
+    def on_block_ready(self, bid: int) -> None:
+        self.ready.add(bid)
+        self.refresh_block(bid)
+
+    def on_block_pinned(self, bid: int) -> None:
+        self.ready.discard(bid)
+        self.unused.pop(bid, None)
+        self.reclaimable_sparse.pop(bid, None)
+        self.protected_sparse.pop(bid, None)
+        if (bound := self.by_id.get(bid)) is not None and bound[1] in self.tree._full_groups:
+            self.refresh(bound[0])
+
+    def on_block_allocated(self, bid: int) -> None:
+        self.ready.discard(bid)
+        self.unused.pop(bid, None)
+        self.reclaimable_sparse.pop(bid, None)
+        self.protected_sparse.pop(bid, None)
+        self.on_block_removed(bid)
+
+    def on_block_moved(self, src_id: int, dst_block: KVCacheBlock) -> None:
+        bound = self.by_id.get(src_id)
+        if bound is None:
+            return
+        page, g = bound
+        self.on_block_removed(src_id)
+        self.unused.pop(src_id, None)
+        self.ready.discard(src_id)
+        self.bind(page, g, dst_block)
+        if dst_block.ref_cnt == 0:
+            self.on_block_ready(dst_block.block_id)
+        else:
+            self.on_block_pinned(dst_block.block_id)
+
+    def on_block_removed(self, bid: int) -> None:
+        bound = self.by_id.pop(bid, None)
+        if bound is None:
+            return
+        page, group_id = bound
+        is_full = group_id in self.tree._full_groups
+        self.reclaimable_sparse.pop(bid, None)
+        self.protected_sparse.pop(bid, None)
+        groups = self.groups_for_page(page)
+        groups[group_id].pop(bid, None)
+        if not groups[group_id]:
+            self._set_group_bit(page, group_id, False)
+            if is_full and not self._has_any_full(page) and page.parent is not None:
+                self._inc_full_children(page.parent, -1)
+                self.refresh(page.parent)
+        if is_full:
+            if not self.host:
+                self.tree.host.refresh(page)
+            self.refresh(page)
+        if bid in self.ready and not self.pool.dma_pins[bid] and self.pool.blocks[bid].block_hash is None:
+            self.unused[bid] = None
+        if not (page.device_mask or page.host_mask):
+            self.tree.drop_unbacked_checkpoints(page)
+            self.tree.forget(page)
+
+    def discard_released_replicas(self, blocks: list[KVCacheBlock]) -> None:
+        redundant = set()
+        for block in blocks:
+            bound = self.by_id.get(block.block_id)
+            if bound is None:
                 continue
-            if self._has_pinned_slot(child):
-                best = child.depth
-            elif self._has_full(child):
-                child_runs = self._advance_swa_runs(child, runs)
-                if self._has_swa_window(child.depth, child_runs):
-                    best = child.depth
-                elif child.depth + 1 < best:
-                    frontier.extend((descendant, child_runs) for descendant in child.children.values())
-        return best if best <= max_limit else inf
+            page, gid = bound
+            replicas = self.groups_for_page(page)[gid]
+            if len(replicas) < 2:
+                continue
+            canonical = next(iter(replicas.values()))
+            if canonical is not block and canonical.block_hash == block.block_hash:
+                redundant.add(block.block_id)
+        if redundant:
+            self.pool.evict_blocks(redundant)
+
+    def on_cache_reset(self) -> None:
+        for bid in tuple(self.by_id):
+            self.on_block_removed(bid)
+        self.reclaimable_sparse.clear()
+        self.protected_sparse.clear()
+        self.full_leaves.clear()
+        self.unused.clear()
+        self.ready.clear()
+
+    def free_reclaimable(self) -> int:
+        return len(self.unused) + len(self.reclaimable_sparse)
+
+    def free_uncached(self) -> int:
+        return self.free_reclaimable()
+
+    def _full_priority(self, page: HybridRadixNode) -> tuple[float, int, int, int, int]:
+        program = page.program
+        placement = self.tree.placement
+        if page.shared:
+            priority: float = 3.0
+        elif self.host:
+            priority = float(_HOST_ORDER[placement.type_for_id(program)])
+        else:
+            priority = float(_DEVICE_ORDER[placement.type_for_id(program)])
+        has_gpu_copy = 0 if (self.host and page.device_mask) else 1
+        typed_host = self.host and placement.has_programs
+        return (
+            priority,
+            int(typed_host and page.load_epoch == self.tree.epoch),
+            has_gpu_copy if self.host else 0,
+            int(typed_host and page.write_epoch == self.tree.epoch),
+            page.accessed,
+        )
+
+    def _sparse_priority(self, bid: int, page: HybridRadixNode, group_id: int) -> tuple[float, int, int, int, int]:
+        owners = page.sparse_owners.get(group_id)
+        placement = self.tree.placement
+        if not owners:
+            priority: float = 0.0
+        elif len(owners) > 1:
+            priority = 3.0
+        else:
+            owner = next(iter(owners))
+            order = _HOST_ORDER if self.host else _DEVICE_ORDER
+            priority = float(order[placement.type_for_id(owner)])
+        has_gpu_copy = 0 if (self.host and (page.device_mask & (1 << group_id))) else 1
+        return (priority, 0, has_gpu_copy if self.host else 0, page.depth, page.accessed)
+
+    def visit_eviction_victims(self, count: int, protected: frozenset[int], visit: Callable[[list[int]], int]) -> None:
+        if count <= 0:
+            return
+        heap: list[tuple[tuple, int, bytes | int, object]] = []
+        for page in self.full_leaves:
+            if page is not self.tree.root:
+                prio = self._full_priority(page)
+                heappush(heap, (prio, 0, page.key, page))
+        for bid, (page, gid) in tuple(self.protected_sparse.items()):
+            if bid in protected or bid not in self.ready or self.pool.dma_pins[bid]:
+                continue
+            sp = self._sparse_priority(bid, page, gid)
+            heappush(heap, (sp, 1, bid, (bid, page, gid)))
+
+        children_left: dict[HybridRadixNode, int] = {}
+        while heap and count > 0:
+            _prio, kind, _tie, item = heappop(heap)
+            if kind == 1:
+                bid, page, gid = item
+                if bid in self.by_id and bid in self.ready and not self.pool.dma_pins[bid] and bid not in protected:
+                    removed = visit([bid])
+                    count -= removed
+                continue
+
+            leaf: HybridRadixNode = item
+            if leaf not in self.full_leaves:
+                continue
+            page = leaf
+            edge: list[int] = []
+            promote: HybridRadixNode | None = None
+            groups = self.groups_for_page(page)
+            while page.parent is not None:
+                if self.host and any((page, g) in self.tree._loading for g in self.tree.full):
+                    break
+                groups = self.groups_for_page(page)
+                ids = [
+                    bid
+                    for g in self.tree.full
+                    for bid in groups[g]
+                    if bid in self.ready and not self.pool.dma_pins[bid] and bid not in protected
+                ]
+                if not ids:
+                    break
+                edge.extend(ids)
+                total_full_replicas = sum(len(groups[g]) for g in self.tree.full)
+                if len(ids) != total_full_replicas:
+                    break
+                parent = page.parent
+                child_count = self._full_children_count(parent)
+                if not self._has_any_full(parent):
+                    break
+                if parent.boundary or child_count > 1 or parent in children_left:
+                    children_left.setdefault(parent, child_count)
+                    promote = parent
+                    break
+                page = parent
+            if not edge:
+                continue
+            removed = visit(edge)
+            count -= removed
+            if promote is not None and removed == len(edge):
+                children_left[promote] -= 1
+                if children_left[promote] == 0:
+                    heappush(heap, (self._full_priority(promote), 0, promote.key, promote))
+
+    def plan(self, count: int, protected: Iterable[int] = (), *, include_uncached: bool = True) -> list[list[int]]:
+        """Return ordered lists of reclaimable physical block IDs up to count."""
+        if count <= 0:
+            return []
+        protected_set = frozenset(protected)
+        fresh: list[int] = []
+        if include_uncached:
+            for bid in self.unused:
+                if len(fresh) == count:
+                    break
+                if bid not in protected_set and not self.pool.dma_pins[bid]:
+                    fresh.append(bid)
+            if len(fresh) < count:
+                for bid in self.reclaimable_sparse:
+                    if len(fresh) == count:
+                        break
+                    if bid not in protected_set and not self.pool.dma_pins[bid]:
+                        fresh.append(bid)
+        groups = [fresh] if fresh else []
+        remaining = count - len(fresh)
+        if remaining <= 0:
+            return groups
+
+        def collect(victims: list[int]) -> int:
+            groups.append(victims)
+            return len(victims)
+
+        self.visit_eviction_victims(remaining, protected_set, collect)
+        return groups
+
+    def allocation_ids(self, count: int) -> list[int]:
+        """Select exact physical victim IDs for BlockPool.get_new_blocks(count)."""
+        selected: list[int] = []
+        for source in (self.unused, self.reclaimable_sparse):
+            for bid in source:
+                if not self.pool.dma_pins[bid]:
+                    selected.append(bid)
+                    if len(selected) == count:
+                        return selected
+        remaining = count - len(selected)
+        if remaining > 0:
+            already = frozenset(selected)
+            for group in self.plan(remaining, protected=already, include_uncached=False):
+                for bid in group:
+                    if bid not in already and not self.pool.dma_pins[bid]:
+                        selected.append(bid)
+                        if len(selected) == count:
+                            return selected
+        return selected[:count]

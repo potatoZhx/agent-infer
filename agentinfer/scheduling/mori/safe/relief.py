@@ -8,8 +8,6 @@ from agentinfer.scheduling.domain import ProgramRef
 from agentinfer.scheduling.mori.ledger import MoriLedger
 from agentinfer.scheduling.transitions import ProgramPlacement, TransitionController, TransitionKind, TransitionRequest
 
-HYBRID_HOLDER_PEER = "mori_hybrid_holder_peer"
-
 
 def displacement_plan(
     ledger: MoriLedger, victims: tuple[ProgramRef, ...], target: ProgramRef
@@ -82,20 +80,10 @@ def pressure_relief_plan(
     room = ledger.hbm_room
     now = ledger.snapshot.observed_at_monotonic_s
     candidates = _acting_candidates(ledger, force)
-    backfill_holder = holder
-    reason = "mori_safe_protected_backfill" if holder is not None else "mori_safe_pressure_resume"
-    state = ledger.factors.global_factors
-    if holder is not None and ledger.kv_layout is not None and state.holder_dispatched and state.drain_holder == holder:
-        room = ledger.holder_peer_room(holder)
-        candidates = tuple(ref for ref in candidates if ref != holder)
-        backfill_holder = None
-        reason = HYBRID_HOLDER_PEER
     budgets = []
     for credit in ledger.release_prefixes(candidates, now):
         projected = room + credit
-        budgets.append(
-            ledger.backfill_room(backfill_holder, room=projected) - 1 if backfill_holder is not None else projected
-        )
+        budgets.append(ledger.backfill_room(holder, room=projected) - 1 if holder is not None else projected)
 
     for ref, _ in ordered:
         if ref == holder:
@@ -104,6 +92,7 @@ def pressure_relief_plan(
         for end, budget in enumerate(budgets, 1):
             if budget >= need:
                 plan = displacement_plan(ledger, candidates[:end], ref)
+                reason = "mori_safe_protected_backfill" if holder is not None else "mori_safe_pressure_resume"
                 plan.append(
                     TransitionRequest(
                         TransitionKind.RESUME, ref, reason, ledger.snapshot.backend_id, ProgramPlacement.INTERACTIVE
