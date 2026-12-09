@@ -1,10 +1,10 @@
 # MORI Safe 混合注意力适配架构设计规范（分—总）
 
-- **Version**: `v2.0`
+- **Version**: `v2.1`
 - **Date**: `2026-12-09`
 - **Base Dense Commit**: `acf04ca7f3e060cf558c74ff23227b026c4c1593`
 - **Worktree / Branch / HEAD at Design**: `/data/zx/agent-kvc/.worktrees/mori-hybrid-safe` · `local/mori-hybrid-safe`
-  (`72f55a8ce680b6cb702a844d127c427c52d7a7f9`)
+  (`299368c50c75ca62cc95eccfbaa6333eb9eb1ca4`)
 - **Target Runtime**: `vLLM 0.31.0` (`/data/zx-envs/agentinfer-vllm-0.31.0`)
 
 ## 版本管理与更新规约 (Versioning Policy)
@@ -25,6 +25,7 @@
 | `v1.1` | 2026-12-09 | `4e6d7dc` (P2 CPU GO) | 完成 P2 物理真相账本与无损公平调度实现：`HybridOccupancy`（物理反向索引 + D2H/adoption 通知）、`HybridKVAdmissionBudget`（双不等式 + 多分支共享去重 + 未到达采样兄弟 `_UnbornSibling` 预留）、`HybridHiRadix`（影子观测 + 精确重验证 `_revalidate_node`）、`HybridAdmissionQueue`（`aging_threshold_s=None` + 有界超车 + `_admit_hybrid_ready` 部分放行），以及已释放代际 `TERMINATED` 晚到子请求拦截。验证：P0/P2 CPU pytest `198 passed`、全量 CPU pytest `2442 passed, 46 skipped, 48 deselected`、`pre-commit` 全通过、Dense `acf04ca7` 零 diff，Codex Astra 第 7 轮审计给出 **GO**（允许进入 GPU 探针与 AgentX 基准；同时记录 2 项 P3 前需修复的 Minor：`Pinning the only ready alternate leaves stale Full nomination` 与 `direct Core ADD reopening cancelled attempt`）。 |
 | `v1.2` | 2026-12-09 | `e0e9a8c` (P2 GPU 3-Cell) | 现场抓取并修复 Gemma 3 Cell B 上的 `HybridHiRadix` $O(L^2 \cdot W \cdot G)$ CPU 自旋（`admission_rank` 改只读 + 缓存 `node.full_ok` + $O(W)$ 采纳祖先失效 + 一次性分叉 `_offspine_hit_depth`），4,250 块 `EngineCore` 热回归降至 `0.218s`、P0/P2 CPU `207 passed`、Astra 第 10 轮 **GO**。完成全部 `04` 组 GPU 验证：Qwen3.8 64/32 全面超越（Makespan `6,306.90s` 胜 PT `6,845.13s` 8.5% / 胜 Vanilla `12,535.68s` 2.0×，Mean JCT `2,495.19s` 胜 PT `2,762.88s` 9.7%，`0` 抢占，`97.3%` SM，`105.94M` 外部命中，`KV>85%` 占 `77.9%`）；Gemma Cell A/B 均 `0` 抢占 `100%` 完成，但暴露 31% `0% SM` Python 逐块开销（65 步 `schedule` `614 ms/step`、`update_from_output` `223 ms/step`、`add_request` `484 ms/req`）与 `protect_bundle` 硬 `ref_cnt += 1` 钉死（Cell B 并发 `3.37 → 2.68`、HBM 命中 `-4.74M`）+ `5,445` 幻影 SWA 预留 + `bypass_quota` 误阻。 |
 | `v2.0` | 2026-12-09 | `P3-Core` 设计定稿 | 完成 Pro/Opus 架构评审 + Codex Sol + Codex Astra 三方收敛：跳过一次性 P2.5 补丁，分两阶段落地 P3。**阶段 1（`P3-Core`）**：用无硬 `ref_cnt += 1` pin 的 `HybridMoriBlockPool`（平坦 `block_id` 数组 + 增量 $O(\Delta)$ fence + `CacheClass` 软驱逐）替代 `HybridOccupancy` 双池勾子，取消 `cpu_pool` 逐块拦截；将 `HybridHiRadix` 同步更新前移至请求完成/驱逐边界；以“剩余 Prefill 超调受全局 `max_in_flight_tokens` 上限封顶 + 稳态 `66` 块/组 SWA”替代单请求 `5,445` 幻影税；修复热 `ACTING` 归来误烧 `bypass_quota` 与未调度 `held` 误锁；目标在保证 0 抢占/0 死锁下先把 Python 开销压至 `<1%`（`>=94%` SM）并全三单元超越 Vanilla 与 PT。**阶段 2（`P3-Offload`）**：叠加选择性边界 SWA/Mamba 异步 `write_back` 与 GPU-Full + DRAM-State 分歧单边恢复。 |
+| `v2.1` | 2026-12-09 | `299368c` (`P3-Core` GPU `05`) | 落地 `P3-Core` 全量代码与 Fairness 闭环（`HybridMoriBlockPool` + 全局 SWA 超调包络 + `shared_sparse_refs` 单次抵扣 + 独立 `MAX_HOT_HOLD_BYPASSES=16` 热超车上限 + `PlainWaiter` 统一公平队列 + `REQUEST_FINISHED` hold 释放 + 非分块 `hold_peer_quantum` 唤醒），CPU 全量 `683 passed`（`schedule` 中位 `0.898 ms`、`update_from_output` 中位 `0.192 ms`）、Dense `acf04ca7` 零 diff、Astra 第 8 轮 **GO**、Gemma/Qwen `05` 探针 100% parity。GPU `05` 实测：Gemma Cell A/B CPU 停顿消除，Makespan 较 `04` 缩短 **36%**（Cell A `2,966.06s` / JCT `1,138.70s` / P95 `7.22s`；Cell B `3,809.49s` / JCT `1,530.60s` / 并发 `7.29` / `KV>85%` `54.3%`），`0` 抢占；Qwen3.8 `05` 在 GPU 7 运行中（`@386/2151` 并发 `15.26`、预热后 `100.0%` SM、`0` 抢占）。同步定位导致 Gemma/Qwen HBM 命中塌方 95%–100%（Cell B HBM 命中 `65.28M → 1.72M`、H2D load `5.23M` 块）的直接 Bug：`hybrid.py` `protect_bundle` 仅将 `Full` 组保护至 `ACTING_FULL`，遗漏 SWA 64×5 尾窗与 Mamba 3 块检查点导致其留在 `Tier 0.raw` 遭优先淘汰。 |
 
 ---
 
@@ -73,17 +74,20 @@
 | | **P0 (`df65463`)** | **2,864.25s** | **1,081.08s** | **0.40s** / 27.97s / 144.20s / 571.32s | **0** | 53.96% | 81.73M / 3.16M / 214,158 |
 | | **P1 (`72f55a8`, aging=60s)** | 3,166.94s | 1,231.84s | 2.72s / 39.23s / 61.53s / 69.61s | **0** | 53.51% | 59.58M / 17.85M / 1,187,703 |
 | | **P2 (`e0e9a8c`, `04`)** | 4,621.86s | 1,922.84s | 5.56s / 149.57s / 257.81s / 437.02s | **0** | 75.9% (`0% SM` 30.7%) | 77.61M / 4.56M / 306,091 |
+| | **`P3-Core` (`299368c`, `05`)** | 2,966.06s | 1,138.70s | 0.91s / **7.22s** / **21.93s** / **50.67s** | **0** | 93.2% (`SM` 74.4%, `0%` 20.4%) | 3.88M / 79.64M / 5,324,699 |
 | **Gemma3 Cell B** | **Vanilla** | **3,038.60s** | **1,191.28s** | 8.44s / 22.63s / 31.10s / 55.33s | 15 | 99.89% | 11.91M / 68.44M / 4,607,136 |
 | | **PT** | 3,114.32s | 1,238.78s | 0.56s / 60.01s / 305.78s / 315.45s | 1 | 98.38% | 26.63M / 55.88M / 3,734,411 |
 | | **P0 (`df65463`)** | 3,415.42s | 1,413.19s | **0.37s** / 95.34s / 490.34s / 1,913.89s | **0** | 58.17% | 70.02M / 17.10M / 1,142,513 |
 | | **P1 (`72f55a8`, aging=60s)** | 4,045.88s | 1,646.42s | 23.01s / 71.06s / 80.28s / 92.40s | **0** | 58.34% | 19.88M / 53.01M / 3,544,602 |
 | | **P2 (`e0e9a8c`, `04`)** | 5,949.74s | 2,587.77s | 6.66s / 458.16s / 692.98s / 752.11s | **0** | 91.2% (`KV>85%` 1.0%, `0% SM` 31.5%) | 65.28M / 19.16M / 1,278,877 |
+| | **`P3-Core` (`299368c`, `05`)** | 3,809.49s | 1,530.60s | 7.02s / 62.70s / 94.28s / 132.66s | **0** | 96.9% (`KV>85%` 54.3%, `SM` 73.8%) | 1.72M / 78.39M / 5,231,902 |
 | **Qwen3.8 64/32** | Vanilla (hist `vllm-03`) | 12,535.68s (208.9m) | 5,583.20s (93.1m) | 93.07s / 163.01s / 178.50s / 196.30s | 55 | — | — / 56.18M / — |
 | | PT (hist `pt-04`) | **6,845.13s** (114.1m) | **2,762.88s** (46.0m) | 1.99s / 313.69s / 328.02s / 344.53s | 23 | — | — / 101.33M / — |
 | | SGLang MORI (`candidate-05`) | 7,534.7s (125.6m) | 3,040.6s (50.7m) | 6.48s / — / 948.57s / — | 259 | — | — / 112.56M / — |
 | | **P0 (`df65463`)** | 7,643.98s (127.4m) | 3,200.50s (53.3m) | **1.46s** / **106.07s** / 1,454.93s / 4,912.84s | **0** | 96.16% | 24.94M / 92.64M / 121,865 |
 | | **P1 (`72f55a8`, 75% 中断)** | ~9,180s @ `5018/6720` (外部 `SIGTERM` @ 17:00:02) | — | 临时群体 P50 `122.05s` / P95 `201.39s` / P99 `218.13s` / Max `228.24s` | **0** | 96.36% | 0.62M (0.5%) / 21.96M / 29,091 |
 | | **P2 (`e0e9a8c`, `04`)** | **6,306.90s** (105.1m) | **2,495.19s** (41.6m) | 10.41s / 224.77s / 299.23s / **343.24s** | **0** | 95.2% (`KV>85%` 77.9%, `SM` 97.3%) | 25.10M / **105.94M** / 139,355 |
+| | **`P3-Core` (`299368c`, `05` 运行中)** | `@386/2151` (`08:49`) | 进行中 | 进行中 | **0** | 均值 83.6% (`SM` 预热后 100.0%, `Run` 15.26) | 实时 log: `Prefix 0.0%`, `Ext 78.8%` |
 
 > 精确恢复探针：`probe-gemma3-restore-{01,02}`（`cold_parity == hbm_parity == restored_parity == True`，
 > 32-token greedy 一致，`398` 块恢复、`1,248` 外部命中）与 `probe-qwen38-branches-{01,02}`（双分支同时自 Host
@@ -434,3 +438,12 @@
   4. **AgentX 三单元（Gemma 3 Cell A、Gemma 3 Cell B、Qwen3.8 64/32）完整配对回放**：`0` 抢占、`100%` Program 完成，
      **Makespan 与 Mean Program JCT 均全面超越 Vanilla 与 PT**，完整披露 TTFT P50/P95/P99/Max、GPU SM 利用率与
      Cell B 负载阶段 `KV > 85%` 且发出有效计算的时间占比。
+
+- **`v2.1` (`299368c`, 2026-12-09) 验收补充与 `P3-Core` GPU `05` 归因**：
+  1. `P3-Core` 补充闭环：独立热超车上限 `MAX_HOT_HOLD_BYPASSES=16`、统一 `PlainWaiter` 公平路径、`REQUEST_FINISHED` hold
+     释放与非分块 `hold_peer_quantum` 唤醒经 Astra 第 8 轮 **GO**（`683 passed`，`pre-commit` 全通过）；
+  2. Gemma Cell A/B CPU 停顿消除后等价纯计算时间已收敛至 `~2,626s / ~2,938s`（贴近 Vanilla `~2,891s`），证明剩余
+     `771s` 差距及 `658s–720s` 零 SM 停顿来自 `protect_bundle` 遗漏 SWA/Mamba 尾块引发的 HBM 命中塌方
+     （`65.28M → 1.72M`、`5.23M` 块 H2D）；同时在 `111 GB` DRAM Gemma Cell B 上单卡算力决定物理下界接近
+     `2,600s`（不可能比 `3,038.6s` 再降 `>30%` 至 `2,127s`），后续应优先修复稀疏尾块软保护并推进 `P3-Offload`
+     在 Qwen3.8 及 DRAM 受限场景拉开对 Vanilla 与 PT 的决定性优势。
