@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from agentinfer.agentcache.mori.engine.hybrid_connector import HybridMoriCPUOffloadConnector
+    from agentinfer.scheduling.domain import ProgramRef
 
 logger = init_logger("vllm.agentinfer.mori.hybrid_kv_cache_manager")
 
@@ -35,6 +36,7 @@ class HybridMoriKVCacheManager(KVCacheManager):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._radix_depth: dict[tuple[str, int], int] = {}
+        self._turn_prompt_pages: dict[str, int] = {}
         self._staged_publish: dict[str, dict[tuple[int, int], KVCacheBlock]] = defaultdict(dict)
         self._eviction_stores: dict[str, tuple[int, ...]] = {}
         self._observed_allocation: tuple[str, int] | None = None
@@ -99,6 +101,7 @@ class HybridMoriKVCacheManager(KVCacheManager):
             self._eviction_stores.clear()
             self._staged_publish.clear()
             self._radix_depth.clear()
+            self._turn_prompt_pages.clear()
             self._lookup_cache.clear()
             self.hiradix = None
             if controller is not None and connector is not None:
@@ -231,6 +234,9 @@ class HybridMoriKVCacheManager(KVCacheManager):
     ) -> bool:
         tree = self.hiradix
         assert tree is not None
+        if count <= tree.device.free_reclaimable():
+            self._eviction_stores.pop(request_id, None)
+            return False
         if request_id in self._eviction_stores:
             if tree.cache_controller is not None and tree.cache_controller.eviction_blocks_pending(
                 self._eviction_stores[request_id]
@@ -238,8 +244,6 @@ class HybridMoriKVCacheManager(KVCacheManager):
                 return True
             del self._eviction_stores[request_id]
         if count <= 0 or count + reserved > self.block_pool.get_num_free_blocks():
-            return False
-        if count <= tree.device.free_reclaimable():
             return False
         protected = frozenset(
             block.block_id for group in hits for block in group if not block.is_null and not block.ref_cnt
@@ -366,10 +370,16 @@ class HybridMoriKVCacheManager(KVCacheManager):
         if confirmed_pages > 0 and keys[0] in tree.pages:
             tree.touch_prefix(keys, confirmed_pages)
 
-        if stamp and program_id is not None:
-            cut = tree.lookup_executable(request, max_tokens=confirmed_tokens, touch=True)
-            if cut.hbm_tokens > 0:
-                tree.stamp_checkpoint(program_id, keys, cut.hbm_tokens)
+        if stamp and program_id is not None and not request.is_finished():
+            self._stamp_prompt_checkpoint(tree, request, program_id, confirmed_tokens)
+
+    def _stamp_prompt_checkpoint(
+        self, tree: HybridHiRadix, request: Request, program_id: str | ProgramRef, confirmed: int
+    ) -> None:
+        replay_pages = min(confirmed, max(0, request.num_prompt_tokens - 1)) // tree.page_size
+        if replay_pages > 0:
+            tree.stamp_checkpoint(program_id, request.block_hashes, replay_pages * tree.page_size)
+            self._turn_prompt_pages[request.request_id] = replay_pages
 
     def _retire_hiradix(self, request: Request) -> None:
         tree = self.hiradix
@@ -379,7 +389,15 @@ class HybridMoriKVCacheManager(KVCacheManager):
             RequestStatus.FINISHED_LENGTH_CAPPED,
         ):
             confirmed = min(request.num_tokens, request.num_computed_tokens - request.num_in_flight_tokens)
-            self.confirm_hiradix(request, confirmed, stamp=True)
+            self.confirm_hiradix(request, confirmed)
+            program_id = request_program(request)
+            if program_id is not None:
+                if req_id not in self._turn_prompt_pages:
+                    self._stamp_prompt_checkpoint(tree, request, program_id, confirmed)
+                tree.stamp_checkpoint(
+                    program_id, request.block_hashes, confirmed, preserve_min_depth=self._turn_prompt_pages.get(req_id)
+                )
+        self._turn_prompt_pages.pop(req_id, None)
         self._staged_publish.pop(req_id, None)
         self._eviction_stores.pop(req_id, None)
         for key in [k for k in self._radix_depth if k[0] == req_id]:

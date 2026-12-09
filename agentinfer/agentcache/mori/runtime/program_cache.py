@@ -7,6 +7,7 @@ from vllm.utils.math_utils import round_up
 from agentinfer.agentcache.mori.engine.kv.hiradix import HiRadix
 from agentinfer.agentcache.mori.runtime.controller import BackendObservation, ProgramOperation
 from agentinfer.scheduling.domain import ProgramRef
+from agentinfer.scheduling.transitions import ProgramPlacement
 
 
 class HiRadixProgramCache:
@@ -104,11 +105,14 @@ class HybridHiRadixProgramCache:
         for operation in operations:
             if operation.placement is None:
                 placement.release(operation.program)
-                tree.release_program_checkpoints(operation.program)
+                tree.forced_cold_programs.discard(operation.program)
+                if operation.force_cold:
+                    tree.release_program_checkpoints(operation.program)
+                else:
+                    tree.refresh_program_checkpoints(operation.program)
             else:
                 placement.mark(operation.program, operation.placement.value)
-                tree.update_program_checkpoints(operation.program, operation.placement)
-            tree.forced_cold_programs.discard(operation.program)
+                self._update_checkpoints(operation.program, operation.placement, force_cold=operation.force_cold)
 
     def apply_program_ops_atomic(self, operations: tuple[ProgramOperation, ...]) -> None:
         tree = self.tree
@@ -119,11 +123,15 @@ class HybridHiRadixProgramCache:
             marks.append((operation.program, operation.placement.value))
         tree.placement.mark_atomic(tuple(marks))
         for operation in operations:
-            tree.update_program_checkpoints(operation.program, operation.placement)
-            if operation.force_cold:
-                tree.forced_cold_programs.add(operation.program)
-            else:
-                tree.forced_cold_programs.discard(operation.program)
+            self._update_checkpoints(operation.program, operation.placement, force_cold=operation.force_cold)
+
+    def _update_checkpoints(self, program: ProgramRef, placement: ProgramPlacement, *, force_cold: bool) -> None:
+        tree = self.tree
+        if force_cold:
+            tree.forced_cold_programs.add(program)
+        else:
+            tree.forced_cold_programs.discard(program)
+        tree.update_program_checkpoints(program, placement, force_cold=force_cold)
 
     def _pending(self, ref: ProgramRef):
         if self.pending_requests is None:

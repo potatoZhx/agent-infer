@@ -61,13 +61,13 @@
 ### 1.2 初始化所有权与接线步序（与 Dense 100% 一致）
 
 1. `HybridMoriCPUOffloadConnector.__init__`
-   ([`hybrid_connector.py#L23-L47`](file:///data/zx/agent-kvc/.worktrees/mori-hybrid-safe/agentinfer/agentcache/mori/engine/hybrid_connector.py#L23-L47))
+   ([`hybrid_connector.py`](../agentinfer/agentcache/mori/engine/hybrid_connector.py#L23-L47))
    跳过 `SimpleCPUOffloadConnector.__init__`，令 `scheduler_manager = None`。
 2. `HybridMoriScheduler.__init__`
-   ([`hybrid_scheduler.py#L121-L145`](file:///data/zx/agent-kvc/.worktrees/mori-hybrid-safe/agentinfer/agentcache/mori/engine/hybrid_scheduler.py#L121-L145))
+   ([`hybrid_scheduler.py`](../agentinfer/agentcache/mori/engine/hybrid_scheduler.py#L121-L145))
    通过 `_hybrid_gpu_constructors` 实例化 GPU 端 `HybridMoriKVCacheManager` 与 `HybridMoriBlockPool`。
 3. `HybridMoriKVCacheManager.bind_hiradix`
-   ([`hybrid_kv/kv_cache_manager.py#L48-L75`](file:///data/zx/agent-kvc/.worktrees/mori-hybrid-safe/agentinfer/agentcache/mori/engine/hybrid_kv/kv_cache_manager.py#L48-L75))
+   ([`hybrid_kv/kv_cache_manager.py`](../agentinfer/agentcache/mori/engine/hybrid_kv/kv_cache_manager.py#L48-L75))
    调用 `HybridHiRadix.with_controller()`，**由 `KVCacheManager` 持有 `self.hiradix`**；`with_controller()`
    创建 Host 端 `HybridMoriBlockPool` 与 `HybridMoriHiCacheController` 并完成双向绑定
    (`tree.cache_controller` ↔ `controller._tree`)。
@@ -389,7 +389,7 @@ stateDiagram-v2
         [*] --> FULL_INTERNAL: "device_full_children 或 host_full_children > 0 (树干块)"
         FULL_INTERNAL --> ZONE1_FULL_LEAF: "全部 Full 后继叶子回收归零"
         ZONE1_FULL_LEAF --> EVICTED: "Priority: INACTIVE(0) < IDLE(1) < BUSY(2) < SHARED(3)"
-        ZONE1_SPARSE --> EVICTED: "同级按 depth/accessed 淘汰；IDLE 必要时先异步 D2H"
+        ZONE1_SPARSE --> EVICTED: "与 Full 共用传输标记与 LRU 排序；按需先异步 D2H"
         ZONE0_SPARSE --> EVICTED: "零 D2H 直接覆盖回收"
         UNUSED --> EVICTED: "优先分配"
     }
@@ -419,7 +419,7 @@ stateDiagram-v2
 ### 4.1 `device_full_children` / `host_full_children` 与 `HybridCheckpoint`
 
 1. **为什么保留 `device_full_children` 并对称增加 `host_full_children`**：
-   Dense [`RadixNode.device_children`](file:///data/zx/agent-kvc/.worktrees/mori-hybrid-safe/agentinfer/agentcache/mori/engine/kv/hiradix.py#L52)
+   Dense [`RadixNode.device_children`](../agentinfer/agentcache/mori/engine/kv/hiradix.py#L52)
    就用 $O(1)$ 整数计数判断节点是否为无子树叶子（否则每次淘汰都要 $O(\deg)$ 扫描所有子节点是否仍在设备上）。
    Dense Host 侧省略计数是因为强假设“Host 严格包含 GPU 且不做选择性 D2H”；开启选择性 D2H 与 GPU/Host
    分歧后，两层拓扑不再同构，对称维护 `device_full_children` 与 `host_full_children` 即可在不扫描子树的前提下
@@ -432,12 +432,15 @@ stateDiagram-v2
 ### 4.2 CRUD 闭环
 
 - **Create**：`staged_cache_blocks` 截获新哈希块 $\to$ `confirm_hiradix` 跳过 `cached_blocks_this_step` 按
-  `(idx, group)` 发布 $\to$ Prefill 转 Decode 首帧及结束时 `stamp_checkpoint`。
+  `(idx, group)` 发布。Prefill 转 Decode 时标记 `num_prompt_tokens - 1` 的对齐重放切点，结束时保留该切点并标记本轮末端。
 - **Read**：`lookup_executable` 单趟算出 `full_hbm` 与 `full_mixed`，`_cut` 回退寻找 Full + 连续 SWA/Mamba
   切点；仅在 `mixed > hbm` 时生成 `HybridRestorePlan(target_tokens, target_pages, gpu_rows, gpu_deps, missing_copies)`。
-- **Update**：Mamba CoW 时 `move_block_hashes` 原子重绑节点与副本集。
+- **Update**：Mamba CoW 先绑定目的块，再移除源块。正常 Program release 保留检查点并刷新优先级。
+  强制冷却先原子验证 Program 代际，再移除检查点。
 - **Delete**：两层共用优先序 **`unused (-1) -> Zone 0 reclaimable_sparse (0 D2H) -> Zone 1 (INACTIVE..SHARED)`**；
-  Full 叶子从叶向根成边推进回收，无任何物理副本后 `drop_unbacked_checkpoints` + `forget`。
+  某稀疏依赖失去两层最后一个副本时，应由反向索引释放所有依赖它的检查点。
+  任一必要 Full 组失去最后一个副本时，应释放该节点及后代的检查点。
+  稀疏优先级仅计算活跃所有者，并与 Full 共用加载、设备副本、写回和 LRU 排序。
 
 ### 4.3 与 SGLang `UnifiedRadixCache (URC)` 对比
 
@@ -462,7 +465,9 @@ stateDiagram-v2
 - **对原生退化及 DRAM 缺 Full KV 的分析**：原生 vLLM (`0.31.0`) 本地交集一旦在 SWA/Mamba 尾端断层即收缩坍缩；
   若 Host DRAM 未保留 `[0..T]` Full KV 仅存 State，原生连接器无法凑齐成段外部哈希而回退全量重算。
 - **`v4.1` 解决方案**：
-  - 禁用盲目 eager store（省去 Gemma ~80% 历史 SWA 无效带宽），保留驱逐触发写回与每步至多 `256` 块的 `IDLE` 检查点 D2H；
+  - 禁用 eager store，保留驱逐写回。`IDLE` 后台写回同时受 `256`、`max(16, GPU 块数 // 32)` 及 Host 可直接回收量约束。
+  - 每个 `(node, group)` 最多写回一个副本。仅被强制冷却且已 `INACTIVE` 的所有者触发冷副本判定。
+    Host 只为容量缺口驱逐，且受 GPU 受害块优先级上限约束。优先级为 0 的写回失败时允许直接释放 GPU 块。
   - `get_num_new_matched_tokens` 直接返回 `(plan.target_tokens - num_computed_tokens, True)`，原生记入
     `external_prefix_cache_hits_total`；若关键 `(node, group)` 正在途 `_loading` 则返回 `(None, False)` 退避防重入。
   - `allocate_slots` 通过 coordinator 钩子 Phase 1 `touch(plan.gpu_deps)`（零拷贝锁已有 Full 依赖防被自家 dst 挤兑）、
@@ -489,7 +494,7 @@ stateDiagram-v2
 - **Dense `acf04ca7` 零改动校验**：`git diff --exit-code` 退出 **`0`**。
 - **全量 CPU 测试集 (`task-2575`)**：`pytest -q -m cpu tests/scheduling/ tests/agentcache/` 通过
   **`676 passed, 19 deselected`**。
-- **[`test_hybrid_v4.py`](file:///data/zx/agent-kvc/.worktrees/mori-hybrid-safe/tests/agentcache/mori/test_hybrid_v4.py)**：
+- **[`test_hybrid_v4.py`](../tests/agentcache/mori/test_hybrid_v4.py)**：
   **`8 passed`**（含 `WAITING_FOR_REMOTE_KVS` 直接分歧取回与 `schedule()` 中位数 **`< 1.5 ms`**）。
 
 ### 7.2 历史基线 (`01–05`) 与下一阶段 `v4.1 (attempt 06)` 实验矩阵

@@ -63,7 +63,7 @@ class HybridRadixNode:
         self.host_groups = tuple({} for _ in range(self.num_groups))
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, eq=False)
 class HybridCheckpoint:
     """Active executable checkpoint pinning sparse tails (SWA window or Mamba state)."""
 
@@ -145,6 +145,7 @@ class HybridHiRadix:
         self.forced_cold_programs: set[ProgramRef] = set()
         self.active_checkpoints: dict[ProgramRef, dict[bytes, HybridCheckpoint]] = defaultdict(dict)
         self._tips_by_node: dict[HybridRadixNode, list[HybridCheckpoint]] = defaultdict(list)
+        self._deps_by_node_group: dict[tuple[HybridRadixNode, int], list[HybridCheckpoint]] = defaultdict(list)
 
     @classmethod
     def with_controller(
@@ -293,24 +294,24 @@ class HybridHiRadix:
         prog = checkpoint.program
         self._tips_by_node[checkpoint.tip].append(checkpoint)
         for node, g in checkpoint.sparse_deps:
+            self._deps_by_node_group[node, g].append(checkpoint)
             owners = node.sparse_owners.setdefault(g, {})
             owners[prog] = owners.get(prog, 0) + 1
             self._refresh_sparse_node(node, g)
 
     def _release_checkpoint(self, checkpoint: HybridCheckpoint) -> None:
         prog = checkpoint.program
-        if (tips := self._tips_by_node.get(checkpoint.tip)) is not None:
-            try:
-                tips.remove(checkpoint)
-            except ValueError:
-                pass
-            if not tips:
-                del self._tips_by_node[checkpoint.tip]
+        tips = self._tips_by_node[checkpoint.tip]
+        tips.remove(checkpoint)
+        if not tips:
+            del self._tips_by_node[checkpoint.tip]
         for node, g in checkpoint.sparse_deps:
-            owners = node.sparse_owners.get(g)
-            if owners is None:
-                continue
-            rem = owners.get(prog, 0) - 1
+            dependents = self._deps_by_node_group[node, g]
+            dependents.remove(checkpoint)
+            if not dependents:
+                del self._deps_by_node_group[node, g]
+            owners = node.sparse_owners[g]
+            rem = owners[prog] - 1
             if rem > 0:
                 owners[prog] = rem
             else:
@@ -319,25 +320,35 @@ class HybridHiRadix:
                     del node.sparse_owners[g]
             self._refresh_sparse_node(node, g)
 
-    def drop_unbacked_checkpoints(self, page: HybridRadixNode) -> None:
-        """Detach checkpoints anchored at a node that now has zero physical backing on both tiers."""
-        if page.device_mask or page.host_mask:
+    def _invalidate_checkpoints(self, page: HybridRadixNode, group_id: int) -> None:
+        """Detach checkpoints that lost a required replica on both tiers."""
+        if not self._tips_by_node:
             return
-        tips = self._tips_by_node.get(page)
-        if not tips:
-            return
-        for cp in tuple(tips):
-            if branches := self.active_checkpoints.get(cp.program):
-                branches.pop(cp.branch_key, None)
-                if not branches:
-                    del self.active_checkpoints[cp.program]
+        if group_id in self.sparse_groups:
+            checkpoints = list(self._deps_by_node_group.get((page, group_id), ()))
+        else:
+            checkpoints = []
+            stack = [page]
+            while stack:
+                node = stack.pop()
+                checkpoints.extend(self._tips_by_node.get(node, ()))
+                stack.extend(node.children.values())
+        for cp in checkpoints:
+            branches = self.active_checkpoints[cp.program]
+            del branches[cp.branch_key]
+            if not branches:
+                del self.active_checkpoints[cp.program]
             self._release_checkpoint(cp)
+        for cp in checkpoints:
+            self.forget(cp.tip)
 
     def stamp_checkpoint(
         self,
         program_id: str | ProgramRef | None,
         hashes: Sequence[bytes],
         cut_tokens: int,
+        *,
+        preserve_min_depth: int | None = None,
     ) -> None:
         """Atomically acquire latest executable checkpoint and demote superseded ancestor sparse tails."""
         if program_id is None:
@@ -363,7 +374,7 @@ class HybridHiRadix:
             self._release_checkpoint(previous)
 
         for key, cp in list(branches.items()):
-            if cp is new_cp:
+            if cp is new_cp or cp.tip.depth == preserve_min_depth:
                 continue
             # Ancestor checkpoint along the same branch is superseded by T2.
             if cp.tip.depth <= cut_pages and hashes[cp.tip.depth - 1] == key:
@@ -372,10 +383,15 @@ class HybridHiRadix:
         self.device.refresh(tip)
         self.host.refresh(tip)
 
-    def update_program_checkpoints(self, program: ProgramRef, placement: ProgramPlacement) -> None:
-        if placement is ProgramPlacement.INACTIVE:
+    def update_program_checkpoints(
+        self, program: ProgramRef, placement: ProgramPlacement, *, force_cold: bool = False
+    ) -> None:
+        if force_cold:
             self.release_program_checkpoints(program)
-            return
+        else:
+            self.refresh_program_checkpoints(program)
+
+    def refresh_program_checkpoints(self, program: ProgramRef) -> None:
         for cp in self.active_checkpoints.get(program, {}).values():
             for node, g in cp.sparse_deps:
                 self._refresh_sparse_node(node, g)
@@ -396,6 +412,8 @@ class HybridHiRadix:
             page.children or page.device_mask or page.host_mask or page.sparse_owners
         ):
             parent = page.parent
+            if parent.children.get(page.key) is not page:
+                return
             del parent.children[page.key]
             self.pages.pop(page.key, None)
             self.host.refresh(parent)
@@ -635,7 +653,7 @@ class HybridHiRadix:
         reserved_hbm: int = 0,
         protected_host: frozenset[int] = frozenset(),
     ) -> tuple[int, ...] | None:
-        """Reclaim Zone-0 uncached/superseded sparse blocks and stage D2H for IDLE/BUSY edges."""
+        """Reclaim Zone-0 slots and stage D2H for backed checkpoint paths."""
         need = count + reserved_hbm - self.device.free_reclaimable()
         if need <= 0:
             return ()
@@ -650,6 +668,12 @@ class HybridHiRadix:
             return len(victims) - len(_skip)
 
         self.device.visit_eviction_victims(need, protected, demote)
+        if (
+            not pending
+            and self.device.free_reclaimable() < count + reserved_hbm
+            and (self.evictions_pending() or controller.has_pending_prefetches())
+        ):
+            return None
         return tuple(pending)
 
     def _demote_device_victims(
@@ -661,7 +685,8 @@ class HybridHiRadix:
         assert controller is not None
         pool = self.device.pool
         victim_set = set(victims)
-        to_copy: list[tuple[HybridRadixNode, int, int]] = []
+        to_copy: dict[float, list[tuple[HybridRadixNode, int]]] = defaultdict(list)
+        copying: set[tuple[HybridRadixNode, int]] = set()
         cold_evict: set[int] = set()
         skip: set[int] = set()
 
@@ -670,48 +695,42 @@ class HybridHiRadix:
             if bound is None:
                 continue
             page, gid = bound
-            if not pool.is_idle_cached_block(bid):
+            if not pool.is_idle_cached_block(bid) or controller.writeback_inflight(bid):
                 skip.add(bid)
                 continue
             has_host = bool(page.host_groups[gid])
             cold = self._is_cold_replica(page, gid)
-            if gid in self.sparse_groups and not page.sparse_owners.get(gid):
-                # Superseded sparse state requires zero D2H writeback.
+            pair = (page, gid)
+            if has_host or cold or pair in copying:
                 cold_evict.add(bid)
-                continue
-            if (
-                not has_host
-                and not cold
-                and not controller.writeback_inflight(bid)
-                and len(page.device_groups[gid]) == sum(b in victim_set for b in page.device_groups[gid])
-            ):
-                to_copy.append((page, gid, bid))
-            elif (
-                has_host
-                or len(page.device_groups[gid]) > 1
-                or cold
-                or (gid in self._full_groups and not page.device_full_children)
-            ):
+            elif not page.device_groups[gid].keys() <= victim_set:
                 cold_evict.add(bid)
             else:
-                skip.add(bid)
+                copying.add(pair)
+                priority = (
+                    self.host._full_priority(page)[0]
+                    if gid in self._full_groups
+                    else self.host._sparse_priority(bid, page, gid)[0]
+                )
+                to_copy[priority].append((page, bid))
 
         if cold_evict:
             pool.evict_blocks(cold_evict)
 
         staged: list[int] = []
-        if to_copy:
-            destinations = self._reserve_host_pages(len(to_copy), protected_host)
-            if len(destinations) == len(to_copy):
-                for (page, _gid, bid), _cpu_blk in zip(to_copy, destinations, strict=True):
+        for priority, copies in to_copy.items():
+            destinations = self._reserve_host_pages(len(copies), protected_host, max_priority=priority)
+            if destinations:
+                gpu_ids = []
+                for page, bid in copies:
                     page.write_epoch = self.epoch
-                    staged.append(bid)
-                controller.queue_writeback(staged, destinations)
+                    gpu_ids.append(bid)
+                controller.queue_writeback(gpu_ids, destinations)
+                staged.extend(gpu_ids)
+            elif priority == 0.0:
+                pool.evict_blocks({bid for _, bid in copies})
             else:
-                if destinations:
-                    self.host.pool.free_blocks(destinations)
-                for _page, _gid, bid in to_copy:
-                    skip.add(bid)
+                skip.update(bid for _, bid in copies)
         return staged, skip
 
     def _is_cold_replica(self, page: HybridRadixNode, group_id: int) -> bool:
@@ -720,38 +739,41 @@ class HybridHiRadix:
             if not owners:
                 return True
             return all(
-                p in self.forced_cold_programs or self.placement.type_for_id(p) is CacheClass.INACTIVE for p in owners
+                p in self.forced_cold_programs and self.placement.type_for_id(p) is CacheClass.INACTIVE for p in owners
             )
         return (
             not page.shared
             and page.program is not None
-            and (
-                page.program in self.forced_cold_programs
-                or self.placement.type_for_id(page.program) is CacheClass.INACTIVE
-            )
+            and page.program in self.forced_cold_programs
+            and self.placement.type_for_id(page.program) is CacheClass.INACTIVE
         )
 
-    def _reserve_host_pages(self, count: int, protected: frozenset[int]) -> list[KVCacheBlock]:
+    def _reserve_host_pages(
+        self, count: int, protected: frozenset[int], *, max_priority: float | None = None
+    ) -> list[KVCacheBlock]:
         if count <= 0:
             return []
-        if count > self.host.pool.get_num_free_blocks():
-            return []
-        if count > self.host.free_reclaimable():
-            groups = self.host.plan(count, protected, include_uncached=False)
-            victims = {bid for group in groups for bid in group}
-            if victims:
-                self.host.pool.evict_blocks(victims)
-        if count > self.host.free_reclaimable():
-            # Allow reclaiming clean Host replicas backed by protected_sparse/full if pool still needs room
-            extra = self.host.plan(count, protected, include_uncached=True)
-            victims = {bid for group in extra for bid in group}
-            if victims:
-                self.host.pool.evict_blocks(victims)
+        host = self.host
+        pool = host.pool
         controller = self.cache_controller
         assert controller is not None
-        if count > self.host.pool.get_num_free_blocks():
-            return []
-        return controller.reserve_host_pages(count)
+        pinned = [pool.blocks[bid] for bid in protected if bid in host.ready]
+        if pinned:
+            pool.touch(pinned)
+        try:
+            if count > pool.get_num_free_blocks():
+                return []
+            need = count - host.free_reclaimable()
+            if need > 0:
+                groups = host.plan(need, protected, include_uncached=False, max_priority=max_priority)
+                victims = {bid for group in groups for bid in group}
+                if len(victims) < need:
+                    return []
+                pool.evict_blocks(victims)
+            return controller.reserve_host_pages(count)
+        finally:
+            if pinned:
+                pool.free_blocks(pinned)
 
     def register_writeback_replicas(self, gpu_ids: list[int], cpu_ids: list[int]) -> None:
         for gpu_id, cpu_id in zip(gpu_ids, cpu_ids, strict=True):
@@ -909,10 +931,10 @@ class _HybridTierIndex:
         if bound is None:
             return
         page, g = bound
+        self.bind(page, g, dst_block)
         self.on_block_removed(src_id)
         self.unused.pop(src_id, None)
         self.ready.discard(src_id)
-        self.bind(page, g, dst_block)
         if dst_block.ref_cnt == 0:
             self.on_block_ready(dst_block.block_id)
         else:
@@ -939,9 +961,10 @@ class _HybridTierIndex:
             self.refresh(page)
         if bid in self.ready and not self.pool.dma_pins[bid] and self.pool.blocks[bid].block_hash is None:
             self.unused[bid] = None
-        if not (page.device_mask or page.host_mask):
-            self.tree.drop_unbacked_checkpoints(page)
-            self.tree.forget(page)
+        if not (page.device_groups[group_id] or page.host_groups[group_id]):
+            self.tree._invalidate_checkpoints(page, group_id)
+            if not (page.device_mask or page.host_mask):
+                self.tree.forget(page)
 
     def discard_released_replicas(self, blocks: list[KVCacheBlock]) -> None:
         redundant = set()
@@ -994,20 +1017,35 @@ class _HybridTierIndex:
         )
 
     def _sparse_priority(self, bid: int, page: HybridRadixNode, group_id: int) -> tuple[float, int, int, int, int]:
-        owners = page.sparse_owners.get(group_id)
         placement = self.tree.placement
-        if not owners:
-            priority: float = 0.0
-        elif len(owners) > 1:
-            priority = 3.0
-        else:
-            owner = next(iter(owners))
-            order = _HOST_ORDER if self.host else _DEVICE_ORDER
-            priority = float(order[placement.type_for_id(owner)])
+        order = _HOST_ORDER if self.host else _DEVICE_ORDER
+        priority = 0.0
+        for owner in page.sparse_owners.get(group_id, ()):
+            cls = placement.type_for_id(owner)
+            if cls is CacheClass.INACTIVE:
+                continue
+            if priority:
+                priority = 3.0
+                break
+            priority = float(order[cls])
         has_gpu_copy = 0 if (self.host and (page.device_mask & (1 << group_id))) else 1
-        return (priority, 0, has_gpu_copy if self.host else 0, page.depth, page.accessed)
+        typed_host = self.host and placement.has_programs
+        return (
+            priority,
+            int(typed_host and page.load_epoch == self.tree.epoch),
+            has_gpu_copy if self.host else 0,
+            int(typed_host and page.write_epoch == self.tree.epoch),
+            page.accessed,
+        )
 
-    def visit_eviction_victims(self, count: int, protected: frozenset[int], visit: Callable[[list[int]], int]) -> None:
+    def visit_eviction_victims(
+        self,
+        count: int,
+        protected: frozenset[int],
+        visit: Callable[[list[int]], int],
+        *,
+        max_priority: float | None = None,
+    ) -> None:
         if count <= 0:
             return
         heap: list[tuple[tuple, int, bytes | int, object]] = []
@@ -1024,6 +1062,8 @@ class _HybridTierIndex:
         children_left: dict[HybridRadixNode, int] = {}
         while heap and count > 0:
             _prio, kind, _tie, item = heappop(heap)
+            if max_priority is not None and _prio[0] > max_priority:
+                break
             if kind == 1:
                 bid, page, gid = item
                 if bid in self.by_id and bid in self.ready and not self.pool.dma_pins[bid] and bid not in protected:
@@ -1037,8 +1077,9 @@ class _HybridTierIndex:
             page = leaf
             edge: list[int] = []
             promote: HybridRadixNode | None = None
-            groups = self.groups_for_page(page)
             while page.parent is not None:
+                if max_priority is not None and self._full_priority(page)[0] > max_priority:
+                    break
                 if self.host and any((page, g) in self.tree._loading for g in self.tree.full):
                     break
                 groups = self.groups_for_page(page)
@@ -1072,7 +1113,14 @@ class _HybridTierIndex:
                 if children_left[promote] == 0:
                     heappush(heap, (self._full_priority(promote), 0, promote.key, promote))
 
-    def plan(self, count: int, protected: Iterable[int] = (), *, include_uncached: bool = True) -> list[list[int]]:
+    def plan(
+        self,
+        count: int,
+        protected: Iterable[int] = (),
+        *,
+        include_uncached: bool = True,
+        max_priority: float | None = None,
+    ) -> list[list[int]]:
         """Return ordered lists of reclaimable physical block IDs up to count."""
         if count <= 0:
             return []
@@ -1096,10 +1144,13 @@ class _HybridTierIndex:
             return groups
 
         def collect(victims: list[int]) -> int:
+            nonlocal remaining
+            victims = victims[:remaining]
             groups.append(victims)
+            remaining -= len(victims)
             return len(victims)
 
-        self.visit_eviction_victims(remaining, protected_set, collect)
+        self.visit_eviction_victims(remaining, protected_set, collect, max_priority=max_priority)
         return groups
 
     def allocation_ids(self, count: int) -> list[int]:

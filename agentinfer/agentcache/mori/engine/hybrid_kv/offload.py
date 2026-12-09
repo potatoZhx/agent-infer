@@ -117,7 +117,7 @@ class HybridMoriHiCacheController(SimpleCPUOffloadScheduler):
         cpu_pool = self.cpu_block_pool
         if tree is None or gpu_pool is None:
             return
-        budget = min(limit, tree.host.free_reclaimable())
+        budget = min(limit, max(16, gpu_pool.num_gpu_blocks // 32), tree.host.free_reclaimable())
         if budget <= 0:
             return
         from agentinfer.agentcache.mori.engine.kv.programs import CacheClass
