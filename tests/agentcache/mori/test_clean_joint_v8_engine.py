@@ -1828,3 +1828,33 @@ def test_r61_full_host_store_walk_matches_heap_plan():
     assert plan.stores == [leaf.block_id, parent.block_id]
     assert plan.host_victims == [copies[2].block_id, copies[1].block_id]
     assert tree.v9_reachable(plan, context) and tree.stage_v8(2, context, plan=plan) == ()
+
+
+def test_r63c_batched_h2d_ack_preserves_restored_owner_after_dequeue():
+    tree = make_owner(MoriSyncSchedulerBridge, 16, version="v9", host_pages=4).tree_cache
+    index, policy = tree.v8, tree.v8.v9
+    ref = add_acting_program(tree, "restored", since=1.0, hold_s=4.0)
+    (source,) = insert_v8(tree, (1,), ref)
+    (host_copy,) = backup(tree, [source])
+    tree.device.pool.evict_blocks({source.block_id})
+    (dst,) = tree.device.pool.get_new_blocks(1)
+    tree.host.pool.touch([host_copy])
+
+    policy.state.enqueue("returning", 1.0, ref)
+    tree.reserve_load("returning", [dst.block_id], [host_copy.block_id])
+    policy.state.dequeue("returning")
+    tree.release_load("returning")
+    index.begin(2.0, {ref})
+    before_context_pages = policy.physical.context_pages
+    tree.collect_restored_host("returning", [dst.block_id], [host_copy.block_id], set(), {})
+
+    assert policy.state.restored[ref] == 2.0
+    assert policy.physical.context_pages == before_context_pages + 1
+
+
+def test_r63c_idle_reset_clears_v9_previous_forward():
+    owner = make_owner(MoriSyncSchedulerBridge, 16, version="v9")
+    policy = owner.tree_cache.v8.v9
+    policy.previous_forward = True
+    owner._reset_idle_ratio()
+    assert policy.previous_forward is False

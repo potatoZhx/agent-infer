@@ -20,16 +20,14 @@ class NativeV9:
         self.state.physical = self.physical = PhysicalSeconds()
         self.state.page_size = tree.page_size
         self.output_estimate, self.h_hbm, self.h_as = 128.0, 10.0, 120.0
-        self.prices, self.forward_steps = {}, {}
+        self.prices, self.forward_steps, self.planned_requests = {}, {}, []
         self.last_forward, self.previous_forward = None, False
         self.sched_cpu_ns, self.native_quote_ns, self.inline_dma_ns = Latency(), Latency(), Latency()
         self.pressured_sched_cpu_ns, self.plan_ns = Latency(), Latency()
         self.step_started = self.quote_elapsed = self.inline_dma_elapsed = self.inline_dma_cpu = 0
         self.price_epoch = self.price_order_key = self.no_admit = None
-        self.drain_room = self.tail_horizon = 0
+        self.drain_room = self.tail_horizon = self.pos = self.rejected = 0
         self.winner_plans = self.max_winner_plans = self.loser_plans = self.total_winner_plans = 0
-        self.pos = self.rejected = 0
-        self.planned_requests = []
 
     def invalidate_prices(self):
         self.prices.clear()
@@ -78,11 +76,14 @@ class NativeV9:
     def note_arrival(self, request):
         ref = request_program(request)
         reused = self.state.observe_prefix(ref, request.block_hashes) if ref else 0
-        self.physical.new_pages += request.num_prompt_tokens // self.tree.page_size - reused
+        added = request.num_prompt_tokens // self.tree.page_size - reused
+        self.physical.new_pages += added
+        self.physical.context_pages += added
 
     def note_completion(self, ref, request):
-        self.physical.context_pages += (depth := request.num_tokens // self.tree.page_size)
-        self.physical.new_pages += request.num_output_tokens // self.tree.page_size
+        depth, out = request.num_tokens // self.tree.page_size, request.num_output_tokens // self.tree.page_size
+        self.physical.context_pages += out
+        self.physical.new_pages += out
         self.output_estimate = ema(self.output_estimate, request.num_output_tokens)
         if ref is not None:
             self.state.prefixes[ref] = tuple(request.block_hashes[:depth])
@@ -126,7 +127,7 @@ class NativeV9:
         load = model.transfer(1, p, "h2d")
         p_hbm = 1.0 if restored or tier >= 3 else -expm1(-rate * self.h_hbm)
         cb = p_hbm * min(load, recompute)
-        ch = -expm1(-rate * 5.0) * max(0.0, recompute - load)
+        ch = -expm1(-rate * 10.0) * max(0.0, recompute - load)
         cold = 0.0 if tier == 0 else recompute if tier == 1 else inf
         return self.prices.setdefault(bucket, (tier, density, cb, ch, cold))
 
@@ -135,11 +136,10 @@ class NativeV9:
         return tier, ch if host else density
 
     def quote(self, dn, *, protect_hot=True):
-        started = perf_counter_ns()
-        try:
-            return self._quote(dn, protect_hot) if dn > 0 else 0.0
-        finally:
-            self.quote_elapsed += perf_counter_ns() - started
+        started = thread_time_ns()
+        loss = self._quote(dn, protect_hot) if dn > 0 else 0.0
+        self.quote_elapsed += thread_time_ns() - started
+        return loss
 
     def _quote(self, remaining, protect_hot):
         index = self.index

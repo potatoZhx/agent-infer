@@ -292,6 +292,8 @@ class MoriScheduler(Scheduler):
     def _reset_idle_ratio(self) -> None:
         self.new_token_ratio = _INITIAL_NEW_TOKEN_RATIO
         self._previous_step_had_forward = False
+        if self.tree_cache.v8 is not None and self.tree_cache.v8.v9 is not None:
+            self.tree_cache.v8.v9.previous_forward = False
 
     def _order_waiting(self, requests):
         """SGLang LPM ranks the device prefix, then defers duplicate cold prefixes."""

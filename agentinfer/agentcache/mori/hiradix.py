@@ -495,6 +495,7 @@ class HiRadix:
         self.host = _TierIndex(self, cpu, host=True)
         self._loading: dict[RadixNode, KVCacheBlock] = {}
         self._request_loads: dict[str, list[RadixNode]] = {}
+        self._load_programs: dict[str, ProgramRef] = {}
         self._planned_load_edges: dict[str, tuple[tuple[RadixNode, ...], tuple[int, ...]]] = {}
         self._exclusive_load_edges: dict[str, tuple[int, ...]] = {}
         self._pending_exclusive_loads: dict[int, BlockHashWithGroupId] = {}
@@ -1621,6 +1622,8 @@ class HiRadix:
         """Project the actual native H2D destinations into scheduling decisions."""
         assert request_id not in self._request_loads
         if self.v8 is not None:
+            if (queued := self.v8.factors.global_factors.queued.get(request_id)) is not None and queued.program:
+                self._load_programs[request_id] = queued.program
             self.v8.revision += 1
             self.v8._bump_prefix()
         self._prepared_hbm_matches.clear()
@@ -1662,10 +1665,13 @@ class HiRadix:
         valid = len(gpu_ids)
         if invalid:
             valid = next((i for i, block in enumerate(gpu_ids) if block in invalid), valid)
+        program = self._load_programs.pop(request_id, None)
         if valid and self.v8 is not None and (policy := self.v8.v9) is not None:
-            queued = policy.state.queued.get(request_id)
-            if queued is not None and queued.program is not None:
-                policy.state.restored[queued.program] = self.v8.now
+            if program is None and (queued := policy.state.queued.get(request_id)) is not None:
+                program = queued.program
+            if program is not None:
+                policy.state.restored[program] = self.v8.now
+                policy.physical.context_pages += valid
                 policy.invalidate_prices()
         edges = self._exclusive_load_edges.get(request_id)
         if not edges:
@@ -1677,6 +1683,7 @@ class HiRadix:
 
     def discard_load_intent(self, request_id: str) -> None:
         self._exclusive_load_edges.pop(request_id, None)
+        self._load_programs.pop(request_id, None)
 
     def release_restored_host(self, loaded: dict[int, BlockHashWithGroupId], *, published: bool) -> None:
         if published:
@@ -1751,6 +1758,7 @@ class HiRadix:
         self.batch_load_destinations.clear()
         self._planned_load_edges.clear()
         self._exclusive_load_edges.clear()
+        self._load_programs.clear()
         self._pending_exclusive_loads.clear()
 
     def has_loading_blocks(self, blocks: Iterable[KVCacheBlock]) -> bool:

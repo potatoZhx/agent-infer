@@ -85,7 +85,7 @@ class PhysicalSeconds:
 
     def horizons(self, hbm, dram):
         total = hbm + dram
-        return max(2.0, hbm / (self.context_flux + hbm / 10)), max(30.0, total / (self.new_flux + total / 120))
+        return max(4.0, hbm / (self.context_flux + hbm / 15)), max(30.0, total / (self.new_flux + total / 120))
 
 
 class Latency:

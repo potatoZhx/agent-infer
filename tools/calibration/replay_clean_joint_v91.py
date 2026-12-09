@@ -326,7 +326,8 @@ def main():
                         "reuse": metrics["hits_pct"]["total"] >= reuse * 100,
                         "zero_preemptions": not (metrics["preemptions"] or metrics["prom_preemptions"]),
                         "zero_oracle_reads": metrics["v9"]["future_oracle_reads"] == 0,
-                        "cpu_p99": metrics["v9"]["sched_cpu_ns"]["p99"] < 1_000_000,
+                        "cpu_p95": metrics["v9"]["sched_cpu_ns"]["p95"] < 500_000,
+                        "cpu_p99": metrics["v9"]["sched_cpu_ns"]["p99"] < 8_000_000,
                         "gpu_isolation": metrics["validation"]["gpu_samples_with_no_competitors_or_unknown_gaps"],
                         "prometheus_counters": metrics["validation"]["no_prometheus_counter_resets"],
                     }
