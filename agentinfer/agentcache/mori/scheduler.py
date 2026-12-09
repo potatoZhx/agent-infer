@@ -716,7 +716,7 @@ class MoriScheduler(Scheduler):
         memoize = index.v9 is not None and not cold and match is None and not request.num_computed_tokens
         if memoize:
             revision = (
-                index.revision,
+                index.prefix_revision,
                 index.readiness,
                 index.factors.global_factors.revision,
                 bool(self.running),
@@ -729,6 +729,9 @@ class MoriScheduler(Scheduler):
             key = request.request_id, request.num_tokens, request.max_tokens, bypass
             if (offer := index.offers.get(key)) is not None:
                 return offer, None
+            if not self.dense_kv or tree._loading:
+                # These offers skip the dense commitment check that records the frontier.
+                tree.peek_prefix(request, cache=True)
         if match is None:
             match = tree.v8_match(request)
         device, host = match
@@ -820,8 +823,8 @@ class MoriScheduler(Scheduler):
                 return "reclaim_unavailable", deficit, overlap
         return None, deficit, overlap
 
-    def _v9_commitment_breach(self, request, ledger, free, resident):
-        """Prove a dense offer cannot fit even if every hot page is reclaimed."""
+    def _v9_commitment_breach(self, request, ledger, free, resident, hot):
+        """Check the dense commitment before fetching the native match."""
         tree = self.tree_cache
         if not self.dense_kv or tree._loading or request.num_tokens >= self.max_model_len:
             return None
@@ -829,6 +832,8 @@ class MoriScheduler(Scheduler):
         horizon, _ = ledger.horizon(request, 0, 0, solo=not ledger.requests)
         demand = max(0, horizon - local - ledger.manager.v8_attached(request.request_id))
         watermark = ledger.manager.watermark_blocks if self.running else 0
+        if hot and not (local > 0 and 2 * local * tree.page_size >= request.num_tokens):
+            free -= max(0, hot - local)
         return horizon if resident + demand + watermark > free else None
 
     def _v8_prepare_prefill(self, offer):
@@ -860,7 +865,17 @@ class MoriScheduler(Scheduler):
             if prefill:
                 limit = min(limit, self.max_prefill_tokens)
             selected.running(requests, limit, pad_pages=prefill)
-            if not selected.tokens and tree.v8.protection.protect_hot and not tree.evictions_pending():
+            if (
+                tree.v8.v9 is not None
+                and not prefill
+                and tree.v8.protection.protect_hot
+                and not tree.evictions_pending()
+            ):
+                unscheduled = [r for r in requests if r.request_id not in selected.tokens]
+                if unscheduled and (rem_limit := selected.remaining(self._prefill_step_budget())) > 0:
+                    tree.v8.protection = V8Protection(protect_hot=False)
+                    selected.running(unscheduled, rem_limit, pad_pages=False)
+            elif not selected.tokens and tree.v8.protection.protect_hot and not tree.evictions_pending():
                 tree.v8.protection = V8Protection(protect_hot=False)
                 selected.running(requests, limit, pad_pages=prefill)
         finally:

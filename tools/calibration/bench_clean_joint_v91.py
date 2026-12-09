@@ -120,7 +120,7 @@ def measure(name, output, warmup, ticks):
         if index % 256 == 0:
             tail = _request(f"tail-{index}", (), (capacity - 2) * owner.block_size, max_tokens=16)
             owner.add_request(tail)
-            age_waiter(owner, tail, 21)
+            age_waiter(owner, tail, int(tree.v8.config.swap_wait_s) + 1)
         for candidate in range(6):
             pages = (98 + (index + candidate * 3) % 26) if requested_pressure else (2 + candidate * 2)
             add_request(owner, _request(f"{index}-{candidate}", (), pages * owner.block_size - 1, max_tokens=16))

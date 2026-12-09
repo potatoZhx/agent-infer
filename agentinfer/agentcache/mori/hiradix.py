@@ -10,7 +10,7 @@ from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field, replace
 from heapq import heapify, heappop, heappush
 from itertools import chain, count, islice
-from operator import length_hint
+from operator import itemgetter, length_hint
 from time import perf_counter_ns, thread_time_ns
 from typing import TYPE_CHECKING
 
@@ -34,6 +34,8 @@ if TYPE_CHECKING:
 
 _DEVICE_ORDER = {CacheClass.INACTIVE: 0, CacheClass.IDLE: 1, CacheClass.BUSY: 2}
 _HOST_ORDER = {CacheClass.INACTIVE: 0, CacheClass.BUSY: 2.5, CacheClass.IDLE: 2}
+_DEV_QUOTE_KEY = itemgetter(0, 1, 2)
+_HOST_QUOTE_KEY = itemgetter(0, 1)
 LOAD_BACK_THRESHOLD = 10
 V8_RECLAIM_BATCH_PAGES = 256
 logger = init_logger("vllm.agentinfer.mori.hiradix")
@@ -120,6 +122,8 @@ class _V8Index:
         self.native_acting: set[ProgramRef] = set()
         self.now = 0.0
         self.revision = 0
+        self.prefix_revision = 0
+        self.wait_next_hashes = set()
         self.readiness = 0
         self.peeks = {}
         self.offer_revision, self.offers = None, {}
@@ -136,6 +140,10 @@ class _V8Index:
         self.decode_due = False
         self.capped = set()
         self.v9 = None
+
+    def _bump_prefix(self):
+        self.prefix_revision += 1
+        self.wait_next_hashes.clear()
 
     def note_native_completion(self, ref, attempt, total_tokens, now):
         self.factors.global_factors.note_native_completion(
@@ -267,7 +275,10 @@ class _V8Index:
 
     def track_reclaimable(self, bucket):
         if bucket.ready or bucket.host_only:
-            self.reclaimable[bucket] = None
+            if bucket not in self.reclaimable:
+                self.reclaimable[bucket] = None
+                if self.v9.price_order_key is not None and bucket not in self.v9.prices:
+                    self.price_changes[bucket] = None
         else:
             self.reclaimable.pop(bucket, None)
 
@@ -282,7 +293,8 @@ class _V8Index:
             page.dev_ready += delta
             if (bucket := self.by_node.get(page)) is not None:
                 self._adjust(bucket, delta, delta if page.host_ready else 0)
-        self._sync_host_only(page)
+        if not page.device:
+            self._sync_host_only(page)
 
     def _sync_host_only(self, page):
         only = page.host_ready if not page.device else 0
@@ -297,38 +309,41 @@ class _V8Index:
         """Price new owner sets without re-sorting the existing supply."""
         policy, changed = self.v9, self.price_changes
         if rebuild:
-            device, host = [], []
-            buckets = self.buckets.values()
-        else:
-            device = [row for row in policy.backed_order if row[-1] not in changed]
-            host = [row for row in policy.host_order if row[-1] not in changed]
-            buckets = (bucket for bucket in changed if bucket.nodes)
+            buckets = self.reclaimable or self.buckets.values()
+            device = []
+            for bucket in buckets:
+                if bucket.released:
+                    continue
+                tier, density, cb, _, _ = policy.tier_costs(bucket)
+                if 0 < tier < 3:
+                    device.append((tier, density, cb, bucket))
+            device.sort(key=_DEV_QUOTE_KEY)
+            changed.clear()
+            return device, None
 
-        def device_key(row):
-            return row[:3]
-
-        def host_key(row):
-            return row[:2]
-
-        for bucket in buckets:
+        device = [row for row in policy.backed_order if row[-1] not in changed]
+        host = None if policy.host_order is None else [row for row in policy.host_order if row[-1] not in changed]
+        for bucket in changed:
+            if not bucket.nodes or bucket.released:
+                continue
             tier, density, cb, ch, _ = policy.tier_costs(bucket)
             if 0 < tier < 3:
-                row = tier, density, cb, bucket
-                if rebuild:
-                    device.append(row)
-                else:
-                    insort(device, row, key=device_key)
-            if tier < 3:
-                row = tier, ch, bucket
-                if rebuild:
-                    host.append(row)
-                else:
-                    insort(host, row, key=host_key)
-        if rebuild:
-            device.sort(key=device_key)
-            host.sort(key=host_key)
+                insort(device, (tier, density, cb, bucket), key=_DEV_QUOTE_KEY)
+            if host is not None and tier < 3:
+                insort(host, (tier, ch, bucket), key=_HOST_QUOTE_KEY)
         changed.clear()
         return device, host
+
+    def host_quote_order(self):
+        host = []
+        for bucket in self.reclaimable or self.buckets.values():
+            if bucket.released:
+                continue
+            tier, _, _, ch, _ = self.v9.tier_costs(bucket)
+            if tier < 3:
+                host.append((tier, ch, bucket))
+        host.sort(key=_HOST_QUOTE_KEY)
+        return host
 
     def _drop(self, bucket):
         bucket.nodes -= 1
@@ -535,12 +550,16 @@ class HiRadix:
             return 0, 0, False
         hashes = request.block_hashes
         limit = min(limit, len(hashes))
-        if not limit or hashes[0] not in self.root.children:
-            return 0, 0, False
         memoize = (cache or audit) and index is not None
+        track_next = memoize and index.v9 is not None
+        if not limit or hashes[0] not in self.root.children:
+            if limit and track_next:
+                index.wait_next_hashes.add(hashes[0])
+            return 0, 0, False
         if memoize:
             # The terminal cumulative hash identifies the entire visible path.
-            key = (index.revision, request.num_tokens, limit, hashes[limit - 1])
+            revision = index.prefix_revision if track_next else index.revision
+            key = (revision, request.num_tokens, limit, hashes[limit - 1])
             entry = index.peeks.get(request.request_id)
             if entry is not None and entry[0] == key:
                 return entry[1]
@@ -581,6 +600,12 @@ class HiRadix:
                     break
             result = device, host, blocked
         if memoize:
+            if track_next:
+                d, h, _ = result
+                if d < limit:
+                    index.wait_next_hashes.add(hashes[d])
+                if h and d + h < limit:
+                    index.wait_next_hashes.add(hashes[d + h])
             index.last_peek = (key, result)
             if cache:
                 index.peeks[request.request_id] = index.last_peek
@@ -1313,10 +1338,7 @@ class HiRadix:
         if plan is None:
             batch = V8_RECLAIM_BATCH_PAGES
             if v9 is not None:
-                capacity = self.device.pool.num_gpu_blocks - 1
-                page_bytes = v9.physical.page_bytes
-                target = min(128 << 20, max(16 << 20, capacity * page_bytes // 64))
-                batch = max(1, min(batch, target // page_bytes if page_bytes else capacity // 64))
+                batch = 0 if context.hbm_return else (V8_RECLAIM_BATCH_PAGES if context.protect_hot else 64)
             extra_batch = 0 if context.hbm_return else max(0, batch - shortage)
             plan = self.plan_v8(shortage, context, extra_batch=extra_batch)
         certified = plan is not None and plan.snapshot == (self.v8.revision, self.v8.readiness, context)
@@ -1600,6 +1622,7 @@ class HiRadix:
         assert request_id not in self._request_loads
         if self.v8 is not None:
             self.v8.revision += 1
+            self.v8._bump_prefix()
         self._prepared_hbm_matches.clear()
         pages = []
         for gpu_id, cpu_id in zip(gpu_ids, cpu_ids, strict=True):
@@ -1713,6 +1736,7 @@ class HiRadix:
         if reservation is not None:
             if self.v8 is not None:
                 self.v8.revision += 1
+                self.v8._bump_prefix()
             self._prepared_hbm_matches.clear()
             for page in reservation:
                 destination = self._loading.pop(page)
@@ -1720,6 +1744,8 @@ class HiRadix:
                 self.host.refresh(page)
 
     def reset_loads(self) -> None:
+        if self.v8 is not None:
+            self.v8._bump_prefix()
         for request_id in tuple(self._request_loads):
             self.release_load(request_id)
         self.batch_load_destinations.clear()
@@ -1734,6 +1760,7 @@ class HiRadix:
         if self.share_issued_loads and gpu_ids:
             if self.v8 is not None:
                 self.v8.revision += 1
+                self.v8._bump_prefix()
             self.issued_load_destinations.update(self.batch_load_destinations.intersection(gpu_ids))
 
     def shares_load_destination(self, block_id: int) -> bool:
@@ -1818,6 +1845,7 @@ class HiRadix:
             self.v8.last_peek = self.v8.last_match = self.v8.last_touch = None
             if self.batch_load_destinations:
                 self.v8.revision += 1
+                self.v8._bump_prefix()
         self.batch_load_destinations.clear()
 
     def match(
@@ -1967,6 +1995,7 @@ class _TierIndex:
         block_id = block.block_id
         if self.by_id.get(block_id) is page:
             return
+        existed = bool(page.device or page.host or page.children)
         self.tree._prepared_hbm_matches.clear()
         if block_id in self.by_id:
             self.on_block_removed(block_id)
@@ -1980,6 +2009,8 @@ class _TierIndex:
         self.replicas(page)[block_id] = block
         if (index := self.tree.v8) is not None:
             index.revision += 1
+            if self.host or existed or page.key in index.wait_next_hashes:
+                index._bump_prefix()
             if len(self.replicas(page)) == 1:
                 index.invalidate_path(page, index.paths)
                 if not self.host and page.host_ready:
@@ -2053,9 +2084,7 @@ class _TierIndex:
         if page is None:
             self.unused[block_id] = None
         else:
-            self.refresh(page)
-            if self.host:
-                self.tree.device.refresh(page)
+            self._refresh_after_pin_change(page)
 
     def on_block_pinned(self, block_id: int) -> None:
         if block_id in self.ready and self.tree.v8 is not None:
@@ -2064,9 +2093,15 @@ class _TierIndex:
         self.ready.discard(block_id)
         self.unused.pop(block_id, None)
         if (page := self.by_id.get(block_id)) is not None:
+            self._refresh_after_pin_change(page)
+
+    def _refresh_after_pin_change(self, page: RadixNode) -> None:
+        if self.host:
+            if not (page.children or page.device):
+                self.refresh(page)
+            self.tree.device.refresh(page)
+        elif not page.device_children:
             self.refresh(page)
-            if self.host:
-                self.tree.device.refresh(page)
 
     def on_block_allocated(self, block_id: int) -> None:
         if block_id in self.unused:
@@ -2087,6 +2122,7 @@ class _TierIndex:
         self.tree._prepared_hbm_matches.clear()
         if (index := self.tree.v8) is not None:
             index.revision += 1
+            index._bump_prefix()
             if block_id in self.ready:
                 index.ready(page, -1, self.host)
         replicas = self.replicas(page)

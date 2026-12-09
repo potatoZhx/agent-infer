@@ -1346,6 +1346,109 @@ def test_r6_bucket_counters_follow_native_pins_backing_and_owner_transfer():
     assert sum(b.host_only for b in index.buckets.values()) == 0
 
 
+def test_r63b_host_pin_transitions_keep_v9_device_leaf_backing_current():
+    tree = make_owner(MoriSyncSchedulerBridge, 16, version="v9").tree_cache
+    (device,) = insert_v8(tree, (1,))
+    (host,) = backup(tree, [device])
+    page = tree.device.by_id[device.block_id]
+    bucket = tree.v8.by_node[page]
+    assert page in bucket.dev_leaves[1] and page not in bucket.dev_leaves[0]
+
+    tree.host.pool.touch([host])
+    assert page in bucket.dev_leaves[0] and page not in bucket.dev_leaves[1]
+
+    tree.host.pool.free_blocks([host])
+    assert page in bucket.dev_leaves[1] and page not in bucket.dev_leaves[0]
+
+
+def test_r63b_prefix_memo_ignores_unrelated_leaves_and_tracks_waiter_frontier():
+    tree = make_owner(MoriSyncSchedulerBridge, 16, version="v9").tree_cache
+    index = tree.v8
+    waiter = _request("waiter", (1, 2, 3), 49)
+    revision = index.prefix_revision
+    assert tree.peek_prefix(waiter, cache=True) == (0, 0, False)
+    assert index.wait_next_hashes == {key(1)}
+
+    insert_v8(tree, (10,), pin=True)
+    assert index.prefix_revision == revision
+    insert_v8(tree, (1,))
+    assert index.prefix_revision == revision + 1 and not index.wait_next_hashes
+    assert tree.peek_prefix(waiter, cache=True) == (1, 0, False)
+    assert index.wait_next_hashes == {key(2)}
+
+    insert_v8(tree, (11,), parent=10, pin=True)
+    assert index.prefix_revision == revision + 1
+    assert tree.peek_prefix(waiter, cache=True) == (1, 0, False)
+    insert_v8(tree, (2,), parent=1)
+    assert index.prefix_revision == revision + 2 and not index.wait_next_hashes
+    assert tree.peek_prefix(waiter, cache=True) == (2, 0, False)
+
+
+def test_r63b_decode_retry_schedules_request_blocked_by_hot_protection(cpu_worker):
+    owner = make_owner(MoriSyncSchedulerBridge, 8, version="v9")
+    tree = owner.tree_cache
+    within_page = _request("within-page", (), 15, max_tokens=2)
+    needs_page = _request("needs-page", (), 16, max_tokens=2)
+    for request in (within_page, needs_page):
+        add_request(owner, request)
+    assert owner.schedule().num_scheduled_tokens == {"within-page": 15, "needs-page": 16}
+    for request in (within_page, needs_page):
+        request.append_output_token_ids(1)
+
+    hot = add_acting_program(tree, "hot", since=0.0, hold_s=10)
+    cold = add_acting_program(tree, "cold", since=0.0, hold_s=0)
+    hot_blocks = insert_v8(tree, (1,), hot)
+    backup(tree, hot_blocks)
+    insert_v8(tree, range(2, 7), cold)
+    tree.v8.begin(1.0, {hot})
+    assert tree.device.free_uncached() == 0
+    assert tree.plan_v8(1, V8Protection()) is None
+
+    selected = ScheduleBatch(owner, False)
+    ledger = _V8Commitments(owner, [], [within_page, needs_page], [])
+    owner._v8_resident(selected, [within_page, needs_page], ledger, PrefillBatch(), prefill=False)
+    assert selected.tokens == {"within-page": 1, "needs-page": 1}
+    assert hot_blocks[0].block_id not in tree.device.by_id
+
+
+def test_r63b_hybrid_offer_tracks_prefix_without_the_dense_check():
+    owner = make_owner(MoriSyncSchedulerBridge, 16, version="v9")
+    owner.dense_kv = False
+    tree = owner.tree_cache
+    waiter = _request("waiter", (1,), 17)
+    ledger = _V8Commitments(owner, [], [], [])
+    offer, _ = owner._v8_offer(waiter, ledger, 64)
+    assert not offer.protection.match[0] and tree.v8.wait_next_hashes == {key(1)}
+
+    blocks = insert_v8(tree, (1,), pin=True)
+    offer, _ = owner._v8_offer(waiter, ledger, 64)
+    assert offer.protection.match[0] == blocks
+
+
+def test_r63b_zero_loss_tier_zero_reclaim_admits_zero_gain_waiter(cpu_worker):
+    owner = make_owner(MoriSyncSchedulerBridge, 64, version="v9")
+    tree, policy = owner.tree_cache, owner.tree_cache.v8.v9
+    short = _request("short", (), 17, max_tokens=2)
+    long = _request("long", (), 17, max_tokens=64)
+    for request in (short, long):
+        add_request(owner, request)
+    assert owner.schedule().num_scheduled_tokens == {"short": 17, "long": 17}
+    for request in (short, long):
+        request.append_output_token_ids(1)
+    released = add_acting_program(tree, "released", since=0.0, hold_s=0)
+    blocks = insert_v8(tree, range(1, 61), released)
+    tree.placement.release(released)
+    tree.v8.retire(released)
+    assert tree.device.free_uncached() == 0
+    assert policy.tier_costs(tree.v8.by_node[tree.device.by_id[blocks[-1].block_id]])[0] == 0
+    assert policy.quote(3) == 0
+    waiter = _request("waiter", (), 33, max_tokens=8)
+    add_request(owner, waiter)
+    assert owner.schedule().num_scheduled_tokens == {"waiter": 33}
+    assert policy.total_winner_plans == 1 and policy.rejected == policy.pos == 0
+    assert tree.v8.released_ready == 57
+
+
 def test_r6_only_the_highest_rate_winner_is_planned_and_staged(cpu_worker, monkeypatch):
     owner = make_owner(MoriSyncSchedulerBridge, 512, budget=8192, version="v9")
     tree = owner.tree_cache
@@ -1432,7 +1535,8 @@ def test_r63_restore_preserves_active_hold_and_invalidates_prices():
     spell = index.spells[ref]
     tree.collect_restored_host("returning", [1], [1], set(), {})
     assert policy.state.restored[ref] == 2.0
-    assert not policy.prices and policy.price_order_key is None
+    assert not policy.prices and not index.price_changes
+    assert policy.price_epoch is policy.price_order_key is policy.no_admit is None
     assert index.spells[ref] == spell and index.totals == [2, 2]
     index.begin(3.0, {ref})
     assert index.totals == [0, 2]
@@ -1471,6 +1575,7 @@ def test_r63_quote_reuses_price_order_and_reads_live_supply(monkeypatch):
     index.buckets = dict(enumerate((expensive, middle, cheap)))
     write = policy.physical.transfer(1, tree.page_size, "d2h")
     assert policy.quote(3) == pytest.approx(0.4 + write)
+    assert policy.host_order is None
     order = policy.backed_order
     elapsed = policy.quote_elapsed
     index.revision += 1
@@ -1494,6 +1599,31 @@ def test_r63_quote_reuses_price_order_and_reads_live_supply(monkeypatch):
     index.price_changes.update(dict.fromkeys((new, expensive)))
     assert policy.quote(1) == pytest.approx(0.05)
     assert requested_prices == [new]
+
+
+def test_r63_quote_picks_up_device_ready_bucket_from_host_only():
+    tree = make_owner(MoriSyncSchedulerBridge, 16, version="v9").tree_cache
+    index, policy = tree.v8, tree.v8.v9
+    returning = add_acting_program(tree, "returning", since=0.0, hold_s=0)
+    resident = add_acting_program(tree, "resident", since=0.0, hold_s=0)
+    host_sources = insert_v8(tree, (1, 2), returning)
+    backup(tree, host_sources)
+    tree.device.pool.evict_blocks({block.block_id for block in host_sources})
+    bucket = index.by_node[tree.pages[key(1)]]
+    (backed,) = insert_v8(tree, (3,), resident)
+    backup(tree, [backed])
+
+    assert bucket.ready == 0 and bucket.host_only == 2
+    assert bucket in index.reclaimable
+    assert policy.quote(2) == float("inf")
+    assert len(policy.backed_order) == 2
+
+    insert_v8(tree, (1,), returning)
+    assert bucket.ready == bucket.host_only == 1
+    assert bucket in index.reclaimable and bucket in policy.prices
+    resident_bucket = index.by_node[tree.device.by_id[backed.block_id]]
+    expected = policy.tier_costs(bucket)[2] + policy.tier_costs(resident_bucket)[2]
+    assert policy.quote(2) == pytest.approx(expected)
 
 
 def test_r63_released_supply_is_quoted_without_sorting():
@@ -1551,6 +1681,9 @@ def test_r63_economic_hold_and_right_censored_price():
     pages = prog.last_tokens // tree.page_size
     assert state.physical is model and state.page_size == 32 and model.width == 2
     assert state.hold_time(prog, 1) == pytest.approx(0.5 * model.transfer(pages * 2, 32, "h2d") * 7.5)
+    model.width = 1
+    assert state.hold_time(prog, 1) == pytest.approx(0.5 * model.transfer(pages * 2, 32, "h2d") * 7.5)
+    model.width = 2
     assert state.hold_time(prog, 2) > state.hold_time(prog, 1)
     previous = state.hold_time(prog, 1)
     model.observe_step(0.014, 0, 6, 0.0)
@@ -1558,7 +1691,8 @@ def test_r63_economic_hold_and_right_censored_price():
     assert model.hold_seconds(1, 32, 0) == 0.25 and model.hold_seconds(1_000_000, 32, 1) == 6.0
 
     index.now = 7.0
-    bucket = _OwnerBucket(frozenset({ref}))
+    (block,) = insert_v8(tree, (1,), ref)
+    bucket = index.by_node[tree.device.by_id[block.block_id]]
     tier, density, cb, ch, cold = policy.tier_costs(bucket)
     assert tier == 2 and cold == float("inf")
     assert density == pytest.approx(prog.maturity * prog.hazard.rate(6, live_exposure_s=6))
@@ -1645,7 +1779,7 @@ def test_r61_drain_allows_safe_backfill_and_prioritizes_large_tail(cpu_worker):
     oversized = _request("oversized-backfill", (), 24_000, max_tokens=64)
     for request in (tail, young, oversized):
         add_request(owner, request)
-    age_waiter(owner, tail, 21)
+    age_waiter(owner, tail, int(owner.tree_cache.v8.config.swap_wait_s) + 1)
     assert set(owner.schedule().num_scheduled_tokens) == {"young"}
     assert owner.tree_cache.v8.drain.blockers == {"blocker"}
     assert "oversized-backfill" not in owner.schedule().num_scheduled_tokens

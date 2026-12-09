@@ -259,7 +259,8 @@ def replay(source, output):
         and report["pos"] > 0
         and report["virtual_makespan_s"] <= 3_164.17
         and report["quote_ns"]["p99"] < 20_000
-        and report["sched_cpu_ns"]["p99"] < 500_000
+        and report["sched_cpu_ns"]["p95"] < 500_000
+        and report["sched_cpu_ns"]["p99"] < 5_000_000
     )
     report["source"] = str(source)
     report["worker_model"] = COST

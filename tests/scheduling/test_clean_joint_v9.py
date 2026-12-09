@@ -9,6 +9,7 @@ from agentinfer.scheduling.clean_joint import CleanJointConfig
 from agentinfer.scheduling.clean_joint.v8 import CleanJointV8Program
 from agentinfer.scheduling.clean_joint.v9 import (
     CleanJointV9State,
+    Latency,
     PhysicalSeconds,
     batching_gain,
     build_v9_strategy,
@@ -17,6 +18,19 @@ from agentinfer.scheduling.domain import ProgramRef
 from tests.helpers.marks import test_marks
 
 pytestmark = test_marks(hardware="cpu")
+
+
+def test_r63b_v9_config_defaults():
+    config = CleanJointConfig(version="v9")
+    assert (config.large_fraction, config.direct_fit_wait_s, config.swap_wait_s) == (0.0, 65.0, 80.0)
+
+
+def test_r63b_latency_summary_includes_p95():
+    latency = Latency()
+    assert latency.summary() == {"count": 0, "max": 0, "p50": 0, "p95": 0, "p99": 0}
+    for sample in [16] * 50 + [64] * 45 + [256] * 5:
+        latency.observe(sample)
+    assert latency.summary() == {"count": 100, "max": 256, "p50": 17, "p95": 67, "p99": 256}
 
 
 def test_r6_continuous_batching_exact_step_counts():

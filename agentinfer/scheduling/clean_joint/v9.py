@@ -57,7 +57,7 @@ class PhysicalSeconds:
 
     def hold_seconds(self, pages: int, page_size: int, p_cont: float) -> float:
         rt_dma = self.transfer(pages, page_size, "d2h") + self.transfer(pages, page_size, "h2d")
-        b = max(1.0, self.width)
+        b = max(2.0, self.width)
         gain_rate = self.t0 / (b * (b + 1.0) * (self.t0 + b * self.cb))
         return min(6.0, max(0.25, p_cont * rt_dma / max(0.05, gain_rate)))
 
@@ -102,7 +102,7 @@ class Latency:
         counts = list(accumulate(self.buckets[b] for b in buckets))
         total = counts[-1] if counts else 0
         values = {"count": total, "max": self.maximum}
-        for name, rank in (("p50", total * 0.5), ("p99", total * 0.99)):
+        for name, rank in (("p50", total * 0.5), ("p95", total * 0.95), ("p99", total * 0.99)):
             upper = 2 ** ((buckets[bisect_left(counts, rank)] + 1) / 16) if total else 0
             values[name] = min(self.maximum, round(upper))
         return values
