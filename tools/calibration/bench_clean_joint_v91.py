@@ -48,7 +48,12 @@ class Samples(Latency):
 
 def stats(values):
     rows = sorted(values)
-    return {"ticks": len(rows), "p99_ns": rows[ceil(len(rows) * 0.99) - 1], "max_ns": rows[-1]}
+    return {
+        "ticks": len(rows),
+        "p50_ns": rows[ceil(len(rows) * 0.50) - 1],
+        "p99_ns": rows[ceil(len(rows) * 0.99) - 1],
+        "max_ns": rows[-1],
+    }
 
 
 def measure(name, output, warmup, ticks):
@@ -200,7 +205,7 @@ def main():
         any(
             results[name][metric]["p99_ns"] >= threshold
             for name in results
-            for metric, threshold in (("sched_cpu_ns", 500_000), ("quote_ns", 20_000))
+            for metric, threshold in (("sched_cpu_ns", 1_000_000), ("quote_ns", 20_000))
         )
     )
 

@@ -4,6 +4,7 @@
 """Replay the frozen SWE dependency graph against the native CPU scheduler."""
 
 import argparse
+import gc
 import heapq
 import json
 from collections import Counter, defaultdict, deque
@@ -13,12 +14,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.request import RequestStatus
 
 from agentinfer.agentcache.mori import admission, bridge, schedule_batch, scheduler
 from agentinfer.agentcache.mori.bridge import MoriSyncSchedulerBridge
 from agentinfer.agentcache.mori.schedule_batch import ScheduleBatch
+from agentinfer.scheduling import program_registry, runtime
 from agentinfer.scheduling.clean_joint.core import quadratic_prefill_cost
 from tests.agentcache.mori.helpers import _request
 from tests.agentcache.mori.test_clean_joint_v8_engine import (
@@ -76,6 +79,20 @@ def replay(source, output):
         counts["d2h_pages"] += len(gpu_ids)
 
     connector.inline_eviction_writeback = charge_store
+    strategy = owner.program_admission.runtime.strategy
+    on_arrival = strategy.on_request_arrived
+    max_return_age = 0.0
+
+    def check_arrival(factors, event):
+        nonlocal max_return_age
+        assert event.occurred_at_monotonic_s == clock
+        program = factors.for_program(event.program)
+        if program is not None and program.acting_since is not None:
+            age = event.occurred_at_monotonic_s - program.acting_since
+            assert 0 <= age < 10_000, (event.program, age)
+            counts["observed_return_ages"] += 1
+            max_return_age = max(max_return_age, age)
+        on_arrival(factors, event)
 
     def ack_loads():
         for rid, load in tuple(connector._reqs_to_load.items()):
@@ -156,10 +173,16 @@ def replay(source, output):
         open_task(pending_tasks.popleft())
     output.mkdir(parents=True, exist_ok=False)
     with ExitStack() as stack, (output / "requests.jsonl").open("w", buffering=1) as log:
+        virtual_time = SimpleNamespace(monotonic=lambda: clock)
         for module in (bridge, scheduler, schedule_batch):
-            stack.enter_context(patch.object(module, "monotonic", lambda: clock))
-        stack.enter_context(patch.object(admission, "time", SimpleNamespace(monotonic=lambda: clock)))
+            stack.enter_context(patch.object(module, "monotonic", virtual_time.monotonic))
+        for module in (admission, program_registry, runtime):
+            stack.enter_context(patch.object(module, "time", virtual_time))
+        stack.enter_context(patch.object(strategy, "on_request_arrived", check_arrival))
         stack.enter_context(patch.object(ScheduleBatch, "finish", cpu_forward))
+        gc.collect()
+        freeze_gc_heap()
+        stack.callback(gc.unfreeze)
         while futures or active:
             if not active:
                 clock = max(clock, futures[0][0])
@@ -202,13 +225,18 @@ def replay(source, output):
                 counts["progress"] += 1
                 print(json.dumps(dict(counts)), flush=True)
     report = dict(counts, virtual_makespan_s=clock - 100, **policy.report(PAGE_BYTES))
+    report["max_return_age_s"] = max_return_age
+    report["survival_scale_s"] = policy.state.survival.scale
     report["decode_batch_size"] = counts["decode_sequences"] / counts["decode_steps"]
     report["passed"] = (
         counts["completed"] == 2435
         and not counts["preemptions"]
         and not report["future_oracle_reads"]
+        and report["loser_plans"] == 0
+        and report["winner_plans"] <= 1
         and report["decode_batch_size"] > 1.5
         and report["pos"] > 0
+        and report["virtual_makespan_s"] <= 3078.0
         and report["quote_ns"]["p99"] < 20_000
         and report["sched_cpu_ns"]["p99"] < 500_000
     )

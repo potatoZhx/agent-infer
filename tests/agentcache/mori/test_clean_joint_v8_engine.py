@@ -31,7 +31,7 @@ from agentinfer.agentcache.mori.admission import (
 )
 from agentinfer.agentcache.mori.block_pool import MoriBlockPool
 from agentinfer.agentcache.mori.bridge import MoriAsyncSchedulerBridge, MoriSyncSchedulerBridge
-from agentinfer.agentcache.mori.hiradix import HiRadix, V8Protection
+from agentinfer.agentcache.mori.hiradix import HiRadix, V8Protection, _OwnerBucket
 from agentinfer.agentcache.mori.ipc import ATTEMPT_ARG, CHILD_COUNT_ARG, CONTEXT_CHARS_ARG, PREFIX_ARG, PROGRAM_ARG
 from agentinfer.agentcache.mori.kv_cache_manager import MoriKVCacheManager
 from agentinfer.agentcache.mori.policy_trace import TRACE_ENV, PolicyTrace
@@ -1406,3 +1406,47 @@ def test_r6_native_plan_spends_host_victims_only_once():
     assert len(plan.host_victims) == 2 and set(plan.host_victims) == {copy.block_id for copy in copies}
     assert tree.stage_v8(2, context, plan=plan) == ()
     assert tree.host.free_uncached() == 0 and len(tree.host.by_id) == 2
+
+
+def test_r6_native_quote_ignores_reclaimable_insertion_order(monkeypatch):
+    tree = make_owner(MoriSyncSchedulerBridge, 16, version="v9", host_pages=0).tree_cache
+    index, policy = tree.v8, tree.v8.v9
+    expensive, cheap = (_OwnerBucket(frozenset(), dev_backed=2) for _ in range(2))
+    middle = _OwnerBucket(frozenset(), dev_unbacked=1)
+    costs = {expensive: (0.7, 1, 0), cheap: (0.1, 1, 0), middle: (0.2, 0.4, 0)}
+    monkeypatch.setattr(policy, "tier_costs", costs.__getitem__)
+    for order in ((expensive, middle, cheap), (cheap, middle, expensive), (middle, expensive, cheap)):
+        index.reclaimable = dict.fromkeys(order)
+        index.revision += 1
+        assert policy.quote(3, 1, 0) == pytest.approx((0.6, 0.1))
+
+
+@pytest.mark.parametrize("boundary", ["host", "shared", "held", "pinned"])
+def test_r6_store_walk_matches_heap_plan_at_parent_boundary(boundary):
+    tree = make_owner(MoriSyncSchedulerBridge, 24, version="v9", host_pages=2 if boundary == "host" else 3).tree_cache
+    controller = install_cpu_writeback(tree)
+    controller.inline_eviction_writeback = lambda *_: None
+    policy = tree.v8.v9
+    policy.physical.page_bytes = 16
+    ref = add_acting_program(tree, "holder", since=0.0, hold_s=0)
+    policy.state.prefixes[ref] = (b"prefix",) * 500
+    stem, parent, leaf = insert_v8(tree, (1, 2, 3), ref)
+    held = frozenset({stem.block_id}) if boundary == "held" else frozenset()
+    context = V8Protection(device=held, protect_hot=False)
+    if boundary == "shared":
+        tree.device.by_id[stem.block_id].shared = True
+        insert_v8(tree, (4,), ref, parent=1, pin=True)
+    elif boundary == "pinned":
+        tree.device.pool.touch([stem])
+
+    fast = tree.plan_v8(2, context)
+    # Padding disables the direct walk. Each boundary makes the extra slot unavailable.
+    slow = tree.plan_v8(2, context, extra_batch=1)
+    assert fast == slow
+    assert fast.stores == [leaf.block_id, parent.block_id]
+    assert tree.v9_reachable(fast, context)
+    assert tree.plan_v8(3, context) is None
+    assert tree.stage_v8(2, context, plan=fast) == ()
+    assert tree.host.free_uncached() == (0 if boundary == "host" else 1)
+    assert stem.block_id in tree.device.by_id
+    assert all(block.block_id not in tree.device.by_id for block in (parent, leaf))

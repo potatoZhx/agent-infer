@@ -9,6 +9,7 @@ from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field, replace
 from heapq import heapify, heappop, heappush
 from itertools import chain, count, islice
+from operator import length_hint
 from time import perf_counter_ns, thread_time_ns
 from typing import TYPE_CHECKING
 
@@ -945,7 +946,9 @@ class HiRadix:
                         heappush(heap, candidate)
                         break
                 continue
-            if host_revision != len(host_removed):
+            if host_revision != len(host_removed) and (
+                backed is not None or not index.paths.get(page, (False, False))[0]
+            ):
                 candidate = entry(page, competing=True)
                 if candidate is None:
                     if page in streams:
@@ -958,18 +961,26 @@ class HiRadix:
                     continue
             if page in streams:
                 key, sequence, stream = streams.pop(page)
-                heappush(heap, (key, None, sequence, stream, None, None))
+                if length_hint(stream):
+                    heappush(heap, (key, None, sequence, stream, None, None))
             if policy is not None and len(ids) == len(page.device) == 1 and shortage > 0 and not extra_batch:
                 cb, cold, _ = policy.tier_costs(owner)
-                direct_cold = backed is None and (controller is None or cold < write_cost + cb) and cold_safe(page)
-                if backed is not None or direct_cold:
+                store_cost = write_cost + cb
+                direct_cold = backed is None and (controller is None or cold < store_cost) and cold_safe(page)
+                direct_store = backed is None and controller is not None and host_free and store_cost <= cold
+                if backed is not None or direct_cold or direct_store:
                     slot = ids[0]
                     while True:
-                        plan.discard.append(slot)
-                        if direct_cold:
-                            plan.cold.add(slot)
+                        if direct_store:
+                            plan.stores.append(slot)
+                            pending_backing.add(page)
+                            host_free -= 1
                         else:
-                            host_held.add(backed)
+                            plan.discard.append(slot)
+                            if direct_cold:
+                                plan.cold.add(slot)
+                            else:
+                                host_held.add(backed)
                         shortage -= 1
                         parent = page.parent
                         if (
@@ -977,10 +988,14 @@ class HiRadix:
                             or parent.device_children != 1
                             or len(parent.device) != 1
                             or index.by_node.get(parent) is not owner
+                            or direct_store
+                            and (not host_free or parent.shared or parent.host)
                         ):
                             break
                         slot = next(iter(parent.device))
                         if slot in device_held or not device_idle_cached(slot):
+                            break
+                        if direct_store and heap and (*priority[:3], parent.accessed, parent.key) >= heap[0][0]:
                             break
                         parent_copy = backing(parent, [slot]) if backed is not None else None
                         if direct_cold and not cold_safe(parent) or backed is not None and parent_copy is None:
@@ -1038,14 +1053,14 @@ class HiRadix:
                             else None
                         )
                         discard_cold = False
-                        if policy is not None and cold_safe(page):
+                        if policy is not None:
                             cb, c_cold, _ = policy.tier_costs(owner)
                             c_store = float("inf")
                             if controller and (host_free or victim is not None):
                                 c_store = write_cost + cb
                                 if victim is not None:
                                     c_store += victim[0][3]
-                            if c_cold < c_store:
+                            if c_cold < c_store and cold_safe(page):
                                 if victim is not None:
                                     queue_host(victim[1], priority=victim[0])
                                 plan.cold.update(ids)

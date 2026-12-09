@@ -1,16 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AgentInfer project
 
+from types import SimpleNamespace
+
 import pytest
 
 from agentinfer.agentcache.mori.clean_joint_v9 import quote_curve
+from agentinfer.scheduling.clean_joint import CleanJointConfig
+from agentinfer.scheduling.clean_joint.v8 import CleanJointV8Program
 from agentinfer.scheduling.clean_joint.v9 import (
     CleanJointV9State,
     PhysicalSeconds,
     batching_gain,
+    build_v9_strategy,
     deficits,
     small_cover,
 )
+from agentinfer.scheduling.domain import ProgramRef
 from tests.helpers.marks import test_marks
 
 pytestmark = test_marks(hardware="cpu")
@@ -35,6 +41,33 @@ def test_r6_quote_consumes_free_and_distinct_host_slots_once():
     assert delayed == pytest.approx(2.2)
     protected = quote_curve(rows, 0, 0.1, 2)
     assert (protected(2), protected(1)) == pytest.approx((5.1, 0.1))
+
+
+def test_r6_quote_curve_orders_all_three_supplies_by_cost():
+    rows = [(1, 0, 0, 0.6, 3, 0), (2, 2, 1, 0.1, 1, 0.25), (0, 2, 2, 0.2, 2, 0.05), (0, 0, 1, 0, 0, 0.75)]
+    for order in (rows, rows[::-1], rows[2:] + rows[:2]):
+        loss = quote_curve(order, host_free=1, write=0.1, protected_host=1)
+        assert [loss(n) for n in range(1, 8)] == pytest.approx([0.1, 0.2, 0.4, 0.65, 1.2, 1.8, 2.85])
+        assert loss(8) == float("inf")
+
+
+def test_r6_return_survival_limits_heavy_tail_updates():
+    components = build_v9_strategy(CleanJointConfig(version="v9"))
+    strategy, factors = components.strategy, components.initial_factors
+    ref = ProgramRef("returner", 0)
+    program = CleanJointV8Program(acting_since=2.0)
+    factors.set_program_factors(ref, program)
+    survival = factors.global_factors.survival
+    previous = survival.within(1.0, 5.0)
+    event = SimpleNamespace(program=ref, occurred_at_monotonic_s=830.0, field=lambda _: "child")
+    strategy.on_request_arrived(factors, event)
+    assert survival.scale == pytest.approx(3.5 * (120 / 3.5) ** 0.1)
+    assert survival.within(1.0, 5.0) > previous * 0.8
+    assert survival.within(2.0, 5.0) > 0.4
+    for _ in range(100):
+        program.acting_since = 2.0
+        strategy.on_request_arrived(factors, event)
+    assert survival.scale == 60.0
 
 
 def test_r6_step_calibration_recovers_both_scalars_and_timed_dma():

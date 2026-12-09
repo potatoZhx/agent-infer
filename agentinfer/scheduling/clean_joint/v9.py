@@ -157,8 +157,9 @@ class CleanJointV9Strategy(CleanJointV8Strategy):
         state = factors.global_factors
         program = factors.for_program(event.program)
         if program is not None and program.acting_since is not None:
-            age = max(0.25, event.occurred_at_monotonic_s - program.acting_since)
-            state.survival.scale = ema(state.survival.scale, age)
+            age = min(120.0, max(0.25, event.occurred_at_monotonic_s - program.acting_since))
+            scale = state.survival.scale
+            state.survival.scale = min(60.0, max(0.5, scale * (age / scale) ** 0.1))
             state.survival.returned = ema(state.survival.returned, 1.0)
         super().on_request_arrived(factors, event)
 
