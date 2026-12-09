@@ -179,7 +179,7 @@ class Cell:
             row["preemptions"] = policy.get("stats", {}).get("preempted_requests", 0)
             row["future_oracle_reads"] = v9.get("future_oracle_reads", policy.get("future_oracle_reads"))
             row["sched_cpu_ns"] = v9.get("sched_cpu_ns")
-            row["native_quote_ns"] = v9.get("native_quote_ns")
+            row["native_quote_ns"] = v9.get("quote_ns", v9.get("native_quote_ns"))
             row["budget_stops"] = v9.get("anytime_budget_stops")
         except (OSError, ValueError) as exc:
             row["policy_error"] = str(exc)

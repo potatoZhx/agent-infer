@@ -7,15 +7,19 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import json
 from itertools import count
 from math import ceil
 from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
+from unittest.mock import patch
 
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.v1.request import RequestStatus
 
+from agentinfer.agentcache.mori import clean_joint_v9
 from agentinfer.agentcache.mori.bridge import MoriSyncSchedulerBridge
 from agentinfer.agentcache.mori.schedule_batch import ScheduleBatch
 from agentinfer.scheduling.clean_joint.v9 import Latency
@@ -61,24 +65,28 @@ def measure(name, output, warmup, ticks):
     # Drive the real Stage A scheduler and allocator. The Stage B projection
     # sees disjoint group tables drawn from the same pinned pool slots.
     table = owner.kv_cache_manager.coordinator.single_type_managers[0].req_to_blocks
-    calendar = policy._calendar
-    calendar_calls = 0
+    release = clean_joint_v9.finite_release
+    release_calls = 0
+    projected = {}
 
-    def calendar_with_groups(ledger, *args, **kwargs):
-        nonlocal calendar_calls
-        calendar_calls += 1
-        managers = [
-            SimpleNamespace(req_to_blocks={rid: table[rid][group::groups] for rid in ledger.requests})
-            for group in range(groups)
-        ]
+    def release_with_groups(tree, ledger, *args, **kwargs):
+        nonlocal release_calls
+        release_calls += 1
+        rid = args[0].request_id
+        if rid not in projected or projected[rid][0] != len(table[rid]):
+            managers = [
+                SimpleNamespace(block_size=tree.page_size * groups, req_to_blocks={rid: table[rid][group::groups]})
+                for group in range(groups)
+            ]
+            projected[rid] = len(table[rid]), managers
+        _, managers = projected[rid]
         geometry = SimpleNamespace(
             requests=ledger.requests,
             outstanding=ledger.outstanding,
             manager=SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=managers)),
         )
-        return calendar(geometry, *args, **kwargs)
+        return release(tree, geometry, *args, **kwargs)
 
-    policy._calendar = calendar_with_groups
     owners = [add_acting_program(tree, f"cached-{i}", since=monotonic() - 1 - i / 16, hold_s=0) for i in range(24)]
     resident = _request("resident", (), 48 * groups * owner.block_size, max_tokens=256)
     add_request(owner, resident, "resident", program="resident")
@@ -103,7 +111,6 @@ def measure(name, output, warmup, ticks):
             insert_v8(tree, [next(keys) for _ in range(room)], owners[next(keys) % len(owners)])
 
     def tick(index):
-        policy.miss = None
         requested_pressure = index % 5 != 0
         for candidate in range(6):
             pages = (98 + (index + candidate * 3) % 26) if requested_pressure else (2 + candidate * 2)
@@ -127,13 +134,15 @@ def measure(name, output, warmup, ticks):
         restore_cache()
         return requested_pressure, policy.pressured, len(scheduled) - 1
 
-    for index in range(warmup):
-        tick(index)
-    policy.sched_cpu_ns = cpu = Samples()
-    policy.native_quote_ns = quotes = Samples()
-    policy.inline_dma_ns = dma = Samples()
-    start_calendar, start_budget = calendar_calls, policy.budget_stops
-    signals = [tick(index + warmup) for index in range(ticks)]
+    freeze_gc_heap()
+    with patch.object(clean_joint_v9, "finite_release", release_with_groups):
+        for index in range(warmup):
+            tick(index)
+        policy.sched_cpu_ns = cpu = Samples()
+        policy.native_quote_ns = quotes = Samples()
+        policy.inline_dma_ns = dma = Samples()
+        start_release = release_calls
+        signals = [tick(index + warmup) for index in range(ticks)]
     path = output / f"{name}-ticks.csv"
     with path.open("w", newline="") as stream:
         writer = csv.writer(stream)
@@ -144,7 +153,7 @@ def measure(name, output, warmup, ticks):
                 "pressured",
                 "admissions",
                 "sched_cpu_ns",
-                "native_quote_ns",
+                "quote_ns",
                 "inline_dma_ns",
             )
         )
@@ -152,7 +161,7 @@ def measure(name, output, warmup, ticks):
 
     assert len(cpu.raw) == len(quotes.raw) == ticks
     assert sum(pressured for _, pressured, _ in signals) >= ticks // 2
-    assert calendar_calls > start_calendar
+    assert release_calls > start_release
     pressured = [i for i, flag in enumerate(signals) if flag[1]]
     return {
         "slots": capacity,
@@ -162,12 +171,11 @@ def measure(name, output, warmup, ticks):
         "warmup": warmup,
         "admissions": sum(row[2] for row in signals),
         "pressured_admissions": sum(signals[i][2] for i in pressured),
-        "calendar_calls": calendar_calls - start_calendar,
-        "budget_stops": policy.budget_stops - start_budget,
+        "release_calls": release_calls - start_release,
         "sched_cpu_ns": stats(cpu.raw),
-        "native_quote_ns": stats(quotes.raw),
+        "quote_ns": stats(quotes.raw),
         "pressured_sched_cpu_ns": stats(cpu.raw[i] for i in pressured),
-        "pressured_native_quote_ns": stats(quotes.raw[i] for i in pressured),
+        "pressured_quote_ns": stats(quotes.raw[i] for i in pressured),
         "inline_dma_ns": stats(dma.raw),
     }
 
@@ -182,14 +190,17 @@ def main():
     ScheduleBatch.finish = cpu_forward
     results = {}
     for name in GEOMETRIES:
-        results[name] = measure(name, args.output, args.warmup, args.ticks)
+        try:
+            results[name] = measure(name, args.output, args.warmup, args.ticks)
+        finally:
+            gc.unfreeze()
         print(json.dumps({name: results[name]}), flush=True)
     (args.output / "geometry-summary.json").write_text(json.dumps(results, indent=2) + "\n")
     return int(
         any(
-            results[name][metric]["p99_ns"] >= 1_000_000
+            results[name][metric]["p99_ns"] >= threshold
             for name in results
-            for metric in ("sched_cpu_ns", "native_quote_ns")
+            for metric, threshold in (("sched_cpu_ns", 500_000), ("quote_ns", 20_000))
         )
     )
 

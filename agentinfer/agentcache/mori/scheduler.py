@@ -712,6 +712,23 @@ class MoriScheduler(Scheduler):
         manager = ledger.manager
         if request.num_tokens + self.num_sampled_tokens_per_step > self.max_model_len:
             return None, "native_prompt_limit"
+        index = tree.v8
+        memoize = index.v9 is not None and bypass and not cold and match is None and not request.num_computed_tokens
+        if memoize:
+            revision = (
+                index.revision,
+                index.readiness,
+                index.factors.global_factors.revision,
+                bool(self.running),
+                bool(ledger.requests),
+                limit,
+            )
+            if revision != index.offer_revision:
+                index.offers.clear()
+                index.offer_revision = revision
+            key = request.request_id, request.num_tokens, request.max_tokens
+            if (offer := index.offers.get(key)) is not None:
+                return offer, None
         if match is None:
             match = tree.v8_match(request)
         device, host = match
@@ -753,6 +770,8 @@ class MoriScheduler(Scheduler):
         offer = _V8Offer(
             request, context, horizon, demand, issue, len(host), len(repins), scheduled, watermark, reserve, capped
         )
+        if memoize and not asynchronous:
+            index.offers[key] = offer
         return offer, None
 
     def _v8_fit(self, offer, resident, *, released=frozenset(), guaranteed_private=0, check_reclaim=True, expired=None):
@@ -796,11 +815,7 @@ class MoriScheduler(Scheduler):
         if shortage > free - unused:
             return "reclaim_unavailable", deficit, overlap
         if check_reclaim and shortage > 0:
-            plan = (
-                tree.plan_v8(shortage, context, released_pins=released)
-                if expired is None
-                else tree.v8.v9.plan(shortage, context, released_pins=released, expired=expired)
-            )
+            plan = tree.plan_v8(shortage, context, released_pins=released)
             if plan is None:
                 return "reclaim_unavailable", deficit, overlap
         return None, deficit, overlap
@@ -1338,9 +1353,7 @@ class MoriScheduler(Scheduler):
                         decode_reqs += 1
             output = selected.finish()
             if v9 is not None:
-                v9.scheduled_forward(
-                    output, prefill, decode_reqs, marginal, pool.num_gpu_blocks - 1 - pool.get_num_free_blocks()
-                )
+                v9.scheduled_forward(output, prefill, decode_reqs, marginal)
             return output, batch
         finally:
             index.protection = None
@@ -1540,7 +1553,7 @@ class MoriScheduler(Scheduler):
                 )
             elif prior.status in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED):
                 if index is not None and index.v9 is not None:
-                    index.v9.note_completion(ref, prior, monotonic())
+                    index.v9.note_completion(ref, prior)
                 if isinstance(ref, ProgramRef):
                     params = prior.sampling_params
                     attempt = (params.extra_args or {}).get(ATTEMPT_ARG) if params is not None else None
