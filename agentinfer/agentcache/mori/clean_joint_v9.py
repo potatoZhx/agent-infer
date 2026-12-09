@@ -3,7 +3,7 @@
 
 """CleanJoint R6 native admission, bucket quotes, and winner validation."""
 
-from heapq import heapify, heappop
+from bisect import bisect_left
 from itertools import chain
 from math import inf
 from operator import itemgetter
@@ -16,51 +16,45 @@ from agentinfer.scheduling.clean_joint.v9 import Latency, PhysicalSeconds, batch
 
 
 def quote_curve(rows, host_free, write):
-    """Assign Host slots by savings and index the resulting physical supply."""
-    fixed = [(cb, n) for n, _, _, cb, _, _ in rows if n]
-    choices = [(write + cb - cold, write + cb, cold, n) for _, n, _, cb, cold, _ in rows if n]
-    fixed.extend((cold, n) for loss, _, cold, n in choices if loss >= 0)
-    host = sorted((ch, n) for _, _, n, _, _, ch in rows if n)
-    unbacked = sorted(row for row in choices if row[0] < 0)
+    """Assign Host slots by savings, then index immediate and delayed loss by page count."""
+    fixed = [(now[0], tau[0], n) for n, _, _, now, tau in rows if n]
+    host = sorted((now[2], tau[2], n) for _, _, n, now, tau in rows if n)
+    choices = sorted((write + cb - cold, write + cb, cold, tau, n) for _, n, _, (cb, cold, _, _), tau in rows if n)
 
-    def supplies(protected):
-        yield from fixed
-        credits = iter(host)
-        available, ch = host_free, 0.0
-        for _, store, cold, remaining in unbacked:
+    def prefix(protected):
+        supply, credit = fixed.copy(), 0
+        available, ch, host_tau = host_free, 0.0, 0.0
+        for _, store, cold, tau, remaining in choices:
             while remaining:
-                if not available and (credit := next(credits, None)) is not None:
-                    ch, pages = credit
-                    skipped = min(pages, protected)
-                    protected -= skipped
-                    available = pages - skipped
-                    continue
-                if not available or store + ch >= cold:
-                    yield cold, remaining
+                while not available and credit < len(host) and store <= cold:
+                    ch, host_tau, available = host[credit]
+                    credit += 1
+                    available, protected = available - protected, False
+                if not available or store + ch > cold:
+                    supply.append((cold, tau[1], remaining))
                     break
                 pages = min(remaining, available)
-                yield store + ch, pages
+                supply.append((store + ch, tau[0] + write * tau[3] + host_tau, pages))
                 available, remaining = available - pages, remaining - pages
+        ends, now, tau = [0], [(0.0, 0.0)], [(0.0, 0.0)]
+        for price, delayed, pages in sorted(supply):
+            ends.append(ends[-1] + pages)
+            now.append((now[-1][0] + price * pages, price))
+            tau.append((tau[-1][0] + delayed * pages, delayed))
+        return ends, now, tau
 
-    supply = sorted(supplies(0))
-    capacity = sum(n for _, n in supply)
+    base, alternate = prefix(False), None
 
-    def quote(dn, dd, protected=0):
-        if dn > capacity:
-            return inf, 0.0
-        available = iter(supply)
-        if protected and host and unbacked and host_free < capacity:
-            changed = list(supplies(protected))
-            heapify(changed)
-            available = (heappop(changed) for _ in range(len(changed)))
-        pages = now = later = 0
-        for rate, n in available:
-            now += rate * min(n, dn - pages)
-            later += rate * max(0, min(n, dd - pages))
-            pages += n
-            if pages >= dn:
-                break
-        return now, later
+    def quote(dn, dd, protected=False):
+        nonlocal alternate
+        if dn > base[0][-1]:
+            return inf
+        if protected and alternate is None:
+            alternate = prefix(True) if host and host_free < base[0][-1] else base
+        ends, now, tau = alternate if protected else base
+        dd = min(dn, dd)
+        n, d = bisect_left(ends, dn), bisect_left(ends, dd)
+        return now[n][0] - (ends[n] - dn) * now[n][1] - now[d][0] + tau[d][0] + (ends[d] - dd) * (now[d][1] - tau[d][1])
 
     return quote
 
@@ -101,7 +95,7 @@ class NativeV9:
             self.prices.clear()
             self.price_epoch = epoch
             gaps = (p.acting_since for _, p in self.index.factors.program_factors)
-            self.state.survival.refresh(sum(max(0.0, now - gap) for gap in gaps if gap is not None))
+            self.state.survival.refresh(sum(min(120.0, max(0.0, now - gap)) for gap in gaps if gap is not None))
 
     def finish_step(self):
         cpu = max(0, thread_time_ns() - self.step_started - self.inline_dma_cpu)
@@ -156,33 +150,43 @@ class NativeV9:
             "calibration": {key: getattr(self.physical, key) for key in ("t0", "cb", "s_pf", "bw_h2d", "bw_d2h")},
         }
 
-    def tier_costs(self, bucket):
-        if bucket in self.prices:
-            return self.prices[bucket]
+    def tier_costs(self, bucket, d_tau=None):
+        key = bucket if d_tau is None else (bucket, d_tau)
+        if key in self.prices:
+            return self.prices[key]
         state, p, model = self.state, self.tree.page_size, self.physical
-        hbm = active = depth = 0
+        hbm = active = depth = boost = 0
+        miss = float(d_tau is not None)
+        hbm_h, active_h = (self.h_hbm, self.h_as) if d_tau is None else (min(d_tau, self.h_hbm), min(d_tau, self.h_as))
         for ref in bucket.owners if bucket is not None else (None,):
             program = self.index.factors.for_program(ref)
             if ref is not None and (program is None or not self.tree.placement.has_program(ref)):
                 continue
             probability, prefix = state.p_cont(ref), len(state.prefixes.get(ref, ()))
             depth = max(depth, prefix)
-            recent = self.index.now - state.restored.get(ref, -inf) <= self.h_hbm
-            if program is not None and (program.acting_since is None or recent):
-                weight = 1.0 if prefix or recent else probability
-                hbm, active = hbm + weight, active + weight
+            acting = program is not None and program.acting_since is not None
+            age = max(0.0, self.index.now - program.acting_since) if acting else 0.0
+            if d_tau is None and program is not None and not acting:
+                hb = act = 1.0 if prefix else probability
             else:
-                age = 0 if program is None else max(0, self.index.now - program.acting_since)
-                hbm += probability * state.survival.within(age, self.h_hbm)
-                active += probability * state.survival.within(age, self.h_as)
+                returned = state.survival.within(age, hbm_h)
+                hb, act = probability * returned, probability * state.survival.within(age, active_h)
+                # A shared page pays one write when any of its owners returns.
+                miss *= 1 - returned
+            hbm, active = hbm + hb, active + act
+            if d_tau is None and program is not None and self.index.now - state.restored.get(ref, -inf) <= self.h_hbm:
+                boost += 1.0 - hb
         recompute = model.prefill((depth + 1) * p) - model.prefill(depth * p)
         load = model.transfer(1, p, "h2d")
-        cb = hbm * min(load, recompute)
-        result = self.prices[bucket] = cb, max(cb, active * recompute), active * max(0.0, recompute - load)
-        return result
+        hit = min(load, recompute)
+        cb = (hbm + boost) * hit
+        result = cb, max(hbm * hit, active * recompute), active * max(0.0, recompute - load), 1 - miss
+        if d_tau is not None:
+            result = tuple(map(min, result, self.tier_costs(bucket)))
+        return self.prices.setdefault(key, result)
 
     def retention(self, bucket, host, backed, ch_floor=0.0):
-        cb, cold, ch = self.tier_costs(bucket)
+        cb, cold, ch, _ = self.tier_costs(bucket)
         write = self.physical.transfer(1, self.tree.page_size, "d2h")
         return 0, ch if host else cb if backed else min(write + cb + ch_floor, cold)
 
@@ -190,28 +194,32 @@ class NativeV9:
         index = self.index
         return index.revision, index.readiness, self.state.revision, self.price_epoch, self.tree.host.free_uncached()
 
-    def quote(self, dn, dd, protected_host, snapshot=None):
+    def quote(self, dn, dd, protected_host, snapshot, first, d_tau):
         started = perf_counter_ns()
-        snapshot = snapshot or self.snapshot()
-        if snapshot != self.quote_revision:
-            rows = [(b.dev_backed, b.dev_unbacked, b.host_only, *self.tier_costs(b)) for b in self.index.reclaimable]
+        revision = snapshot, first, d_tau
+        if revision != self.quote_revision:
+            costs, buckets = self.tier_costs, self.index.reclaimable
+            rows = [(b.dev_backed, b.dev_unbacked, b.host_only, costs(b), costs(b, d_tau)) for b in buckets]
             write = self.physical.transfer(1, self.tree.page_size, "d2h") if self.tree.cache_controller else inf
-            self.curve, self.quote_revision = quote_curve(rows, snapshot[-1], write), snapshot
+            self.curve, self.quote_revision = quote_curve(rows, snapshot[-1], write), revision
         losses = self.curve(dn, dd, protected_host)
         self.quote_elapsed += perf_counter_ns() - started
         return losses
 
-    def exact_loss(self, plan, dd):
-        """Charge the part beyond the feasible delayed prefix of this plan."""
+    def exact_loss(self, plan, dd, d_tau):
         tree, costs, nodes = self.tree, self.tier_costs, self.index.by_node
         write = self.physical.transfer(1, tree.page_size, "d2h")
         stores = set(plan.stores)
-        dd = dd if dd <= len(plan.steps) else 0
+        dd = min(dd, len(plan.steps))
         host_start = plan.steps[dd - 1][1] if dd else 0
-        return sum(
-            (write if slot in stores else 0) + costs(nodes.get(tree.device.by_id[slot]))[slot in plan.cold]
-            for slot, _ in plan.steps[dd:]
-        ) + sum(costs(nodes.get(tree.host.by_id[slot]))[2] for slot in plan.host_victims[host_start:])
+        device_loss = 0.0
+        for i, (slot, _) in enumerate(plan.steps):
+            price = costs(nodes.get(tree.device.by_id[slot]), d_tau if i < dd else None)
+            device_loss += price[0] + write * price[3] if slot in stores else price[slot in plan.cold]
+        return device_loss + sum(
+            costs(nodes.get(tree.host.by_id[slot]), d_tau if i < host_start else None)[2]
+            for i, slot in enumerate(plan.host_victims)
+        )
 
     def remaining(self, request):
         return max(1, min(request.max_tokens, int(self.output_estimate)) - request.num_output_tokens)
@@ -227,6 +235,7 @@ class NativeV9:
         if forecasts:
             retiring = min(forecasts, key=forecasts.get)
             first, longest, released = forecasts[retiring], max(forecasts.values()), None
+            d_tau = first * (model.t0 + len(forecasts) * model.cb)
         unused, free = tree.device.free_uncached(), tree.device.pool.get_num_free_blocks()
         snapshot, witness, oldest = self.snapshot(), index.drain, None
         active_loras = {r.lora_request.lora_int_id for r in scheduler.running if r.lora_request}
@@ -235,8 +244,7 @@ class NativeV9:
         for request in chain(holding, waiting):
             rid = request.request_id
             held, age = rid in ledger.requests, self.state.queued.get(rid)
-            lora = request.lora_request
-            lora_blocked = lora_full and lora and lora.lora_int_id not in active_loras
+            lora_blocked = lora_full and (lora := request.lora_request) and lora.lora_int_id not in active_loras
             if not scheduler._v8_ready(request) or not held and lora_blocked:
                 continue
             local, host, blocked = tree.peek_prefix(request, cache=True)
@@ -292,24 +300,23 @@ class NativeV9:
             needed = max(0, offer.issue - offer.repins - unused)
             if not forecasts and needed and (tree.v8_transfers_pending() or scheduler.deferred_frees):
                 continue
-            loss, dd = 0.0, needed
+            key, dd = None, needed
             if forecasts and needed and not priority:
                 released = sum(finite_release(tree, ledger, retiring, first)) if released is None else released
                 dd = max(0, needed - released)
-                key = snapshot, offer.protection, needed, dd
+                key = snapshot, needed, dd, first, offer.repins, offer.host_pages
                 if (cert := self.rejections.get(rid)) and cert[0] == key and gain <= cert[1]:
                     self.certificate_hits += 1
                     continue
-                if dd != needed:
-                    path = offer.protection.match[1]
-                    protected = bool(tree.host.by_id[path[-1].block_id].host_only) if path else False
-                    now, later = self.quote(needed, dd, protected, snapshot)
-                    rank = (gain - (loss := now - later)) / service
+                path = offer.protection.match[1]
+                protected = bool(tree.host.by_id[path[-1].block_id].host_only) if path else False
+                rank = (gain - self.quote(needed, dd, protected, snapshot, first, d_tau)) / service
             if rank > (best[0] if best else 0.0):
-                best = rank, offer, held, needed, gain, loss, dd, priority
+                best = rank, offer, held, needed, gain, dd, key
         if best is None or snapshot != self.snapshot():
             return False
-        _, offer, held, needed, gain, loss, dd, priority = best
+        _, offer, held, needed, gain, dd, key = best
+        loss = 0.0
         if needed:
             self.pressured = True
             started = perf_counter_ns()
@@ -319,10 +326,10 @@ class NativeV9:
             self.plan_ns.observe(perf_counter_ns() - started)
             if snapshot != self.snapshot():
                 return False
-            if forecasts and not priority:
-                loss = inf if plan is None else self.exact_loss(plan, dd)
+            if key is not None:
+                loss = inf if plan is None else self.exact_loss(plan, dd, d_tau)
                 if loss >= gain:
-                    self.rejections[offer.request.request_id] = (snapshot, offer.protection, needed, dd), loss
+                    self.rejections[offer.request.request_id] = key, loss
                     self.rejected += 1
                     return False
             if plan is None or tree.stage_v8(needed, offer.protection, plan=plan) != ():

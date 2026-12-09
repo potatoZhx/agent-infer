@@ -28,15 +28,14 @@ class Survival:
     scale: float = 3.5
     returned: float = 0.85
     closed_exposure: float = 0.0
-    closed_returns: int = 0
+    closed_returns: float = 0.0
 
     def refresh(self, open_exposure):
-        exposure = self.closed_exposure + open_exposure
-        self.scale = min(60.0, max(1.0, exposure / max(1.0, self.closed_returns)))
+        self.scale = min(60.0, max(1.0, (self.closed_exposure + open_exposure) / max(1.0, self.closed_returns)))
 
     def close(self, age, returned):
-        self.closed_exposure += max(0.0, age)
-        self.closed_returns += returned
+        self.closed_exposure = 0.98 * self.closed_exposure + min(120.0, max(0.0, age))
+        self.closed_returns = 0.98 * self.closed_returns + int(returned)
         self.returned = ema(self.returned, float(returned))
 
     def within(self, age, horizon):
@@ -130,16 +129,10 @@ class CleanJointV9State(CleanJointV8State):
 
     def observe_prefix(self, ref, hashes):
         previous = self.prefixes.get(ref, ())
-        lo, hi = 0, min(len(previous), len(hashes))
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if previous[mid - 1] == hashes[mid - 1]:
-                lo = mid
-            else:
-                hi = mid - 1
+        shared = bisect_left(range(min(len(previous), len(hashes))), True, key=lambda i: previous[i] != hashes[i])
         if previous:
-            self.continuation[ref] = max(0.15, ema(self.p_cont(ref), lo / len(previous)))
-        return lo
+            self.continuation[ref] = max(0.15, ema(self.p_cont(ref), shared / len(previous)))
+        return shared
 
 
 class CleanJointV9Strategy(CleanJointV8Strategy):

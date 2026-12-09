@@ -1413,12 +1413,74 @@ def test_r6_native_quote_ignores_reclaimable_insertion_order(monkeypatch):
     index, policy = tree.v8, tree.v8.v9
     expensive, cheap = (_OwnerBucket(frozenset(), dev_backed=2) for _ in range(2))
     middle = _OwnerBucket(frozenset(), dev_unbacked=1)
-    costs = {expensive: (0.7, 1, 0), cheap: (0.1, 1, 0), middle: (0.2, 0.4, 0)}
-    monkeypatch.setattr(policy, "tier_costs", costs.__getitem__)
+    costs = {expensive: (0.7, 1, 0, 0.8), cheap: (0.1, 1, 0, 0.2), middle: (0.2, 0.4, 0, 0.3)}
+    monkeypatch.setattr(policy, "tier_costs", lambda bucket, tau=None: costs[bucket] if tau is None else (0.05,) * 4)
     for order in ((expensive, middle, cheap), (cheap, middle, expensive), (middle, expensive, cheap)):
         index.reclaimable = dict.fromkeys(order)
         index.revision += 1
-        assert policy.quote(3, 1, 0) == pytest.approx((0.6, 0.1))
+        assert policy.quote(3, 1, False, policy.snapshot(), 1, 0.1) == pytest.approx(0.55)
+
+
+@pytest.mark.parametrize("action", ["backed", "cold", "store"])
+def test_r62_bellman_quote_matches_physical_plan_with_full_delayed_prefix(action):
+    tree = make_owner(MoriSyncSchedulerBridge, 16, version="v9", host_pages=1).tree_cache
+    policy = tree.v8.v9
+    tree.v8.now = 20.0
+    owner = add_acting_program(tree, "hot", since=19.0, hold_s=0)
+    policy.state.prefixes[owner] = (b"prefix",) * 500
+    (device,) = insert_v8(tree, (1,), owner)
+    host_hit = host_now = 0.0
+    if action == "backed":
+        backup(tree, [device])
+    elif action == "store":
+        install_cpu_writeback(tree)
+        old = add_acting_program(tree, "old-host", since=3.0, hold_s=0)
+        (source,) = insert_v8(tree, (2,), old)
+        (copy,) = backup(tree, [source])
+        tree.device.pool.evict_blocks({source.block_id})
+        load = policy.physical.transfer(1, tree.page_size, "h2d")
+        host_hit = policy.state.p_cont(old) * (policy.physical.prefill(tree.page_size) - load)
+        host_now = policy.state.survival.within(17.0, policy.h_as) * host_hit
+    context = V8Protection(protect_hot=False, request=_request("waiter", (), 16))
+    plan = tree.plan_v8(1, context)
+    assert plan.stores == ([device.block_id] if action == "store" else [])
+    assert plan.cold == ({device.block_id} if action == "cold" else set())
+    assert plan.host_victims == ([copy.block_id] if action == "store" else [])
+
+    model, survival, p = policy.physical, policy.state.survival, tree.page_size
+    recompute = model.prefill(501 * p) - model.prefill(500 * p)
+    hit = policy.state.p_cont(owner) * (recompute if action == "cold" else min(model.transfer(1, p, "h2d"), recompute))
+    write = model.transfer(1, p, "d2h") if action == "store" else 0.0
+    horizon = policy.h_as if action == "cold" else policy.h_hbm
+    now = survival.within(1.0, horizon) * hit + write + host_now
+    for tau in (0.5, 25.0, 200.0):
+        discounted = survival.within(1.0, min(tau, horizon)) * (hit + write)
+        discounted += survival.within(17.0, min(tau, policy.h_as)) * host_hit
+        assert discounted > 0
+        for dd, expected in ((0, now), (1, discounted), (2, discounted)):
+            assert policy.quote(1, dd, False, policy.snapshot(), 1, tau) == pytest.approx(expected)
+            assert policy.exact_loss(plan, dd, tau) == pytest.approx(expected)
+
+
+def test_r62_open_exposure_cap_and_recent_boost_only_hbm():
+    tree = make_owner(MoriSyncSchedulerBridge, 16, version="v9").tree_cache
+    index, policy = tree.v8, tree.v8.v9
+    index.now = 1_000.0
+    old = add_acting_program(tree, "old", since=1.0, hold_s=0)
+    fresh = add_acting_program(tree, "fresh", since=999.0, hold_s=0)
+    add_acting_program(tree, "future-clock", since=1_001.0, hold_s=0)
+    policy.state.survival.closed_returns = 10.0
+    policy.start_step(0, index.now)
+    assert policy.state.survival.scale == pytest.approx((120.0 + 1.0) / 10.0)
+
+    old_bucket, fresh_bucket = (_OwnerBucket(frozenset({ref})) for ref in (old, fresh))
+    cb, cold, ch, _ = policy.tier_costs(old_bucket)
+    policy.state.restored[old] = index.now
+    policy.prices.clear()
+    boosted, new_cold, new_ch, _ = policy.tier_costs(old_bucket)
+    assert boosted > cb
+    assert (new_cold, new_ch) == (cold, ch)
+    assert new_cold < policy.tier_costs(fresh_bucket)[1]
 
 
 @pytest.mark.parametrize("boundary", ["host", "shared", "held", "pinned"])
@@ -1463,28 +1525,44 @@ def test_r61_certificate_skips_equal_gain_and_replans_for_larger_gain(cpu_worker
     resident.append_output_token_ids(1)
     insert_v8(tree, range(1, 511))
     add_request(owner, _request("waiter", (), 500, max_tokens=80))
-    gain, planned = 0.5, []
+    gain, first, planned, quoted = 0.5, 127, [], []
     native_plan = tree.plan_v8
+    remaining = policy.remaining
 
     def plan(shortage, context, **kwargs):
         planned.append(context.request.request_id)
         return native_plan(shortage, context, **kwargs)
 
+    def quote(needed, dd, protected, snapshot, steps, d_tau):
+        assert dd == needed > 0
+        assert d_tau == steps * (policy.physical.t0 + policy.physical.cb)
+        quoted.append(steps)
+        return 0.0
+
     monkeypatch.setattr(tree, "plan_v8", plan)
     monkeypatch.setattr(policy, "snapshot", lambda: (0, 0, 0, 0, 0))
-    monkeypatch.setattr(policy, "quote", lambda *args: (0.0, 0.0))
-    monkeypatch.setattr(policy, "exact_loss", lambda plan, dd: 0.5)
+    monkeypatch.setattr(policy, "quote", quote)
+    monkeypatch.setattr(policy, "exact_loss", lambda plan, dd, tau: 0.5)
+    monkeypatch.setattr(policy, "remaining", lambda request: first if request is resident else remaining(request))
+    monkeypatch.setattr(clean_joint_v9, "finite_release", lambda *args: (0, 0))
     monkeypatch.setattr(clean_joint_v9, "batching_gain", lambda *args: gain)
 
     assert owner.schedule().num_scheduled_tokens == {"resident": 1}
     assert planned == ["waiter"]
+    certificate, _ = policy.rejections["waiter"]
+    assert certificate[0] == policy.snapshot() and all(type(value) is int for value in certificate[1:])
+    assert certificate[3] == first
     resident.num_computed_tokens -= 1
     assert owner.schedule().num_scheduled_tokens == {"resident": 1}
     assert planned == ["waiter"] and policy.certificate_hits == 1
     resident.num_computed_tokens -= 1
+    first -= 1
+    assert owner.schedule().num_scheduled_tokens == {"resident": 1}
+    assert planned == ["waiter", "waiter"] and quoted == [127, 126]
+    resident.num_computed_tokens -= 1
     gain = 0.51
     assert set(owner.schedule().num_scheduled_tokens) == {"resident", "waiter"}
-    assert planned == ["waiter", "waiter"]
+    assert planned == ["waiter", "waiter", "waiter"]
 
 
 def test_r61_drain_allows_safe_backfill_and_prioritizes_large_tail(cpu_worker):
@@ -1549,3 +1627,31 @@ def test_r61_full_host_store_walk_matches_heap_plan():
     assert plan.stores == [leaf.block_id, parent.block_id]
     assert plan.host_victims == [copies[2].block_id, copies[1].block_id]
     assert tree.v9_reachable(plan, context) and tree.stage_v8(2, context, plan=plan) == ()
+
+
+def test_r62_unaffordable_host_peek_preserves_slot_and_checks_cold_parent_priority(monkeypatch):
+    tree = make_owner(MoriSyncSchedulerBridge, 80, version="v9", host_pages=2).tree_cache
+    install_cpu_writeback(tree)
+    cheap, expensive, first, competitor = [add_acting_program(tree, str(i), since=0, hold_s=0) for i in range(4)]
+    host_sources = insert_v8(tree, (1,), cheap) + insert_v8(tree, (2,), expensive)
+    protected, payable = backup(tree, host_sources)
+    tree.device.pool.evict_blocks({source.block_id for source in host_sources})
+    chain = insert_v8(tree, range(3, 67), first)
+    (other,) = insert_v8(tree, (67,), competitor)
+    tree.v8.v9.physical.page_bytes = 25_000_000_000
+    prices = {cheap: (0, 0, 0, 1), expensive: (0, 0, 100, 1), first: (0, 10, 0, 1), competitor: (1, 200, 0, 1)}
+    monkeypatch.setattr(tree.v8.v9, "tier_costs", lambda bucket: prices[next(iter(bucket.owners))])
+    idle = tree.device.pool.is_idle_cached_block
+    visited = set()
+
+    def check(block_id):
+        visited.add(block_id)
+        return idle(block_id)
+
+    monkeypatch.setattr(tree.device.pool, "is_idle_cached_block", check)
+    context = V8Protection(host=frozenset({protected.block_id}), protect_hot=False, request=_request("waiter", (), 16))
+    plan = tree.plan_v8(2, context)
+    assert plan.steps == [(chain[-1].block_id, 0), (other.block_id, 1)]
+    assert plan.cold == {chain[-1].block_id} and plan.stores == [other.block_id]
+    assert plan.host_victims == [payable.block_id] and tree.v9_reachable(plan, context)
+    assert visited.isdisjoint(block.block_id for block in chain[:-2])

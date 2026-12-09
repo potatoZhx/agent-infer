@@ -872,7 +872,7 @@ class HiRadix:
                 return priority, page, ids
             return None
 
-        def host_victim(*, cold_only):
+        def host_victim(*, cold_only, max_price=float("inf")):
             nonlocal host_heap
             if host_heap is None:
                 host_heap = []
@@ -887,14 +887,19 @@ class HiRadix:
                                 None, priority=(0, retention, 0, price, 0, -1, b""), stream=iter(bucket.host_leaves)
                             )
             while host_heap:
-                priority, _, page, stream = heappop(host_heap)
+                priority, _, page, stream = host_heap[0]
                 if page is None:
+                    heappop(host_heap)
                     if (leaf := next(stream, None)) is not None:
                         queue_host(leaf, stream=stream)
                     continue
+                victim = eligible_host(page, priority, cold_only)
+                if victim is not None and priority[3] > max_price:
+                    return None
+                heappop(host_heap)
                 if stream is not None:
                     queue_host(None, priority=(0, priority[1], 0, priority[3], 0, -1, b""), stream=stream)
-                if (victim := eligible_host(page, priority, cold_only)) is not None:
+                if victim is not None:
                     return victim
             return None
 
@@ -916,14 +921,13 @@ class HiRadix:
                     queue_host(parent, priority=priority)
             return len(ids), following
 
-        def refill_host_free(target, max_price):
+        def refill_host_free(target, max_price, following):
             """Assign slots to the already-eligible store walk in eviction order."""
             nonlocal host_free
-            following = None
             try:
                 for _ in range(target):
                     if not host_free:
-                        following = following or host_victim(cold_only=False)
+                        following = following or host_victim(cold_only=False, max_price=max_price)
                         if following is None or following[0][3] > max_price:
                             break
                         available, following = take_host(following, walk=True)
@@ -952,7 +956,7 @@ class HiRadix:
                         heap.append((priority, None, len(heap), iter(leaves), None, None))
         heapify(heap)
 
-        def promote(page):
+        def promote(page, cold_price=None):
             parent = page.parent
             if not parent.device:
                 return
@@ -961,6 +965,9 @@ class HiRadix:
                 if removed_children[parent] < parent.device_children:
                     return
             if (candidate := entry(parent, competing=bool(heap))) is not None:
+                if cold_price is not None:
+                    key = candidate[0]
+                    candidate = ((key[0], cold_price, *key[2:]), *candidate[1:])
                 heappush(heap, candidate)
 
         def cold_safe(page):
@@ -1005,11 +1012,16 @@ class HiRadix:
                 if length_hint(stream):
                     heappush(heap, (key, None, sequence, stream, None, None))
             if policy is not None and len(ids) == len(page.device) == 1 and shortage > 0 and not extra_batch:
-                cb, cold, _ = policy.tier_costs(owner)
+                cb, cold, _, _ = policy.tier_costs(owner)
                 store_cost = write_cost + cb
                 direct_cold = backed is None and (controller is None or cold < store_cost) and cold_safe(page)
                 released = index.released(page)
                 direct_store = backed is None and controller is not None and not released and store_cost <= cold
+                if direct_store:
+                    victim = None if host_free else host_victim(cold_only=False, max_price=cold - store_cost)
+                    if not host_free and victim is None:
+                        direct_store = False
+                        direct_cold = cold_safe(page)
                 if direct_store:
                     walk = [(page, ids[0])]
                     cursor = page
@@ -1030,20 +1042,21 @@ class HiRadix:
                             break
                         walk.append((parent, slot))
                         cursor = parent
-                    stored = False
-                    credits = list(refill_host_free(len(walk), cold - store_cost))
+                    credits = list(refill_host_free(len(walk), cold - store_cost, victim))
                     for (node, slot), host_end in zip(walk, credits, strict=False):
                         plan.stores.append(slot)
                         pending_backing.add(node)
                         if price_steps:
                             plan.steps.append((slot, host_end))
                         shortage -= 1
-                        page, stored = node, True
-                    if stored:
+                        page = node
+                    if credits:
                         if shortage:
                             promote(page)
                         continue
                 if (backed is not None or direct_cold) and not (released and not cold_safe(page)):
+                    cold_priority = priority[0], cold, True
+                    cold_parent_price = None
                     slot = ids[0]
                     while True:
                         plan.discard.append(slot)
@@ -1068,9 +1081,12 @@ class HiRadix:
                         parent_copy = backing(parent, [slot]) if backed is not None else None
                         if direct_cold and not cold_safe(parent) or backed is not None and parent_copy is None:
                             break
+                        if direct_cold and heap and (*cold_priority, parent.accessed, parent.key) >= heap[0][0]:
+                            cold_parent_price = cold
+                            break
                         page, backed = parent, parent_copy
                     if shortage:
-                        promote(page)
+                        promote(page, cold_parent_price)
                     continue
             retention = priority[0]
             # A forced batch follows its first victim toward the root, including
@@ -1129,7 +1145,7 @@ class HiRadix:
                         )
                         discard_cold = False
                         if policy is not None:
-                            cb, c_cold, _ = policy.tier_costs(owner)
+                            cb, c_cold, _, _ = policy.tier_costs(owner)
                             c_store = float("inf")
                             if controller and (host_free or victim is not None):
                                 c_store = write_cost + cb
