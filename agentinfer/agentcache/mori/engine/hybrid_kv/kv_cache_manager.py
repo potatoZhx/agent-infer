@@ -58,7 +58,9 @@ class HybridMoriKVCacheManager(KVCacheManager):
         gpu = self.block_pool
         if not isinstance(gpu, HybridMoriBlockPool):
             raise RuntimeError("HybridHiRadix requires HybridMoriBlockPool")
-        tree = HybridHiRadix.with_controller(gpu, page_size, vllm_config, kv_cache_config, connector.cpu_capacity_per_rank)
+        tree = HybridHiRadix.with_controller(
+            gpu, page_size, vllm_config, kv_cache_config, connector.cpu_capacity_per_rank
+        )
         self.hiradix = tree
         controller = tree.cache_controller
         assert controller is not None
@@ -147,7 +149,10 @@ class HybridMoriKVCacheManager(KVCacheManager):
                 plan = restore[1]
                 num_tokens = kwargs.get("num_tokens", args[1] if len(args) > 1 else plan.target_tokens)
                 apply_cap = bool(kwargs.get("apply_admission_cap"))
-                count = len(plan.missing_copies) + self._extra_blocks_above_restore(plan, num_tokens, apply_cap=apply_cap)
+                count = len(plan.missing_copies) + self._extra_blocks_above_restore(
+                    plan, num_tokens, apply_cap=apply_cap
+                )
+                count += sum(1 for block in plan.gpu_deps if not block.is_null and block.ref_cnt == 0)
                 hits = (list(plan.gpu_deps),)
             else:
                 count = original(*args, **kwargs)

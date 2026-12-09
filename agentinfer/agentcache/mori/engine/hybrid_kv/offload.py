@@ -16,7 +16,6 @@ from vllm.v1.simple_kv_offload.manager import (
     SimpleCPUOffloadScheduler,
     TransferMeta,
 )
-from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadMetadata
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -39,9 +38,7 @@ class HybridMoriHiCacheController(SimpleCPUOffloadScheduler):
         self.scheduler = None
         self._eviction_store_gpu_ids: set[int] = set()
         self._pending_restore: dict[str, tuple[HybridRestorePlan, tuple[KVCacheBlock, ...]]] = {}
-        self._active_restore_pairs: dict[
-            str, tuple[tuple[HybridRadixNode, int, KVCacheBlock, KVCacheBlock], ...]
-        ] = {}
+        self._active_restore_pairs: dict[str, tuple[tuple[HybridRadixNode, int, KVCacheBlock, KVCacheBlock], ...]] = {}
 
     def bind_tree(self, tree: HybridHiRadix) -> None:
         if self._tree is not None and self._tree is not tree:
@@ -215,9 +212,7 @@ class HybridMoriHiCacheController(SimpleCPUOffloadScheduler):
         self._pending_restore[request.request_id] = (plan, cpu_srcs)
         return plan.target_tokens - num_computed_tokens, True
 
-    def update_state_after_alloc(
-        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
-    ) -> None:
+    def update_state_after_alloc(self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int) -> None:
         req_id = request.request_id
         pending = self._pending_restore.pop(req_id, None)
         if pending is None:
@@ -294,9 +289,7 @@ class HybridMoriHiCacheController(SimpleCPUOffloadScheduler):
             if pairs is None:
                 continue
             state = self._reqs_to_load.get(req_id)
-            if state is not None and state.finished:
-                continue
-            if req_id in failed_recving:
+            if state is None or state.finished or req_id in failed_recving:
                 continue
             for node, gid, gpu_dst, cpu_src in pairs:
                 if gpu_dst.block_id in invalid or cpu_src.block_hash is None:
@@ -306,7 +299,7 @@ class HybridMoriHiCacheController(SimpleCPUOffloadScheduler):
                     gpu_pool._insert_block_hash(key, gpu_dst, num_tokens=node.depth * tree.page_size)
                 parent_key = node.parent.key if node.parent is not tree.root else None
                 tree.publish(gpu_dst, node.key, parent_key, gid, node.program)
-            if state is not None and state.request.block_hashes:
+            if state.request.block_hashes:
                 plan_pages = max((node.depth for node, _, _, _ in pairs), default=0)
                 if plan_pages > 0:
                     tree.touch_prefix(state.request.block_hashes, plan_pages)
@@ -347,8 +340,5 @@ class HybridMoriHiCacheController(SimpleCPUOffloadScheduler):
 
     def reset(self) -> bool:
         self.release_unused_hits()
-        if self._tree is not None:
-            for pairs in self._active_restore_pairs.values():
-                self._tree.release_load_pairs([(node, g) for node, g, _dst, _src in pairs])
-        self._active_restore_pairs.clear()
+        # Native reset invokes our cleanup for unsent loads and defers issued loads until ACK.
         return super().reset()

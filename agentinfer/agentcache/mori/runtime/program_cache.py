@@ -150,7 +150,7 @@ class HybridHiRadixProgramCache:
     def admission_room(self, active) -> int:
         cache = self.scheduler.kv_cache_manager
         budget = self.scheduler.hybrid_budget
-        free = cache.block_pool.get_num_free_blocks() - cache.watermark_blocks - self.scheduler.d2h_runway()
+        free = cache.block_pool.get_num_free_blocks() - cache.watermark_blocks
         quotes, _ = self._active_continuation()
         return free - budget.aggregate(quotes)
 

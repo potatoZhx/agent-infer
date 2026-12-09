@@ -225,7 +225,6 @@ class _HybridMoriSchedulerMixin:
         return total_demand <= free
 
     def _guard_allocate_slots(self, native_allocate, request: Request, num_new_tokens: int, **kwargs):
-        cache = self.kv_cache_manager
         waiting = request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
         if waiting and request not in self.running:
             if not self._waiting_fits_lifetime(request):
@@ -301,6 +300,11 @@ class _HybridMoriSchedulerMixin:
             for req_id in model_runner_output.req_ids
             if (req := self.requests.get(req_id)) is not None
         }
+        connector_output = model_runner_output.kv_connector_output
+        # A receive ACK can free an aborted request without emitting a request output.
+        receiving = (
+            self.requests.keys() & (connector_output.finished_recving or ()) if connector_output is not None else set()
+        )
         result = super().update_from_output(scheduler_output, model_runner_output)
 
         for req_id, prev_out in previous_outputs.items():
@@ -310,12 +314,13 @@ class _HybridMoriSchedulerMixin:
                 stamp_now = prev_out == 0 and req.num_output_tokens > 0
                 cache.confirm_hiradix(req, confirmed, stamp=stamp_now)
 
-        completed = [
+        completed = {
             entry.request_id
             for batch in result.values()
             for entry in batch.outputs
             if entry.finish_reason is not None and entry.request_id not in self.requests
-        ]
+        }
+        completed.update(receiving.difference(self.requests))
         if self.program_admission is not None:
             if completed:
                 self.program_admission.on_native_requests_finished(completed)

@@ -259,6 +259,8 @@ class HybridMoriBlockPool(BlockPool):
             self.group_id[bid] = -1
         if (index := self._tier_index) is not None:
             index.on_cache_reset()
+            for block in self.free_block_queue.get_all_free_blocks():
+                index.on_block_ready(block.block_id)
         return True
 
     def bind_hiradix_index(self, index: _HybridTierIndex, *, authoritative: bool = True) -> None:
