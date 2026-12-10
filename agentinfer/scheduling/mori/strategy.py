@@ -46,6 +46,9 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
                 prompt = max(prompt, program.tokens)
             program.turn_horizon = horizon
             program.tokens = prompt
+            if (native_id := event.field("mori_native_request_id")) is not None:
+                program.prefill_pending[native_id] = int(event.field("prompt_tokens"))
+                program.native_requests.add(native_id)
         elif context_chars is None:
             program.tokens = max(0, int(event.field("prompt_tokens")))
         else:
@@ -212,11 +215,14 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
         required = ledger.required(candidate)
         need = required if ledger.kv_layout is None else ledger.admission_blocks(candidate)
         if candidate in state.active:
-            if ledger.kv_layout is not None and ledger.hbm_room < 0:
+            if ledger.kv_layout is not None and ledger.hbm_room < need - required:
+                placement = (
+                    ProgramPlacement.ASYNC
+                    if ledger.dram_room >= ledger.program_dram_blocks(candidate)
+                    else ProgramPlacement.INACTIVE
+                )
                 result = transitions.apply(
-                    TransitionRequest(
-                        TransitionKind.PAUSE, candidate, "mori_reentry_capacity", placement=ProgramPlacement.ASYNC
-                    )
+                    TransitionRequest(TransitionKind.PAUSE, candidate, "mori_reentry_capacity", placement=placement)
                 )
                 if result.applied:
                     return self._queue(ledger, transitions, candidate)
@@ -295,7 +301,11 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
             self._pause(transitions, completed, ProgramPlacement.ASYNC, "mori_complete_warm")
         else:
             room = ledger.hbm_room
-            freed = room + ledger.required(completed)
+            freed = room + (
+                ledger.required(completed)
+                if ledger.kv_layout is None
+                else next(ledger.release_prefixes((completed,), ledger.snapshot.observed_at_monotonic_s))
+            )
             if room < 0 or any(room < need <= freed for need in self._parked_demand(ledger)):
                 self._pause(transitions, completed, ProgramPlacement.INACTIVE, "mori_complete_waiting")
 

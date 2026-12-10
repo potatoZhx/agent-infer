@@ -73,8 +73,12 @@ class ScheduleBatch:
                 if not used:
                     continue
                 new_tokens = min(new_tokens, owner.block_size - used)
-            if owner.kv_layout is not None and owner.need_mamba_block_aligned_split and new_tokens > 0:
-                new_tokens = owner._mamba_block_aligned_split(request, new_tokens)
+            if owner.kv_layout is not None and new_tokens > 0:
+                new_tokens = owner.kv_cache_manager.limit_to_fork_boundary(
+                    request, request.num_computed_tokens, new_tokens
+                )
+                if owner.need_mamba_block_aligned_split:
+                    new_tokens = owner._mamba_block_aligned_split(request, new_tokens)
             if new_tokens <= 0:
                 continue
             if (
@@ -163,11 +167,13 @@ class ScheduleBatch:
                 request.replay_start = previous_replay_start
                 return None
             scheduled = min(remaining, limit)
-            if owner.kv_layout is not None and owner.need_mamba_block_aligned_split:
-                scheduled = owner._mamba_block_aligned_split(request, scheduled, local, external)
-                if scheduled <= 0:
-                    request.replay_start = previous_replay_start
-                    return None
+            if owner.kv_layout is not None:
+                scheduled = manager.limit_to_fork_boundary(request, computed, scheduled)
+                if owner.need_mamba_block_aligned_split:
+                    scheduled = owner._mamba_block_aligned_split(request, scheduled, local, external)
+                    if scheduled <= 0:
+                        request.replay_start = previous_replay_start
+                        return None
 
         reserved = owner._inflight_prefill_reserved_blocks() if asynchronously else 0
         blocks = manager.allocate_slots(

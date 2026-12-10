@@ -29,7 +29,7 @@ from agentinfer.scheduling.domain import ProgramRef, ProgramState, ProgramStatus
 from agentinfer.scheduling.mori.config import MoriConfig, MoriHybridKVLayout, parse_mori_program_config
 from agentinfer.scheduling.mori.factors import MoriFactors, MoriGlobalFactors, MoriProgramFactors
 from agentinfer.scheduling.mori.ledger import MoriLedger
-from agentinfer.scheduling.mori.safe.relief import displacement_plan
+from agentinfer.scheduling.mori.safe.relief import displacement_plan, pressure_relief_plan
 from agentinfer.scheduling.mori.safe.reservations import age_holder, protected_backfill_room
 from agentinfer.scheduling.mori.strategy import MoriStrategy
 from agentinfer.scheduling.snapshot import SchedulingSnapshot
@@ -200,14 +200,12 @@ def test_layout_ledger_and_relief_in_physical_blocks(kind, size, count, bound):
     factors.for_program(a).future_credit = ledger.required(a)
     ledger.update_shared_prefix(10)
     footprint = 13 + count * steady + layout.buffer_blocks
-    credit = layout.shared_prefix_blocks(tokens // 2)
-    reserve = layout.swa_transient_blocks
-    assert ledger.hbm_room == 200 - 2 * footprint + credit - reserve
+    assert ledger.hbm_room == 200 - 2 * footprint
     assert ledger.dram_room == dram_blocks
     assert ledger.future_release == footprint
-    assert list(ledger.release_prefixes((a, b), 10)) == [footprint - credit, 2 * footprint - credit + reserve]
+    assert list(ledger.release_prefixes((a, b), 10)) == [footprint, 2 * footprint]
     assert displacement_plan(ledger, (a,), holder)[0].placement is ProgramPlacement.ASYNC
-    assert ledger.program_dram_blocks(warm) == dram_blocks
+    assert ledger.warm_dram_blocks(warm) == dram_blocks
     state.first_step_tokens[holder] = 10**9
     assert age_holder(ledger, 5) is None
     assert ledger.backfill_room(holder, room=2) == 0
@@ -230,26 +228,92 @@ def test_gemma_steady_slots_and_shared_transient_reserve():
     assert layout.buffer_blocks == 7
 
     snapshot, factors, a, b, _, holder = ledger_inputs(32_767)
-    factors.global_factors.prefix_lengths["prefix"] = 1024
     snapshot = replace(snapshot, total_kv_tokens=49_151)
     ledger = MoriLedger(snapshot, factors, layout)
     steady = 2048 + 330 + 7
-    shared_full = 64
+    for ref in (a, b, holder):
+        factors.for_program(ref).prefill_pending[ref.program_id] = 32_767
     assert ledger.required(a) == ledger.required(b) == steady
-    assert ledger.hbm_room == 49_151 - 2 * steady - 5120 + shared_full
-    assert ledger.admission_blocks(holder) == steady - shared_full
-    assert list(ledger.release_prefixes((a, b), 10)) == [steady - shared_full, 2 * steady - shared_full + 5120]
-    after_reporting = replace(
+    assert ledger.hbm_room == 49_151 - 2 * steady - 5120
+    assert ledger.admission_blocks(holder) == steady
+    assert list(ledger.release_prefixes((a, b), 10)) == [steady, 2 * steady + 5120]
+    for ref in (a, b):
+        factors.for_program(ref).prefill_pending.clear()
+    assert ledger._transient_reserve((a, b)) == 0
+    assert ledger.hbm_room == 49_151 - 2 * steady
+    assert ledger.admission_blocks(holder) == steady + 5120
+    candidate = factors.for_program(holder)
+    candidate.tokens = 441
+    candidate.prefill_pending[holder.program_id] = 441
+    assert ledger.admission_blocks(holder) == ledger.required(holder)
+    candidate.prefill_pending[holder.program_id] = 67 * layout.block_size
+    assert ledger._transient_reserve((holder,)) == 5
+
+
+def test_hybrid_physical_credit_ignores_hint_and_host_counts_shared_pairs_once():
+    snapshot, factors, a, b, warm, holder = ledger_inputs(784 * 8)
+    snapshot = replace(snapshot, total_dram_kv_tokens=25)
+    layout = MoriHybridKVLayout(784, 1, (), (3, 3, 3))
+    state = factors.global_factors
+    facts = {
+        a: ({("shared", 0), ("a", 0), ("a", 1)}, 6),
+        b: ({("shared", 0), ("b", 0), ("b", 1)}, 3),
+        warm: ({("shared", 0), ("warm", 0)}, 0),
+    }
+    for ref in (a, b):
+        factors.for_program(ref).prefix_group = "_empty_"
+    state.prefix_lengths["_empty_"] = 99_999
+    state.retained_sections = facts.__getitem__
+    full = {a: {10, 11, 12}, b: {10, 11, 13}, holder: {10, 20}}
+    state.full_attachments = lambda ref, requests, idle, pages: full[ref]
+    ledger = MoriLedger(snapshot, factors, layout)
+    assert ledger._shared_credit(10) == 2
+    assert ledger.admission_blocks(holder) == ledger.required(holder) - 1
+    assert ledger.future_release == ledger.required(a) - 2
+    assert list(ledger.release_prefixes((a, b), 10)) == [
+        ledger.required(a) - 2,
+        ledger.required(a) + ledger.required(b) - 2,
+    ]
+    assert ledger.dram_room == 23
+    assert ledger.program_dram_blocks(a) == 2
+    assert ledger.host_commitment((a, b, warm)) == 6
+    state.warm[a] = 0
+    assert ledger.warm_dram_blocks(a) == 2
+    assert ledger.dram_room == 21
+
+
+def test_acting_price_and_horizon_with_immediate_idle_displacement():
+    snapshot, factors, a, b, warm, holder = ledger_inputs(8 * 784)
+    snapshot = replace(
         snapshot,
+        total_kv_tokens=40,
         programs=tuple(
-            replace(view, status=ProgramStatus.ACTING) if view.ref in (a, b) else view for view in snapshot.programs
+            replace(view, status=ProgramStatus.ACTING) if view.ref == a else view for view in snapshot.programs
         ),
     )
-    settled = MoriLedger(after_reporting, factors, layout)
-    for ref in (a, b):
-        factors.for_program(ref).acting_since = snapshot.observed_at_monotonic_s
-    assert settled.hbm_room - ledger.hbm_room == 5120
-    assert settled.admission_blocks(holder) == steady - shared_full + 5120
+    layout = MoriHybridKVLayout(784, 1, (), (3, 3, 3), max_model_len=10 * 784)
+    state = factors.global_factors
+    state.retained_sections = lambda ref: ({(ref, group) for group in range(6)}, 6)
+    idle = factors.for_program(a)
+    idle.future_credit = None
+    idle.acting_since = 8
+    idle.reasoning_history.append(2.0)
+    active = factors.for_program(b)
+    active.turn_horizon = 80_000
+    ledger = MoriLedger(snapshot, factors, layout)
+    assert ledger.required(a) == 8 + 6
+    assert ledger.required(b) == 10 + 9 + 1
+    assert ledger._horizon(b) == 9 * 784
+    active.tokens = 10 * 784
+    assert ledger.required(b) == 10 + 9 + 1
+    assert ledger.dram_room >= ledger.program_dram_blocks(a)
+    plan = pressure_relief_plan(ledger, [(holder, "")], force=False)
+    assert [(request.program, request.placement) for request in plan] == [
+        (a, ProgramPlacement.ASYNC),
+        (holder, ProgramPlacement.INTERACTIVE),
+    ]
+    idle.acting_since = 9
+    assert pressure_relief_plan(ledger, [(holder, "")], force=False) is None
 
 
 @pytest.mark.parametrize("reason", ["tp", "dp", "pcp", "policy", "prefix", "spec", "hash", "mamba", "mtp", "full"])

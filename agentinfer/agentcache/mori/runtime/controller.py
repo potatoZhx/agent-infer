@@ -107,6 +107,10 @@ class MoriProgramAdmissionController:
             on_transition=self._on_transition,
             on_atomic_transition=self._on_atomic_transition if config.relief_enabled else None,
         )
+        if config.kv_layout is not None:
+            factors = self.runtime.strategy_factors.global_factors
+            factors.full_attachments = getattr(cache, "full_attachments", None)
+            factors.retained_sections = getattr(cache, "retained_sections", None)
 
     @classmethod
     def from_settings(
@@ -185,7 +189,10 @@ class MoriProgramAdmissionController:
             first_step = self.cache.first_step_tokens(request) if self.config.relief_enabled else None
             estimates = (("mori_safe_first_step_tokens", first_step),) if first_step is not None else ()
             if self.config.kv_layout is not None:
-                estimates += (("mori_max_output_tokens", request.max_tokens),)
+                estimates += (
+                    ("mori_max_output_tokens", request.max_tokens),
+                    ("mori_native_request_id", request.request_id),
+                )
             admitted = self.runtime.on_request_arrival(
                 attempt,
                 AgentIdentity(program_id),
@@ -224,6 +231,10 @@ class MoriProgramAdmissionController:
             raise InvalidMoriAdmission("MORI sampling group was cancelled before admission")
         request._mori_program_ref = group.program
         group.seen.add(request.request_id)
+        if self.config.kv_layout is not None:
+            program = self.runtime.strategy_factors.for_program(group.program)
+            program.native_requests.add(request.request_id)
+            program.prefill_pending.setdefault(request.request_id, request.num_prompt_tokens)
         if group.admitted:
             native_add(request)
             return
@@ -233,7 +244,23 @@ class MoriProgramAdmissionController:
     def progress(self, attempt: str, delta: int) -> None:
         if delta <= 0:
             raise ValueError("MORI progress must be positive")
-        self.runtime.on_response_progress(attempt, delta)
+        if self.config.kv_layout is None:
+            self.runtime.on_response_progress(attempt, delta)
+
+    def native_output(self, request: Request, delta: int) -> None:
+        """Settle prefill on the first native output, including non-streaming Chat."""
+        program = self.runtime.strategy_factors.for_program(getattr(request, "_mori_program_ref", None))
+        if program is not None and request.request_id in program.native_requests:
+            program.prefill_pending.pop(request.request_id, None)
+            program.tokens += delta
+
+    def _clear_native_requests(self, group: _Admission) -> None:
+        if self.config.kv_layout is not None:
+            program = self.runtime.strategy_factors.for_program(group.program)
+            if program is not None:
+                program.native_requests.difference_update(group.seen)
+                for request_id in group.seen:
+                    program.prefill_pending.pop(request_id, None)
 
     def finish(self, attempt: str, total: int | None, prompt: int, cached: int) -> None:
         group = self._attempts.get(attempt)
@@ -243,10 +270,12 @@ class MoriProgramAdmissionController:
             self.cancel(attempt)
             return
         del self._attempts[attempt]
+        self._clear_native_requests(group)
         self.runtime.on_reported_completion(attempt, total, prompt, cached)
         self._flush_and_publish()
 
     def _cancel_waiting(self, attempt: str, group: _Admission) -> None:
+        self._clear_native_requests(group)
         group.cancelled = True
         self._admitted.pop(attempt, None)
         self._aborted.extend(request for request, _ in group.waiting.values())
@@ -272,6 +301,11 @@ class MoriProgramAdmissionController:
             children = tuple(group.waiting) if ids is None else group.waiting.keys() & ids
             for request_id in children:
                 request, _ = group.waiting.pop(request_id)
+                if self.config.kv_layout is not None:
+                    program = self.runtime.strategy_factors.for_program(group.program)
+                    if program is not None:
+                        program.prefill_pending.pop(request_id, None)
+                        program.native_requests.discard(request_id)
                 request.status = finished_status
                 finished.append(request)
             if (ids is None or children) and not group.waiting and not group.cancelled and not group.admitted:

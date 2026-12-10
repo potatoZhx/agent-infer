@@ -3,6 +3,7 @@
 """MORI token estimates, timing history, and ordered placement indexes."""
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from agentinfer.scheduling.domain import ProgramRef
@@ -23,6 +24,8 @@ class MoriProgramFactors:
     future_credit: int | None = None
     turn_horizon: int = 0
     retained_tokens: int = 0
+    prefill_pending: dict[str, int] = field(default_factory=dict)
+    native_requests: set[str] = field(default_factory=set)
 
     def idleness(self, now: float) -> float:
         """Port ThunderAgent Program.idleness and the Router's missing-history default."""
@@ -61,6 +64,8 @@ class MoriGlobalFactors:
     drain_holder: ProgramRef | None = None
     holder_dispatched: bool = False
     atomic_rejections: int = 0
+    full_attachments: Callable[[ProgramRef, set[str], bool, int], set[int]] | None = None
+    retained_sections: Callable[[ProgramRef], tuple[set[tuple[object, int]], int]] | None = None
 
 
 MoriFactors = StrategyFactors[MoriGlobalFactors, MoriProgramFactors]

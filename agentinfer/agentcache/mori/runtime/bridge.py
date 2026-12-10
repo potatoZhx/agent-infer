@@ -34,7 +34,10 @@ class _MoriProgramAdmissionMixin:
     def _install_program_admission(self, settings, backend_id):
         tree = self.tree_cache
         self.program_admission = MoriProgramAdmissionController.from_settings(
-            HiRadixProgramCache(tree, self.kv_layout), settings, backend_id, kv_layout=self.kv_layout
+            HiRadixProgramCache(tree, self.kv_layout, self.kv_cache_manager),
+            settings,
+            backend_id,
+            kv_layout=self.kv_layout,
         )
         tree.placement.current_ref = self.program_admission.runtime.registry.current_ref
 

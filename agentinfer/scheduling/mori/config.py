@@ -21,6 +21,8 @@ class MoriHybridKVLayout:
     swa_steady_blocks: tuple[int, ...] = ()
     swa_hit_blocks: tuple[int, ...] = ()
     swa_transient_blocks: int = 0
+    swa_inflight_pages: int = 0
+    max_model_len: int | None = None
 
     def __post_init__(self) -> None:
         if self.buffer_blocks is None:
@@ -32,8 +34,11 @@ class MoriHybridKVLayout:
     def full_blocks_for_tokens(self, tokens: int) -> int:
         return self.full_groups * self.sequence_blocks(tokens)
 
+    def forward_pages(self, tokens: int) -> int:
+        return self.sequence_blocks(min(tokens, self.max_model_len) if self.max_model_len is not None else tokens)
+
     def hbm_working_set_blocks(self, prompt_tokens: int, decode_horizon: int = 1, *, steady_swa: bool = False) -> int:
-        pages = self.sequence_blocks(prompt_tokens + decode_horizon)
+        pages = self.forward_pages(prompt_tokens + decode_horizon)
         swa_bounds = self.swa_steady_blocks if steady_swa and self.swa_steady_blocks else self.swa_window_blocks
         return pages * self.full_groups + sum(min(pages, bound) for bound in (*swa_bounds, *self.mamba_active_blocks))
 

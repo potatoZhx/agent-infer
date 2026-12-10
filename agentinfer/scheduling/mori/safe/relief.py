@@ -22,18 +22,27 @@ def displacement_plan(
     )
     plan: list[TransitionRequest] = []
     index = 0
+    retained = set(state.warm) - {target} if ledger.kv_layout is not None else None
     for victim in victims:
-        size = ledger.program_dram_blocks(victim)
+        if retained is not None:
+            size = 0
+            capacity = ledger.snapshot.total_dram_kv_tokens or 0
+            room = capacity - ledger.host_commitment(retained | {victim})
+        else:
+            size = ledger.program_dram_blocks(victim)
+            room = dram
         probe = index
-        room = dram
         while room < size and probe < len(warm):
             candidate = warm[probe]
             # Preserve ready warm requests unless their own reclaim can
             # immediately be followed by a distinct safe admission.
             if ledger.is_reasoning(candidate):
                 break
-            room += ledger.warm_dram_blocks(candidate)
             probe += 1
+            if retained is not None:
+                room = capacity - ledger.host_commitment((retained - set(warm[index:probe])) | {victim})
+            else:
+                room += ledger.warm_dram_blocks(candidate)
         if room >= size:
             plan.extend(
                 TransitionRequest(
@@ -41,6 +50,9 @@ def displacement_plan(
                 )
                 for ref in warm[index:probe]
             )
+            if retained is not None:
+                retained.difference_update(warm[index:probe])
+                retained.add(victim)
             index = probe
             dram = room - size
             placement = ProgramPlacement.ASYNC
@@ -52,6 +64,7 @@ def displacement_plan(
 
 def _acting_candidates(ledger: MoriLedger, force: bool) -> tuple[ProgramRef, ...]:
     now = ledger.snapshot.observed_at_monotonic_s
+    room = ledger.dram_room
     candidates = []
     for ref in ledger.factors.global_factors.active:
         program = ledger.factors.for_program(ref)
@@ -63,7 +76,8 @@ def _acting_candidates(ledger: MoriLedger, force: bool) -> tuple[ProgramRef, ...
         if force or (
             program.acting_since is not None
             and ratio >= 0.5
-            and 0 <= ledger.dram_room < ledger.program_dram_blocks(ref)
+            and room >= 0
+            and (ledger.kv_layout is not None or room < ledger.program_dram_blocks(ref))
         ):
             candidates.append((ref, ratio))
     return tuple(ref for ref, _ in sorted(candidates, key=lambda row: -row[1]))

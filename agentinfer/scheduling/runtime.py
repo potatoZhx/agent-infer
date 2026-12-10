@@ -175,7 +175,7 @@ class ProgramScheduler(Generic[RetainedRequestT, StrategyGlobalFactorsT, Strateg
         context_chars: int | None = None,
         prefix_group: str | None = None,
         frontend_preparation_ns: int | None = None,
-        admission_fields: tuple[tuple[str, int], ...] = (),
+        admission_fields: tuple[tuple[str, int | str], ...] = (),
     ) -> bool:
         """Bind, retain, and run immediate Program-level admission."""
         if request_id in self._request_bindings:

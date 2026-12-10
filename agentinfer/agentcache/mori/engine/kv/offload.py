@@ -40,6 +40,7 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
 
     inline_eviction_writeback: Callable[[list[int], list[int]], object] | None = None
     inline_retired_writeback: Callable[[list[int], list[int]], object] | None = None
+    inline_writeback_fence: Callable[[], None] | None = None
     local_load_completed: Callable[[int], bool] | None = None
     _tree: HiRadix | None = None
     mori_batch_loads = False
@@ -125,7 +126,20 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
             writeback = self.inline_retired_writeback
         stores = self._pending_finished_stores[first_store:]
         cpu_ids = [block_id for store in stores for block_id in store.cpu_block_ids]
-        writeback(gpu_ids, cpu_ids)
+        try:
+            writeback(gpu_ids, cpu_ids)
+        except Exception:
+            if self.inline_writeback_fence is None:
+                raise
+            # If the stream itself cannot be fenced, keep the DMA pins until
+            # teardown. A successful fence permits retry from unchanged HBM.
+            self.inline_writeback_fence()
+            del self._pending_finished_stores[first_store:]
+            for store in stores:
+                self._in_flight_store_gpu_blocks.difference_update(store.gpu_block_ids)
+                self._release_transfer_refs(store)
+            logger.warning("MORI hybrid inline writeback failed; retained device copies", exc_info=True)
+            return True
         del self._pending_finished_stores[first_store:]
         for store in stores:
             self._in_flight_store_gpu_blocks.difference_update(store.gpu_block_ids)

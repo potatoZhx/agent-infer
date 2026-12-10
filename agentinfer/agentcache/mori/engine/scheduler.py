@@ -875,14 +875,19 @@ class MoriScheduler(Scheduler):
         return pending
 
     def update_from_output(self, scheduler_output, model_runner_output):
+        admission = getattr(self, "program_admission", None) if self.kv_layout is not None else None
         previous_outputs = {
             request_id: request.num_output_tokens
             for request_id in model_runner_output.req_ids
             if (request := self.requests.get(request_id)) is not None
         }
+        observed = {request_id: self.requests[request_id] for request_id in previous_outputs} if admission else {}
         outputs = super().update_from_output(scheduler_output, model_runner_output)
         self._finish_failed_decodes(outputs)
         for request_id, previous_output_tokens in previous_outputs.items():
+            if (native := observed.get(request_id)) is not None:
+                if (delta := native.num_output_tokens - previous_output_tokens) > 0:
+                    admission.native_output(native, delta)
             request = self.requests.get(request_id)
             if request is not None and not request.is_finished():
                 confirmed = request.num_computed_tokens - request.num_in_flight_tokens

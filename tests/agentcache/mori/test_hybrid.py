@@ -422,7 +422,7 @@ def _admit_ref(scheduler, program_id: str) -> ProgramRef:
 
 
 def test_gemma_swa_checkpoint_stamping_zone0_reclamation_and_null_padding():
-    """Turn 2 supersedes Turn 1's interior SWA tail -> Zone 0 immediate reclaim (0 D2H), null padding preserved."""
+    """Only the third turn releases the oldest sparse window to Zone 0."""
     scheduler = _make_scheduler("gemma", gpu_blocks=121, cpu_blocks=128, swa_window_blocks=4, step_blocks=16)
     try:
         tree = scheduler.tree_cache
@@ -448,28 +448,28 @@ def test_gemma_swa_checkpoint_stamping_zone0_reclamation_and_null_padding():
         assert len(tree.device.protected_sparse) == 20
         assert len(tree.device.reclaimable_sparse) == 80
 
-        # Turn 2 advances checkpoint to depth 16 -> protects SWA [12..15]; old [4..7] drop to Zone 0 immediately!
         tree.stamp_checkpoint(ref, bhashes, 16 * 16)
-        assert len(tree.device.protected_sparse) == 20
-        assert len(tree.device.reclaimable_sparse) == 80
-        assert all(not tree.pages[bhashes[idx]].sparse_owners.get(g) for idx in range(4, 8) for g in range(1, 6))
+        assert len(tree.device.protected_sparse) == 40
+        assert len(tree.device.reclaimable_sparse) == 60
 
-        # Stage eviction for 80 blocks: fulfilled 100% from Zone 0 reclaimable_sparse with 0 D2H writebacks!
-        staged = tree.stage_evictions(80)
+        tree.stamp_checkpoint(ref, bhashes, 19 * 16)
+        assert {cp.tip.depth for cp in tree.active_checkpoints[ref].values()} == {16, 19}
+        assert len(tree.device.protected_sparse) == 35
+        assert len(tree.device.reclaimable_sparse) == 65
+        assert all(not tree.pages[bhashes[idx]].sparse_owners.get(g) for idx in range(4, 8) for g in tree.swa)
+
+        # Leave the unprotected SWA suffix outside the retained cut cold.
+        staged = tree.stage_evictions(65)
         assert staged == ()
-        victims = cache.block_pool.get_new_blocks(80)
-        assert len(victims) == 80
+        victims = cache.block_pool.get_new_blocks(65)
         cache.block_pool.free_blocks(victims)
 
-        # Authoritative lookup still sees Turn 2's full 16-block executable cut and pads nulls for skipped SWA!
         blocks, hbm_toks, _ = cache.get_computed_blocks(req)
-        assert hbm_toks == 16 * 16
-        raw = blocks.blocks
-        assert len(raw[0]) == 16 and all(not b.is_null for b in raw[0])
-        for g in range(1, 6):
-            assert len(raw[g]) == 16
-            assert all(b.is_null for b in raw[g][:12])
-            assert all(not b.is_null for b in raw[g][12:])
+        assert hbm_toks == 19 * 16
+        assert all(not b.is_null for b in blocks.blocks[0])
+        for g in tree.swa:
+            assert all(b.is_null for b in blocks.blocks[g][:15])
+            assert all(not b.is_null for b in blocks.blocks[g][15:])
     finally:
         scheduler.shutdown()
 
@@ -675,11 +675,13 @@ def test_host_spill_prunes_a_tip_shared_by_multiple_checkpoints():
         tree = scheduler.tree_cache
         hashes = [BlockHash(key(1))]
         host = _seed_tree_tier(tree, hashes, {0: (0,)}, host=True)[0, 0]
+        _seed_tree_tier(tree, hashes, dict.fromkeys(tree.mamba, (0,)))
         refs = [_admit_ref(scheduler, name) for name in ("first", "second")]
         for ref in refs:
             tree.stamp_checkpoint(ref, hashes, tree.page_size)
         tip = tree.pages[hashes[0]]
-        assert len(tree._tips_by_node[tip]) == 2
+        assert tree._tips_by_node[tip] == [tree._fork_checkpoints[tip]]
+        assert tree._fork_checkpoints[tip].owners == set(refs)
 
         reserved = tree._reserve_host_pages(1, frozenset())
 
@@ -894,8 +896,8 @@ def test_full_host_preserves_unbacked_full_and_sparse_checkpoint():
         root, child, sparse = device.values()
 
         staged, skipped = tree._demote_group_victims([root.block_id, child.block_id, sparse.block_id], frozenset())
-        assert not staged and skipped == {root.block_id, sparse.block_id}
-        assert root.block_hash is not None and child.block_hash is None and sparse.block_hash is not None
+        assert not staged and skipped == {root.block_id, child.block_id, sparse.block_id}
+        assert all(block.block_hash is not None for block in device.values())
     finally:
         scheduler.shutdown()
 
@@ -1062,6 +1064,171 @@ def test_restore_capacity_counts_only_unpinned_gpu_dependencies():
         scheduler.connector.scheduler_manager.release_unused_hits()
         pool.free_blocks([shared, *occupied])
         assert pool.get_num_free_blocks() == 31
+    finally:
+        scheduler.shutdown()
+
+
+def test_native_first_output_clears_prefill_without_an_api_progress_frame():
+    scheduler = _make_scheduler("gemma", step_blocks=8)
+    try:
+        req = _managed_req("native-phase", "phase", 5 * scheduler.block_size + 1, range(1, 6), max_tokens=4)
+        scheduler.add_request(req)
+        admission = scheduler.program_admission
+        factors = admission.runtime.strategy_factors.for_program(req._mori_program_ref)
+        assert factors.prefill_pending == {req.request_id: req.num_prompt_tokens}
+        step = scheduler.schedule()
+        scheduler.update_from_output(step, ModelRunnerOutput([req.request_id], {req.request_id: 0}, [[11]]))
+        assert req.num_output_tokens == 1 and not req.is_finished()
+        assert not factors.prefill_pending
+        assert factors.tokens == req.num_prompt_tokens + 1
+    finally:
+        scheduler.shutdown()
+
+
+def test_last_two_acquire_before_release_promotes_existing_fork_in_place():
+    scheduler = _make_scheduler("qwen")
+    try:
+        tree = scheduler.tree_cache
+        ref = _admit_ref(scheduler, "trunk")
+        other = _admit_ref(scheduler, "sibling")
+        hashes = [BlockHash(key(i)) for i in range(1, 7)]
+        size = tree.page_size
+        _seed_tree_tier(tree, hashes, dict.fromkeys(range(tree.num_groups), range(6)), program=ref)
+
+        for turn, depth in (("one", 2), ("two", 4)):
+            assert tree.stamp_checkpoint(ref, hashes, (depth - 1) * size, role="turn_prompt", turn_id=turn)
+            assert tree.stamp_checkpoint(ref, hashes, depth * size, turn_id=turn)
+            tree.finish_checkpoint_turn(ref, hashes, depth * size, turn)
+        first = tree.active_checkpoints[ref][hashes[1]]
+        sibling = [*hashes[:2], BlockHash(key(99))]
+        _seed_tree_tier(tree, sibling, dict.fromkeys(range(tree.num_groups), (2,)), program=other)
+        assert tree._fork_checkpoints[first.tip] is first
+        assert tree.stamp_checkpoint(other, sibling, 2 * size, role="fork", turn_id="sibling")
+        assert tree.stamp_checkpoint(ref, hashes, 5 * size, role="turn_prompt", turn_id="cancel")
+        tree.cancel_checkpoint_turn(ref, "cancel")
+        assert hashes[4] not in tree.active_checkpoints[ref]
+
+        assert tree.stamp_checkpoint(ref, hashes, 5 * size, role="turn_prompt", turn_id="three")
+        assert tree.stamp_checkpoint(ref, hashes, 6 * size, turn_id="three")
+        tree.finish_checkpoint_turn(ref, hashes, 6 * size, "three")
+        assert {cp.tip.depth for cp in tree.active_checkpoints[ref].values()} == {3, 4, 5, 6}
+        assert first.role == "fork" and first.owners == {ref, other}
+        assert all(tree.pages[hashes[1]].sparse_owners[g] for g in tree.mamba)
+        tree.release_program_checkpoints(ref)
+        assert first.owners == {other} and tree._fork_checkpoints[first.tip] is first
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("kind", ["gemma", "qwen"])
+def test_recompute_stops_at_shared_full_only_boundary_and_publishes_fork(kind):
+    scheduler = _make_scheduler(kind, step_blocks=8)
+    try:
+        tree = scheduler.tree_cache
+        page = tree.page_size
+        old = _admit_ref(scheduler, "old")
+        assert tree.placement.register(old) == old
+        req = _managed_req("cross-fork", "new", 6 * page + 1, (1, 2, 3, 4, 55, 56), max_tokens=3)
+        _seed_tree_tier(tree, req.block_hashes[:4], {0: range(4)}, program=old)
+        scheduler.add_request(req)
+        result = scheduler.kv_cache_manager.lookup_cached(req)
+        assert result.full_mixed_tokens == 4 * page
+        assert result.mixed_tokens == 0
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == {req.request_id: 4 * page}
+        _drive_ack(scheduler, step)
+        tip = tree.pages[req.block_hashes[3]]
+        assert tree._fork_checkpoints[tip].role == "fork"
+        assert tree._fork_checkpoints[tip].owners == {old, req._mori_program_ref}
+        assert all(tree._deps_by_node_group[pair] for pair in tree._fork_checkpoints[tip].sparse_deps)
+    finally:
+        scheduler.shutdown()
+
+
+def test_lookup_scans_hash_path_once_and_keeps_deepest_complete_mixed_window():
+    class CountedChildren(dict):
+        reads = 0
+
+        def get(self, key, default=None):
+            CountedChildren.reads += 1
+            return super().get(key, default)
+
+    scheduler = _make_scheduler("gemma", gpu_blocks=900, cpu_blocks=900, swa_window_blocks=4)
+    try:
+        tree = scheduler.tree_cache
+        size = tree.page_size
+        req = _request("scan", range(1, 129), 128 * size + 1)
+        full_gpu = {0: range(120)}
+        state_gpu = {g: range(96) for g in tree.swa}
+        _seed_tree_tier(tree, req.block_hashes, full_gpu | state_gpu)
+        _seed_tree_tier(
+            tree, req.block_hashes, {0: range(120, 128), **{g: range(110, 120) for g in tree.swa}}, host=True
+        )
+        for node in [tree.root, *tree.pages.values()]:
+            node.children = CountedChildren(node.children)
+        result = tree.lookup_executable(req, include_blocks=False, build_restore=False)
+        assert CountedChildren.reads == 128
+        assert (result.hbm_tokens, result.mixed_tokens, result.full_mixed_tokens) == (96 * size, 120 * size, 128 * size)
+    finally:
+        scheduler.shutdown()
+
+
+def test_host_whole_tail_eviction_reclaims_sparse_and_leaves_adjacent_cut_and_sibling():
+    scheduler = _make_scheduler("qwen", gpu_blocks=24, cpu_blocks=16)
+    try:
+        tree = scheduler.tree_cache
+        size = tree.page_size
+        ref = _admit_ref(scheduler, "branch")
+        hashes = [BlockHash(key(i)) for i in (1, 2, 3, 4, 5)]
+        sibling = [*hashes[:2], BlockHash(key(8))]
+        host = _seed_tree_tier(tree, hashes, {0: range(5), **dict.fromkeys(tree.mamba, (1, 4))}, host=True, program=ref)
+        side = _seed_tree_tier(tree, sibling, {0: (2,), **dict.fromkeys(tree.mamba, (2,))}, host=True, program=ref)
+        assert tree.stamp_checkpoint(ref, hashes, 2 * size)
+        assert tree.stamp_checkpoint(ref, hashes, 5 * size)
+        assert tree.stamp_checkpoint(ref, sibling, 3 * size)
+        gpu = _seed_tree_tier(tree, hashes, dict.fromkeys(tree.mamba, (4,)), program=ref)
+
+        reserved = tree._reserve_host_pages(1, frozenset(block.block_id for block in side.values()))
+        assert len(reserved) == 1
+        assert all(host[0, i].block_hash is None for i in (2, 3, 4))
+        assert all(host[g, 4].block_hash is None and gpu[g, 4].block_hash is None for g in tree.mamba)
+        assert all(host[g, 1].block_hash is not None for g in range(tree.num_groups))
+        assert all(block.block_hash is not None for block in side.values())
+        assert set(tree.active_checkpoints[ref]) == {hashes[1], sibling[2]}
+        tree.host.pool.free_blocks(reserved)
+    finally:
+        scheduler.shutdown()
+
+
+def test_failed_inline_demotion_keeps_cut_and_can_retry():
+    scheduler = _make_scheduler("qwen", gpu_blocks=9, cpu_blocks=16)
+    try:
+        tree = scheduler.tree_cache
+        ctl = tree.cache_controller
+        ref = _admit_ref(scheduler, "retry")
+        hashes = [BlockHash(key(i)) for i in (1, 2)]
+        blocks = _seed_tree_tier(tree, hashes, {0: (0, 1), **dict.fromkeys(tree.mamba, (1,))}, program=ref)
+        assert tree.stamp_checkpoint(ref, hashes, 2 * tree.page_size)
+        fences = []
+
+        def fail(*args):
+            raise RuntimeError("writeback submission failed")
+
+        ctl.inline_eviction_writeback = fail
+        ctl.inline_writeback_fence = lambda: fences.append(True)
+        need = tree.device.free_reclaimable() + 1
+        assert tree.stage_evictions(need) is None
+        assert fences == [True]
+        assert not ctl.has_pending_evictions()
+        assert not any(tree.device.pool.dma_pins) and not any(tree.host.pool.dma_pins)
+        assert all(block.block_hash is not None for block in blocks.values())
+        assert tree.active_checkpoints[ref][hashes[-1]]
+        assert tree.host.free_reclaimable() == 15
+
+        ctl.inline_eviction_writeback = lambda *_: None
+        assert tree.stage_evictions(need) == ()
+        assert tree.pages[hashes[-1]].host_mask == (1 << tree.num_groups) - 1
+        assert tree.active_checkpoints[ref][hashes[-1]]
     finally:
         scheduler.shutdown()
 

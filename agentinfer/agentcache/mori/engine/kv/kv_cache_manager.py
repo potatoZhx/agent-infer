@@ -19,13 +19,13 @@ from vllm.v1.request import Request, RequestStatus
 from agentinfer.agentcache.mori.engine.kv.block_pool import MoriBlockPool
 from agentinfer.agentcache.mori.engine.kv.hiradix import HiRadix, HybridLookupResult, HybridRestorePlan
 from agentinfer.agentcache.mori.engine.kv.programs import request_program
+from agentinfer.scheduling.domain import ProgramRef
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from agentinfer.agentcache.mori.engine.connector import MoriCPUOffloadConnector
-    from agentinfer.scheduling.domain import ProgramRef
 
 logger = init_logger("vllm.agentinfer.mori.kv_cache_manager")
 
@@ -48,6 +48,7 @@ class MoriKVCacheManager(KVCacheManager):
         self._native_capacity_check = None
         self._group_depth: dict[tuple[str, int], int] = {}
         self._turn_prompt_pages: dict[str, int] = {}
+        self._fork_boundaries: dict[str, int] = {}
         self._staged_publish: dict[str, dict[tuple[int, int], KVCacheBlock]] = defaultdict(dict)
         self._active_restore: tuple[str, HybridRestorePlan] | None = None
         self._native_alloc_computed = None
@@ -128,6 +129,7 @@ class MoriKVCacheManager(KVCacheManager):
                 self._staged_publish.clear()
                 self._group_depth.clear()
                 self._turn_prompt_pages.clear()
+                self._fork_boundaries.clear()
                 self._lookup_cache.clear()
             self.mori_batch_loads = False
             self.skip_native_cascade_prefix = False
@@ -562,7 +564,15 @@ class MoriKVCacheManager(KVCacheManager):
             if len(self._lookup_cache) >= 256:
                 self._lookup_cache.clear()
             self._lookup_cache[cache_key] = result
+        if request_program(request) is not None:
+            self._fork_boundaries.setdefault(
+                request.request_id, result.full_mixed_tokens if result.full_mixed_tokens > result.mixed_tokens else 0
+            )
         return result
+
+    def limit_to_fork_boundary(self, request: Request, computed: int, tokens: int) -> int:
+        boundary = self._fork_boundaries.get(request.request_id, 0)
+        return min(tokens, boundary - computed) if boundary > computed else tokens
 
     def _extra_blocks_above_restore(self, plan, num_tokens: int, *, apply_cap: bool = False) -> int:
         tree = self.hiradix
@@ -677,10 +687,11 @@ class MoriKVCacheManager(KVCacheManager):
         if not self.prefix_cache_lookup_enabled(request):
             return self.empty_kv_cache_blocks, 0, 0
         summary = self.lookup_cached(request)
+        boundary = self._fork_boundaries.get(request.request_id, 0)
         if summary.hbm_tokens <= 0:
-            return self.empty_kv_cache_blocks, 0, 0
+            return self.empty_kv_cache_blocks, 0, boundary
         result = tree.lookup_executable(request, touch=True, include_blocks=True)
-        return KVCacheBlocks(result.hbm_blocks), result.hbm_tokens, 0
+        return KVCacheBlocks(result.hbm_blocks), result.hbm_tokens, boundary
 
     def get_computed_blocks_for_connector(self, request: Request) -> tuple[KVCacheBlocks, int, int, bool]:
         blocks, num_local, boundary = self.get_computed_blocks(request)
@@ -736,6 +747,10 @@ class MoriKVCacheManager(KVCacheManager):
         staged = self._staged_publish.get(req_id)
         program_id = request_program(request)
         confirmed_pages = min(max(0, confirmed_tokens) // tree.page_size, len(request.block_hashes))
+        boundary = self._fork_boundaries.get(req_id, 0)
+        # The native per-step Mamba set still includes the just-confirmed hash
+        # when EngineCore delivers this forward before the next schedule pass.
+        fork_index = boundary // tree.page_size - 1 if 0 < boundary <= confirmed_tokens else -1
         keys = request.block_hashes
         managers = self.coordinator.single_type_managers
 
@@ -746,7 +761,7 @@ class MoriKVCacheManager(KVCacheManager):
                 if idx < confirmed_pages
                 and not block.is_null
                 and block.block_hash is not None
-                and block.block_hash not in getattr(managers[g], "cached_blocks_this_step", ())
+                and (idx == fork_index or block.block_hash not in getattr(managers[g], "cached_blocks_this_step", ()))
             ]
             ready_keys.sort(key=lambda pair: (pair[1], pair[0]))
             for g, idx in ready_keys:
@@ -773,7 +788,7 @@ class MoriKVCacheManager(KVCacheManager):
                 if (
                     block.is_null
                     or block.block_hash is None
-                    or block.block_hash in dirty
+                    or (idx != fork_index and block.block_hash in dirty)
                     or block.block_hash_num_tokens != (idx + 1) * tree.page_size
                 ):
                     continue
@@ -781,6 +796,10 @@ class MoriKVCacheManager(KVCacheManager):
                     tree.extend_path(keys[:idx])
                 tree.publish(block, keys[idx], keys[idx - 1] if idx else None, program_id, group_id=g)
             self._group_depth[req_id, g] = limit
+
+        if program_id is not None and fork_index >= 0:
+            if tree.stamp_checkpoint(program_id, keys, boundary, role="fork", turn_id=req_id):
+                self._fork_boundaries[req_id] = 0
 
         if stamp and confirmed_pages > 0 and keys[0] in tree.pages:
             tree.touch_prefix(keys, confirmed_pages)
@@ -792,27 +811,33 @@ class MoriKVCacheManager(KVCacheManager):
         self, tree: HiRadix, request: Request, program_id: str | ProgramRef, confirmed: int
     ) -> None:
         replay_pages = min(confirmed, max(0, request.num_prompt_tokens - 1)) // tree.page_size
-        if replay_pages > 0:
-            tree.stamp_checkpoint(program_id, request.block_hashes, replay_pages * tree.page_size)
+        if replay_pages > 0 and tree.stamp_checkpoint(
+            program_id,
+            request.block_hashes,
+            replay_pages * tree.page_size,
+            role="turn_prompt",
+            turn_id=request.request_id,
+        ):
             self._turn_prompt_pages[request.request_id] = replay_pages
 
     def _retire_groups(self, request: Request) -> None:
         tree = self.hiradix
         req_id = request.request_id
-        if tree is not None and request.status in (
-            RequestStatus.FINISHED_STOPPED,
-            RequestStatus.FINISHED_LENGTH_CAPPED,
-        ):
-            confirmed = min(request.num_tokens, request.num_computed_tokens - request.num_in_flight_tokens)
-            self.confirm_hiradix(request, confirmed)
+        if tree is not None:
             program_id = request_program(request)
-            if program_id is not None:
-                if req_id not in self._turn_prompt_pages:
-                    self._stamp_prompt_checkpoint(tree, request, program_id, confirmed)
-                tree.stamp_checkpoint(
-                    program_id, request.block_hashes, confirmed, preserve_min_depth=self._turn_prompt_pages.get(req_id)
-                )
+            if request.status in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED):
+                confirmed = min(request.num_tokens, request.num_computed_tokens - request.num_in_flight_tokens)
+                self.confirm_hiradix(request, confirmed)
+                if program_id is not None:
+                    if req_id not in self._turn_prompt_pages:
+                        self._stamp_prompt_checkpoint(tree, request, program_id, confirmed)
+                    tree.stamp_checkpoint(program_id, request.block_hashes, confirmed, role="turn_end", turn_id=req_id)
+                    if (ref := tree.placement.register(program_id)) is not None:
+                        tree.finish_checkpoint_turn(ref, request.block_hashes, confirmed, req_id)
+            elif isinstance(program_id, ProgramRef):
+                tree.cancel_checkpoint_turn(program_id, req_id)
         self._turn_prompt_pages.pop(req_id, None)
+        self._fork_boundaries.pop(req_id, None)
         self._staged_publish.pop(req_id, None)
         self._eviction_stores.pop(req_id, None)
         for key in [k for k in self._group_depth if k[0] == req_id]:

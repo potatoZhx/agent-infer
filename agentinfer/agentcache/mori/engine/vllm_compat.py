@@ -187,6 +187,8 @@ def _validate_kv_layout(vllm_config, kv_cache_config) -> MoriHybridKVLayout | No
         tuple(mamba),
         buffer_blocks=max(1, cdiv(BUFFER_PER_PROGRAM, size)),
         swa_transient_blocks=transient,
+        swa_inflight_pages=inflight_pages,
+        max_model_len=vllm_config.model_config.max_model_len,
         swa_steady_blocks=tuple(swa_steady),
         swa_hit_blocks=tuple(swa_hits),
     )
@@ -258,6 +260,8 @@ def install_mori_inline_eviction_writeback() -> None:
             worker = worker_connector.worker_handler
             if worker is not None and isinstance(worker._backend, DmaCopyBackend):
                 controller.inline_eviction_writeback = worker_connector.writeback_inline
+                if getattr(scheduler, "kv_layout", None) is not None:
+                    controller.inline_writeback_fence = worker.store_stream.synchronize
                 logger.info_once("MORI HiRadix uses local synchronous eviction writeback")
                 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
