@@ -4,6 +4,7 @@
 """Opt-in owner-thread measurements for paired MORI experiments."""
 
 from collections import Counter
+from itertools import chain
 from json import dumps
 from os import environ
 from time import monotonic_ns, time_ns
@@ -337,12 +338,13 @@ class PolicyTrace:
             tree = self.owner.tree_cache
             pool = tree.device.pool
             free = pool.get_num_free_blocks()
-            unused = tree.device.free_uncached()
-            hot = (
-                tree.v8.hot_count(free, unused, pool.num_gpu_blocks - 1)
-                if tree.hybrid is None
-                else len(tree.hybrid.hot_slots(tree.v8) & tree.hybrid.ready[0])
-            )
+            if (hybrid := tree.hybrid) is None:
+                unused = tree.device.free_uncached()
+                hot = tree.v8.hot_count(free, unused, pool.num_gpu_blocks - 1)
+            else:
+                unused = hybrid.free_uncached(0)
+                protected = hybrid.hot_slots(tree.v8, chain(self.owner.waiting, self.owner.kv_holding_waiting))
+                hot = hybrid.hot_ready_count(tree.v8, protected)
             fields = {"F": free, "U": unused, "H": hot}
         self.emit(
             "snapshot",

@@ -111,7 +111,7 @@ class ScheduleBatch:
             limit -= accepted
         return limit
 
-    def _admit(self, queue, request: Request, limit: int, *, hybrid_expected: int = 0) -> int | None:
+    def _admit(self, queue, request: Request, limit: int, *, hybrid_offer=None) -> int | None:
         owner = self.scheduler
         manager = owner.kv_cache_manager
         connector = owner.connector
@@ -122,7 +122,14 @@ class ScheduleBatch:
         asynchronously = False
         local_blocks = manager.empty_kv_cache_blocks
         cache_lookup = request.num_computed_tokens == 0
-        if cache_lookup:
+        if hybrid_offer is not None:
+            if hybrid_offer.epoch != tree.hybrid.revision:
+                return None
+            local_blocks, local = hybrid_offer.native, hybrid_offer.local
+            request.shared_prefix_boundary = hybrid_offer.boundary
+            external = hybrid_offer.total - local
+            asynchronously = external > 0
+        elif cache_lookup:
             local_blocks, local, request.shared_prefix_boundary, divergent = owner._get_local_prefix_cache_hit(request)
             assert not divergent and local % getattr(owner, "hash_block_size", owner.block_size) == 0
             if not request.skip_reading_prefix_cache:
@@ -138,8 +145,6 @@ class ScheduleBatch:
             if local != len(device) * owner.block_size or external != len(host) * owner.block_size:
                 return None
         computed = local + external if cache_lookup else request.num_computed_tokens
-        if computed < hybrid_expected:
-            return None
         if asynchronously:
             assert external > 0
             scheduled = 0
@@ -167,6 +172,7 @@ class ScheduleBatch:
             full_sequence_must_fit=owner.scheduler_reserve_full_isl,
             reserved_blocks=reserved,
             has_scheduled_reqs=bool(owner.running),
+            **({"hybrid_offer": hybrid_offer} if hybrid_offer is not None else {}),
         )
         if blocks is None:
             if (trace := getattr(owner, "policy_trace", None)) is not None:

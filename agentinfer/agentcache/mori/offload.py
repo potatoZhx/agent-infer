@@ -34,6 +34,8 @@ from vllm.v1.simple_kv_offload.manager import (
     TransferMeta,
 )
 
+from agentinfer.agentcache.mori.programs import request_program
+
 logger = init_logger("vllm.agentinfer.mori.offload")
 
 
@@ -84,6 +86,18 @@ class HybridWriteback:
     failed: bool = False
 
 
+@dataclass(slots=True, eq=False)
+class SWAWriteback:
+    endpoint: int
+    hashes: tuple[bytes, ...]
+    positions: tuple[tuple[int, int, BlockHashWithGroupId, int], ...]
+    source: list[KVCacheBlock]
+    destination: list[KVCacheBlock]
+    cursor: int = 0
+    pending: int = 0
+    failed: bool = False
+
+
 class MoriHiCacheController(SimpleCPUOffloadScheduler):
     """Manage CPU slots and native transfers for one HiRadix cache."""
 
@@ -104,10 +118,11 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         self._eviction_store_gpu_ids: set[int] = set()
         self._prefetch_pins: dict[str, list[KVCacheBlock]] = {}
 
-    def bind_hybrid(self, index: HybridRadix, slot_bytes: int, allowance: int) -> None:
+    def bind_hybrid(self, index: HybridRadix, slot_bytes: int, allowance: int, offer: Callable) -> None:
         if slot_bytes <= 0:
             raise ValueError("MORI hybrid offload requires a nonempty worker slot layout")
         self.hybrid = index
+        self._hybrid_offer = offer
         self.slot_bytes = slot_bytes
         self.writeback_bytes = allowance
         self._hybrid_writes = deque()
@@ -115,16 +130,16 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         self._hybrid_jobs = set()
         self._failed_hybrid_tickets = set()
         self._hybrid_worker_acks = {}
+        self._hybrid_pending_keys = set()
+        self.hybrid_d2h_blocks = 0
 
     def register_finished_partial_tail(self, *args, **kwargs) -> bool:
         # #61281: the finished running state is not a replayable partial tail.
         return False
 
-    def bind_hybrid_load(self, request, pairs):
-        gpu, cpu = map(list, zip(*pairs, strict=True))
-        self._gpu_block_pool.touch(gpu)
-        self.cpu_block_pool.touch(cpu)
-        transfer = TransferMeta([b.block_id for b in gpu], [b.block_id for b in cpu])
+    def bind_hybrid_load(self, request, destinations, sources):
+        # The restore transaction transfers its DMA leases with this registration.
+        transfer = TransferMeta([b.block_id for b in destinations], [b.block_id for b in sources])
         self._reqs_to_load[request.request_id] = LoadRequestState(request=request, transfer_meta=transfer)
 
     def hybrid_load_ids(self, request_id):
@@ -168,6 +183,32 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         self._hybrid_writes.append(job)
         self._hybrid_jobs.add(checkpoint)
 
+    def queue_swa_writeback(self, request, endpoint, entries):
+        hybrid = self.hybrid
+        if request_program(request) in hybrid.tree.forced_cold_programs or self.slot_bytes > self.writeback_bytes:
+            return
+        pool, gpu = self.cpu_block_pool, self._gpu_block_pool
+        source, positions = [], []
+        for g, i, block in entries:
+            key, tokens = hybrid.block_key(request.block_hashes, g, i)
+            if key not in self._hybrid_pending_keys and pool.get_indexed_copy(key) is None:
+                source.append(block)
+                positions.append((g, i, key, tokens))
+        if not source or len(source) > pool.get_num_free_blocks():
+            return
+        gpu.touch(source)
+        try:
+            destination = pool.get_new_blocks(len(source))
+        except BaseException:
+            gpu.free_blocks(reversed(source))
+            raise
+        positions = tuple(positions)
+        hashes = tuple(request.block_hashes[: endpoint // hybrid.hash_size])
+        job = SWAWriteback(endpoint, hashes, positions, source, destination)
+        self._hybrid_pending_keys.update(key for _, _, key, _ in positions)
+        self._hybrid_writes.append(job)
+        self._hybrid_jobs.add(job)
+
     def _submit_hybrid_writeback(self, metadata):
         allowance = self.writeback_bytes // self.slot_bytes
         batch = []
@@ -204,18 +245,36 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
                 self._finish_hybrid_writeback(job)
 
     def _finish_hybrid_writeback(self, job):
-        checkpoint, pool = job.checkpoint, self.cpu_block_pool
-        if not job.failed:
-            for block, (key, tokens) in zip(job.destination, job.keys, strict=True):
-                pool._insert_block_hash(key, block, tokens)
-            self.hybrid.publish(
-                job.request, checkpoint.units * self.hybrid.hash_size, job.tables, tier=1, cp=checkpoint
-            )
-        checkpoint.storing = False
-        self._hybrid_jobs.remove(checkpoint)
-        self._gpu_block_pool.free_blocks(reversed(job.source))
-        pool.free_blocks(reversed(job.destination))
-        pool.free_blocks(reversed(job.retained))
+        pool = self.cpu_block_pool
+        try:
+            if isinstance(job, SWAWriteback):
+                if not job.failed:
+                    entries = []
+                    for (g, i, key, tokens), block in zip(job.positions, job.destination, strict=True):
+                        pool._insert_block_hash(key, block, tokens)
+                        entries.append((g, i, block))
+                    entries.sort(key=lambda item: item[1])
+                    self.hybrid.publish_swa(job.hashes, job.endpoint, entries, tier=1)
+            elif not job.failed:
+                for block, (key, tokens) in zip(job.destination, job.keys, strict=True):
+                    pool._insert_block_hash(key, block, tokens)
+                self.hybrid.publish(
+                    job.request, job.checkpoint.units * self.hybrid.hash_size, job.tables, tier=1, cp=job.checkpoint
+                )
+            if not job.failed:
+                self.hybrid_d2h_blocks += len(job.destination)
+        finally:
+            if isinstance(job, SWAWriteback):
+                self._hybrid_pending_keys.difference_update(key for _, _, key, _ in job.positions)
+                self._hybrid_jobs.remove(job)
+            else:
+                job.checkpoint.storing = False
+                self._hybrid_jobs.remove(job.checkpoint)
+                pool.free_blocks(reversed(job.retained))
+                if job.failed and job.checkpoint.mixed_missing:
+                    self.hybrid._drop_checkpoint(job.checkpoint)
+            self._gpu_block_pool.free_blocks(reversed(job.source))
+            pool.free_blocks(reversed(job.destination))
 
     def hybrid_pending(self):
         return self.hybrid is not None and bool(self._hybrid_jobs)
@@ -341,14 +400,10 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
 
     def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int | None, bool]:
         if self.hybrid is not None:
-            prefix = self.hybrid.lookup(request)
-            if (
-                prefix.L != num_computed_tokens
-                or request.request_id in self.hybrid.restore_disabled
-                or self.hybrid.restore_mismatches.get(request.request_id) == self.hybrid.revision
-            ):
+            offer = self._hybrid_offer(request)
+            if offer.local != num_computed_tokens:
                 return 0, False
-            external = prefix.T - prefix.L
+            external = offer.total - offer.local
             return external, bool(external)
         tree = self._tree
         if tree is None:
@@ -427,9 +482,13 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         if self.hybrid is not None:
             finished = connector_output.finished_recving or set()
             failed = connector_output.failed_recving or set()
-            for rid in finished & failed:
-                self.hybrid.restore_disabled.add(rid)
-            connector_output.finished_recving = {rid for rid in finished if rid in self._reqs_to_load}
+            trace = self.policy_trace
+            for rid in finished & self._abandoned_reqs_to_load.keys():
+                if trace is not None:
+                    trace.ack_load(self._abandoned_reqs_to_load[rid].load_event, rid)
+                self._cleanup_load_request(rid)
+            connector_output.finished_recving = finished & self._reqs_to_load.keys()
+            self.hybrid.restore_disabled.update(connector_output.finished_recving & failed)
             meta = connector_output.kv_connector_worker_meta
             self._failed_hybrid_tickets.update(
                 set(getattr(meta, "failed_store_events", ())) & self._hybrid_tickets.keys()
@@ -437,7 +496,7 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
             if (index := tree.v8) is not None and index.v9 is not None:
                 for (direction, _), (size, elapsed) in getattr(meta, "dma_samples", {}).items():
                     index.v9.physical.observe_dma(direction, size, elapsed)
-            if (trace := self.policy_trace) is not None:
+            if trace is not None:
                 trace.counters["failed_receives"] += len(failed)
                 for rid in connector_output.finished_recving:
                     state = self._reqs_to_load[rid]
@@ -554,7 +613,16 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
 
     def reset(self) -> bool:
         if self.hybrid_pending():
-            return False
+            pending = {id(job): job for job in self._hybrid_writes}
+            for batch, _ in self._hybrid_tickets.values():
+                pending.update((id(job), job) for job in batch)
+            self._hybrid_writes.clear()
+            for job in pending.values():
+                job.failed = True
+                job.cursor = len(job.source)
+                if not job.pending:
+                    self._finish_hybrid_writeback(job)
         if self._tree is not None:
             self._tree.reset_loads()
-        return super().reset()
+        reset = super().reset()
+        return reset and not self.hybrid_pending()

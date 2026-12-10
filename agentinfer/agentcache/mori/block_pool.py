@@ -52,6 +52,17 @@ class MoriBlockPool(BlockPool):
             blocks.append(block)
         return blocks
 
+    def get_exact_cached_block(self, block_hash: BlockHash, group: int, tokens: int) -> KVCacheBlock | None:
+        blocks = self.get_cached_block(block_hash, [group])
+        if blocks:
+            (block,) = blocks
+            if (
+                block.block_hash == make_block_hash_with_group_id(block_hash, group)
+                and block.block_hash_num_tokens == tokens
+            ):
+                return block
+        return None
+
     def _insert_block_hash(
         self, block_hash_with_group_id: BlockHashWithGroupId, block: KVCacheBlock, num_tokens: int | None
     ) -> None:
@@ -94,9 +105,10 @@ class MoriBlockPool(BlockPool):
         super()._maybe_evict_cached_block(block)
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
+        evicted = super()._maybe_evict_cached_block(block)
         if self.hybrid_index is not None:
             self.hybrid_index.remove(self.hybrid_tier, block)
-        return super()._maybe_evict_cached_block(block)
+        return evicted
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         index = self._tier_index
@@ -191,8 +203,10 @@ class MoriBlockPool(BlockPool):
         index = self._tier_index
         if index is None:
             if self.hybrid_index is not None:
+                # Native managers can pad skipped positions without touching the null sentinel.
+                blocks = [block for block in blocks if not block.is_null]
                 for block in blocks:
-                    if not block.is_null and not block.ref_cnt:
+                    if not block.ref_cnt:
                         self.hybrid_index.pin_changed(self.hybrid_tier, block, ready=False)
             super().touch(blocks)
             return
@@ -217,12 +231,14 @@ class MoriBlockPool(BlockPool):
         """
         index = self._tier_index
         if index is None:
-            if self.hybrid_index is not None:
-                ordered_blocks = list(ordered_blocks)
-                for block in ordered_blocks:
-                    if not block.is_null and block.ref_cnt == 1:
-                        self.hybrid_index.pin_changed(self.hybrid_tier, block, ready=True)
-            super().free_blocks(ordered_blocks)
+            if self.hybrid_index is None:
+                super().free_blocks(ordered_blocks)
+                return
+            blocks = [block for block in ordered_blocks if not block.is_null]
+            super().free_blocks(blocks)
+            for block in blocks:
+                if not block.ref_cnt and block.pool is self:
+                    self.hybrid_index.pin_changed(self.hybrid_tier, block, ready=True)
             return
         # Identify blocks with hash (LRU cache) and without it (never match APC)
         blocks_to_evict_last = []

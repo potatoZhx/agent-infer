@@ -117,6 +117,10 @@ def _require_kv_layout(vllm_config, kv_cache_config) -> None:
     groups = kv_cache_config.kv_cache_groups
     full = [g.kv_cache_spec for g in groups if type(g.kv_cache_spec) is FullAttentionSpec]
     sparse = [g.kv_cache_spec for g in groups if type(g.kv_cache_spec) is not FullAttentionSpec]
+    if any(type(spec) is SlidingWindowSpec for spec in sparse) and any(type(spec) is MambaSpec for spec in sparse):
+        raise ValueError("MORI requires homogeneous sparse KV groups (SWA or align-mode Mamba)")
+    if full and any(type(spec) is SlidingWindowSpec and spec.block_size != full[0].block_size for spec in sparse):
+        raise ValueError("MORI SWA groups must share the Full-attention physical block size")
     valid_sparse = all(
         type(spec) is SlidingWindowSpec or type(spec) is MambaSpec and spec.mamba_cache_mode == "align"
         for spec in sparse

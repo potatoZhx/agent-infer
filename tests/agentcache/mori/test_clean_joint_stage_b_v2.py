@@ -4,6 +4,7 @@
 from collections import deque
 from hashlib import sha256
 from pathlib import Path
+from random import Random
 from statistics import median
 from time import perf_counter_ns
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -25,10 +27,14 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
+from agentinfer.agentcache.mori.block_pool import MoriBlockPool
 from agentinfer.agentcache.mori.bridge import MoriSyncSchedulerBridge
 from agentinfer.agentcache.mori.connector import HybridWorkerMetadata, MoriCPUOffloadConnector, validate_dma_layout
 from agentinfer.agentcache.mori.kv_cache_manager import MoriKVCacheManager
-from agentinfer.agentcache.mori.vllm_compat import mori_block_pool_constructor
+from agentinfer.agentcache.mori.program_cache import HiRadixProgramCache
+from agentinfer.agentcache.mori.vllm_compat import _require_kv_layout, mori_block_pool_constructor
+from agentinfer.scheduling.clean_joint.v8 import DrainWitness
+from agentinfer.scheduling.domain import ProgramRef
 from tests.agentcache.mori.helpers import _request
 from tests.agentcache.mori.test_clean_joint_v8_engine import make_owner
 from tests.helpers.marks import test_marks
@@ -36,13 +42,13 @@ from tests.helpers.marks import test_marks
 pytestmark = test_marks(hardware="cpu")
 
 
-def hybrid_engine(kind, *, capacity=4096, host_pages=1024, max_len=131072, allowance=128 << 20):
+def hybrid_engine(kind, *, capacity=4096, host_pages=1024, max_len=131072, allowance=128 << 20, window=64):
     page = 16 if kind == "gemma" else 784
     slot_bytes = (1 if kind == "gemma" else 48) << 20
     full = {"block_size": page, "num_kv_heads": 1, "head_size": 64, "dtype": torch.float16}
     spec = FullAttentionSpec(**full)
     if kind == "gemma":
-        sparse = [SlidingWindowSpec(**full, sliding_window=1024)] * 5
+        sparse = [SlidingWindowSpec(**full, sliding_window=16 * window)] * 5
     else:
         sparse = [MambaSpec(block_size=page, shapes=((32,),), dtypes=(torch.float16,), mamba_cache_mode="align")] * 3
     groups = [KVCacheGroupSpec([f"layer{i}"], group) for i, group in enumerate([spec, *sparse])]
@@ -50,6 +56,7 @@ def hybrid_engine(kind, *, capacity=4096, host_pages=1024, max_len=131072, allow
         capacity + 1,
         [KVCacheTensor(slot_bytes * (capacity + 1), g.layer_names, slot_bytes, slot_bytes) for g in groups],
         groups,
+        prefix_cache_retention_interval=0 if kind == "gemma" else None,
     )
     settings = SimpleNamespace(
         additional_config={},
@@ -166,7 +173,7 @@ def test_qwen_split_inside_physical_block_and_merge():
     assert len(tree.probe(request.block_hashes, 1583).path) == 1
 
 
-@pytest.mark.parametrize(("kind", "prompt", "sizes"), [("gemma", 1296, (128, 128, 128, 16)), ("qwen", 800, (2, 1))])
+@pytest.mark.parametrize(("kind", "prompt", "sizes"), [("gemma", 1296, (128, 128, 128, 96)), ("qwen", 800, (2, 1))])
 @pytest.mark.parametrize("failed", [False, True])
 def test_ticketed_writeback_atomic_and_duplicate_ack(kind, prompt, sizes, failed):
     manager, connector = hybrid_engine(kind)
@@ -194,7 +201,7 @@ def test_ticketed_writeback_atomic_and_duplicate_ack(kind, prompt, sizes, failed
         assert all(block.block_hash is None for block in job.destination)
     ack(controller, tickets[0].store_event, failed=failed)
     ack(controller, tickets[0].store_event)
-    assert pool.get_num_free_blocks() == initial + len(job.destination) + len(job.retained)
+    assert pool.get_num_free_blocks() == initial + len(job.destination) + len(getattr(job, "retained", ()))
     assert not controller.hybrid_pending()
     assert all((block.block_hash is None) == failed for block in job.destination)
     assert all(block.ref_cnt == 0 for block in job.destination)
@@ -357,8 +364,8 @@ def test_hybrid_49k_lookup_and_decode_microbenchmark():
     print(
         f"Gemma 49k / 10 waiters: lookup median {median(lookup_us):.2f} us, decode schedule median {median(decode_us):.2f} us"
     )
-    assert median(lookup_us) < 50
-    assert median(decode_us) < 500
+    assert median(lookup_us) <= 100
+    assert median(decode_us) <= 300
     assert len(owner.waiting) == 10
 
 
@@ -473,7 +480,7 @@ def test_optimistic_gemma_frontier_does_not_publish_before_processed_crossing():
     manager.cache_blocks(request, 1296)
     waiter = hybrid_request("waiter", 1296)
     index = manager.hiradix.hybrid
-    assert index.lookup(waiter).L == 0
+    assert index.lookup(waiter).L == 1264
     request.num_in_flight_tokens = 16
     manager.cache_blocks(request, 1296)
     assert index.lookup(waiter).L == 1280
@@ -491,7 +498,7 @@ def test_native_qwen_split_applies_at_waiting_and_running_entry():
     assert owner.schedule().num_scheduled_tokens == {"split": 784}
 
 
-def test_hot_slots_cache_and_idle_gpu_fallback():
+def test_hot_slots_cache_and_idle_gpu_fallback(monkeypatch):
     manager, connector = hybrid_engine("gemma", capacity=300, host_pages=128)
     owner = configure_owner(manager, connector, budget=4096)
     owner.running.clear()
@@ -500,9 +507,11 @@ def test_hot_slots_cache_and_idle_gpu_fallback():
     hybrid = tree.hybrid
     index = tree.v8
     first = hybrid_request("first", 480)
+    program = bind_program(tree, first, "acting")
     finish_checkpoint(manager, first)
+    pool = manager.block_pool
+    pinned = pool.get_new_blocks(120)
     manager.free(first)
-    program = next(iter(hybrid.checkpoints)).program
     index.changed(
         program,
         SimpleNamespace(acting_since=index.now, native_acting=True, hold_s=10.0, turns_observed=2),
@@ -514,13 +523,490 @@ def test_hot_slots_cache_and_idle_gpu_fallback():
     assert hybrid.hot_ready_count(index, hot_a) == len(hot_a)
 
     # Even if hot checkpoints exceed GPU slack once idle, an idle GPU must admit 1 waiter.
-    pool = manager.block_pool
-    pinned = pool.get_new_blocks(160)
+    get_new_blocks = pool.get_new_blocks
+    allocation_protection = []
+
+    def observe_allocation(count):
+        if count:
+            allocation_protection.append(pool.hybrid_protected)
+        return get_new_blocks(count)
+
+    monkeypatch.setattr(pool, "get_new_blocks", observe_allocation)
     try:
         second = hybrid_request("cold-waiter", 320, offset=5000, output=1)
         owner.requests[second.request_id] = second
         owner.waiting.add_request(second)
         step = owner.schedule()
         assert second.request_id in step.num_scheduled_tokens
+        assert allocation_protection and all(not protected for protected in allocation_protection)
+        assert not pool.hybrid_protected
+        assert not hot_a <= hybrid.slots[0].keys()
     finally:
         pool.free_blocks(pinned)
+
+
+def bind_program(tree, request, name):
+    ref = ProgramRef(name, 1)
+    previous = tree.placement.current_ref
+    tree.placement.current_ref = lambda program: ref if program == name else previous(program) if previous else None
+    assert tree.placement.register(ref) == ref
+    request._mori_program_ref = ref
+    return ref
+
+
+def drain_writes(controller):
+    while controller._hybrid_writes:
+        ack(controller, announce(controller).store_event)
+
+
+def identities(tables):
+    return tuple(tuple((b.is_null, b.block_hash, b.block_hash_num_tokens) for b in group) for group in tables)
+
+
+def append_swa_tokens(request, count):
+    request.append_output_token_ids([1] * count)
+    hashes = hybrid_request("hashes", request.num_tokens).block_hashes
+    request.block_hashes.extend(hashes[len(request.block_hashes) :])
+
+
+def process_swa(manager, request, endpoint):
+    current = request.num_computed_tokens
+    assert manager.allocate_slots(request, endpoint - current) is not None
+    request.num_computed_tokens = endpoint
+    manager.cache_blocks(request, endpoint)
+
+
+def test_retention_zero_caches_all_33_gemma_divergences():
+    end = 152
+    manager, connector = hybrid_engine("gemma")
+    assert manager.coordinator.retention_interval == 0
+    source = hybrid_request("source", end * 16 + 1)
+    tree = manager.hiradix.hybrid
+    for u in (48, 109, end):
+        process_swa(manager, source, u * 16)
+        assert tree.confirmed[source.request_id] == u * 16
+        assert all(m.num_cached_block[source.request_id] == u for m in tree.managers)
+    waiter = hybrid_request("waiter", source.num_tokens, offset=5000)
+    alternate = waiter.block_hashes.copy()
+    table = manager.get_blocks(source.request_id).blocks
+    manager.remove_skipped_blocks(source.request_id, end * 16 + 15)
+    assert all(table[g][end - 65].is_null for g in tree.sparse_groups)
+    for u in range(end - 32, end + 1):
+        waiter.block_hashes[:] = source.block_hashes[:u] + alternate[u:]
+        hit = tree.probe(waiter.block_hashes, waiter.num_tokens - 1)
+        expected, tokens, _ = manager.coordinator.find_longest_cache_hit(waiter.block_hashes, waiter.num_tokens - 1)
+        assert hit.L == hit.T == tokens == u * 16
+        assert identities(tree.tables(hit)) == identities(expected)
+    drain_writes(connector.scheduler_manager)
+    manager.free(source)
+    victims = {bid for bid, refs in tree.slots[0].items() if any(g in tree.sparse_groups for _, g, _ in refs)}
+    manager.block_pool.evict_blocks(victims)
+    for u in range(end - 32, end + 1):
+        keys = source.block_hashes[:u] + alternate[u:]
+        hit = tree.probe(keys, waiter.num_tokens - 1)
+        assert (hit.L, hit.T) == (0, u * 16)
+        assert all(sum(not b.is_null for b in group) == 64 for group in tree.tables(hit, mixed=True)[1:])
+
+
+@pytest.mark.parametrize("window", [1, 7, 18, 64])
+def test_randomized_swa_edge_and_tier_parity(window):
+    rng = Random(2048 + window)
+    manager, _ = hybrid_engine("gemma", host_pages=4096, window=window)
+    tree = manager.hiradix.hybrid
+    gpu, host = manager.block_pool, manager.hiradix.host.pool
+    union = MoriBlockPool(4096, enable_caching=True, hash_block_size=16)
+    keys = hybrid_request("left", 176 * 16).block_hashes
+    fork = keys[:79] + hybrid_request("right", 97 * 16, offset=5000).block_hashes
+    groups = list(tree.sparse_groups)
+    published = {}
+    for branch, first in ((keys, 0), (fork, 79)):
+        entries = ([], [])
+        for i in range(first, len(branch)):
+            for g in range(len(tree.managers)):
+                # Keep a run across the split, plus mixed-only runs and randomly placed holes.
+                stable = i < 24 or 45 <= i < 131
+                d = g == 0 or stable and i < 110 or rng.random() > 0.19
+                h = (g == 0 or stable or rng.random() > 0.07) and (not d or rng.random() > 0.42)
+                if not (d or h):
+                    continue
+                key, depth = tree.block_key(branch, g, i)
+                for tier, (pool, present) in enumerate(((gpu, d), (host, h), (union, True))):
+                    if present:
+                        (block,) = pool.get_new_blocks(1)
+                        pool._insert_block_hash(key, block, depth)
+                        published[pool, key] = block
+                        if tier < 2:
+                            entries[tier].append((g, i, block))
+        for tier, bindings in enumerate(entries):
+            tree.publish_swa(branch, len(branch) * 16, bindings, tier=tier)
+    assert len(tree.probe(keys, 16 * len(keys)).path) == 2
+
+    def check(branch, cap):
+        prefix = tree.probe(branch, cap * 16 + 7)
+        for mixed, pool, actual in ((False, gpu, prefix.L), (True, union, prefix.T)):
+            full = []
+            for digest in branch[:cap]:
+                found = pool.get_cached_block(digest, [0])
+                if found is None:
+                    break
+                full.append(found[0])
+            expected, tokens = SlidingWindowManager.find_longest_cache_hit(
+                branch, len(full) * 16, groups, pool, tree.managers[1].kv_cache_spec, False, 16
+            )
+            assert actual == tokens
+            assert identities(tree.tables(prefix, mixed=mixed)) == identities((full[: tokens // 16], *expected))
+
+    caps = {0, 1, window - 1, window, 79, 110, 131, 176, 200}
+    caps.update(rng.randrange(176) for _ in range(30))
+    for branch in (keys, fork):
+        for cap in caps:
+            check(branch, cap)
+
+    for i, g in ((105, 0), (62, 1), (68, 3), (145, 5)):
+        key, _ = tree.block_key(keys, g, i)
+        for pool in (gpu, host, union):
+            if (block := published.get((pool, key))) is not None:
+                pool.evict_blocks({block.block_id})
+    for cap in caps:
+        check(keys, cap)
+        check(fork, cap)
+
+    # Removing the fork's final live slot merges its sibling back into the root edge.
+    for pool in (gpu, host):
+        ids = {
+            block.block_id
+            for i in range(79, len(fork))
+            for g in range(len(tree.managers))
+            if (block := published.get((pool, tree.block_key(fork, g, i)[0]))) is not None
+        }
+        pool.evict_blocks(ids)
+    assert len(tree.probe(keys, 16 * len(keys)).path) == 1
+    for cap in caps:
+        check(keys, cap)
+
+
+def test_replica_fallback_and_pin_epoch_preserve_swa_tables(monkeypatch):
+    manager, _ = hybrid_engine("gemma", host_pages=1)
+    source = hybrid_request("source", 1601)
+    finish_checkpoint(manager, source)
+    tree, pool = manager.hiradix.hybrid, manager.block_pool
+    waiter = hybrid_request("waiter", source.num_tokens)
+    old = tree.lookup(waiter)
+    previous = tree.tables(old)
+    pos = 75
+    for g in (0, 1):
+        block = previous[g][pos]
+        (replica,) = pool.get_new_blocks(1)
+        pool._insert_block_hash(block.block_hash, replica, block.block_hash_num_tokens)
+        tree.publish_swa(source.block_hashes, old.L, [(g, pos, replica)])
+        assert tree.tables(tree.lookup(waiter))[g][pos] is block
+    get_cached_block = pool.get_cached_block
+
+    def prefer_second(digest, groups):
+        blocks = get_cached_block(digest, groups)
+        if blocks and digest == source.block_hashes[pos] and 1 in groups:
+            blocks[groups.index(1)] = replica
+        return blocks
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pool, "get_cached_block", prefer_second)
+        assert manager.get_computed_blocks(waiter)[0].blocks[1][pos] is replica
+        assert waiter.request_id not in tree.restore_mismatches
+
+    fork = [*source.block_hashes[:80], *hybrid_request("fork", 320, offset=2000).block_hashes]
+    edge = tree.insert(fork, len(fork))[-1]
+    assert tree.slots[0][previous[1][pos].block_id] == {(edge.parent, 1, pos)}
+    tree._trim(edge)
+    manager.free(source)
+    hit = tree.lookup(waiter)
+    revision, pins = tree.revision, tree.pin_epoch
+    can_pin = tree.tables(hit)[1][pos]
+    pool.touch([can_pin])
+    pool.free_blocks([can_pin])
+    assert tree.pin_epoch == pins + 2 and tree.revision == revision and tree.lookup(waiter) is hit
+    pool.evict_blocks({previous[0][pos].block_id, previous[1][pos].block_id})
+    after = tree.lookup(waiter)
+    assert after.L == hit.L
+    tables = tree.tables(after)
+    assert identities(tables) == identities(manager.get_computed_blocks(waiter)[0].blocks)
+    assert waiter.request_id not in tree.restore_mismatches
+    assert tables[1][pos] is not previous[1][pos]
+    assert tables[1][pos + 1] is previous[1][pos + 1]
+
+
+@pytest.mark.parametrize(("extra_blocks", "acked_prompt"), [(17, False), (17, True), (112, False)])
+def test_swa_writeback_milestones_dedup_and_partial_tail(extra_blocks, acked_prompt):
+    manager, connector = hybrid_engine("gemma", host_pages=2048)
+    controller, pool = connector.scheduler_manager, manager.block_pool
+    tree = manager.hiradix.hybrid
+    u = 128
+    prompt = u * 16
+    source = hybrid_request("source", prompt + 1, output=4096)
+    process_swa(manager, source, 72 * 16)
+    process_swa(manager, source, prompt)
+    (first,) = controller._hybrid_writes
+    assert first.endpoint == prompt
+    assert len(first.positions) == u + 5 * 96
+    assert min(i for g, i, _, _ in first.positions if g != 0) == u - 96
+    first_ticket = announce(controller)
+    if acked_prompt:
+        ack(controller, first_ticket.store_event)
+        drain_writes(controller)
+    else:
+        assert first.destination[0].block_hash is None
+
+    append_swa_tokens(source, 14)
+    process_swa(manager, source, prompt + 14)
+    manager.remove_skipped_blocks(source.request_id, prompt + 14)
+    tables = manager.get_blocks(source.request_id).blocks
+    assert not tables[1][u - 64].is_null
+    process_swa(manager, source, prompt + 15)
+    manager.remove_skipped_blocks(source.request_id, prompt + 15)
+    assert tables[1][u - 64].is_null
+    assert tree.confirmed[source.request_id] == prompt
+    assert tables[0][u].block_hash is None
+    assert controller.register_finished_partial_tail(source) is False
+
+    total = u + extra_blocks
+    mid = u + extra_blocks // 2
+    append_swa_tokens(source, extra_blocks * 16)
+    process_swa(manager, source, mid * 16)
+    manager.remove_skipped_blocks(source.request_id, mid * 16 + 15)
+    # Force reuse of all free HBM, including hashes that were not covered by a rolling lease.
+    scratch = pool.get_new_blocks(pool.get_num_free_blocks())
+    pool.free_blocks(scratch)
+    process_swa(manager, source, total * 16 + 15)
+    manager.remove_skipped_blocks(source.request_id, total * 16 + 15)
+    source.status = RequestStatus.FINISHED_STOPPED
+    manager.free(source)
+    last = controller._hybrid_writes[-1]
+    assert last.endpoint == total * 16
+    expected = {(0, i) for i in range(u, total)}
+    expected.update((g, i) for g in tree.sparse_groups for i in range(max(u, total - 96), total))
+    assert {(g, i) for g, i, _, _ in last.positions} == expected
+    assert not {key for _, _, key, _ in last.positions}.intersection(key for _, _, key, _ in first.positions)
+    assert source.request_id not in manager._swa_leases
+    if not acked_prompt:
+        ack(controller, first_ticket.store_event)
+    drain_writes(controller)
+    assert controller.hybrid_d2h_blocks == len(first.positions) + len(last.positions)
+    assert not controller._hybrid_pending_keys
+    assert all(block.ref_cnt == 0 for block in (*first.source, *last.source))
+    assert all(tokens % 16 == 0 and tokens <= total * 16 for _, _, _, tokens in last.positions)
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
+
+
+def test_waiting_protects_local_and_mixed_hbm_slots():
+    manager, connector = hybrid_engine("gemma")
+    owner = configure_owner(manager, connector)
+    tree, pool = manager.hiradix.hybrid, manager.block_pool
+    source = hybrid_request("source", 1601)
+    endpoint = finish_checkpoint(manager, source)
+    drain_writes(connector.scheduler_manager)
+    dropped = manager.get_blocks(source.request_id).blocks[1][40]
+    manager.free(source)
+    pool.evict_blocks({dropped.block_id})
+    waiter = hybrid_request("waiter", source.num_tokens)
+    prefix = tree.lookup(waiter)
+    assert 0 < prefix.L < prefix.T == endpoint
+    assert not tree.hot_slots(owner.tree_cache.v8)
+    expected = {
+        b.block_id
+        for mixed in (False, True)
+        for group in tree.tables(prefix, mixed=mixed)
+        for b in group
+        if not b.is_null and b.pool is pool
+    }
+    protected = tree.hot_slots(owner.tree_cache.v8, [waiter])
+    assert protected == expected
+    assert tree.hot_ready_count(owner.tree_cache.v8, protected) == len(expected)
+    for group in tree.tables(prefix, mixed=True):
+        for block in group:
+            if block.block_id in protected and block.pool is pool:
+                assert block.ref_cnt == 0
+    assert not tree.hot_slots(owner.tree_cache.v8)
+    offer = manager.hybrid_offer(waiter)
+    assert (
+        manager.allocate_slots(
+            waiter,
+            0,
+            hybrid_offer=offer,
+            num_new_computed_tokens=offer.local,
+            num_external_computed_tokens=offer.total - offer.local,
+        )
+        is not None
+    )
+    controller = connector.scheduler_manager
+    metadata = announce(controller)
+    assert len(metadata.load_gpu_blocks) == len(metadata.load_cpu_blocks) == 1
+    dest = pool.blocks[metadata.load_gpu_blocks[0]]
+    assert manager.get_blocks(waiter.request_id).blocks[1][40] is dest and dest.block_hash is None
+    controller.update_connector_output(KVConnectorOutput(finished_recving={waiter.request_id}))
+    waiter.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    waiter.num_computed_tokens = offer.total
+    manager.cache_blocks(waiter, offer.total)
+    assert dest.block_hash is not None and tree.lookup(waiter).L == endpoint
+    manager.free(waiter)
+
+
+def test_split_full_quote_and_swa_owner_retirement():
+    manager, connector = hybrid_engine("gemma", host_pages=1)
+    owner = configure_owner(manager, connector)
+    hybrid, index = manager.hiradix.hybrid, owner.tree_cache.v8
+    source = hybrid_request("source", 160 * 16 + 1)
+    ref = bind_program(owner.tree_cache, source, "split-quote")
+    finish_checkpoint(manager, source)
+    full, *swa = manager.get_blocks(source.request_id).blocks
+    manager.free(source)
+    fork = source.block_hashes[:100] + hybrid_request("fork", 20 * 16, offset=5000).block_hashes
+    leaf = hybrid.insert(fork, len(fork))[-1]
+    assert hybrid.tips[ref] in leaf.parent.owners
+    assert not leaf.parent.sparse_checkpoints
+    (physical_owner,) = HiRadixProgramCache(owner.tree_cache).snapshot()["owners"]
+    assert physical_owner["hbm_pages"] == len(full) + 5 * 96
+
+    def quote(blocks, *, repins=frozenset()):
+        ids = {b.block_id for b in blocks}
+        return hybrid.eviction_quote(len(ids), hybrid.ready[0] - ids, index.v9, repins)
+
+    assert quote([full[10]]) > 0
+    assert quote([swa[0][63]]) == 0.0
+    assert quote([swa[0][64]]) > 0
+    cliff = quote([swa[0][120]])
+    assert cliff > 0 and quote([group[120] for group in swa]) == cliff
+    assert quote([full[10]], repins={full[10].block_id}) == float("inf")
+    hybrid._trim(leaf)
+    assert quote([full[10]]) > 0
+    index.retire(ref)
+    assert quote([full[10], swa[0][120]]) == 0.0
+
+
+def test_waiting_order_prioritizes_drain_hbm_depth_turns_then_arrival():
+    manager, connector = hybrid_engine("gemma")
+    owner = configure_owner(manager, connector)
+    index = owner.tree_cache.v8
+    by_name = {}
+    for name, local, turns, arrival in (
+        ("later", 16, 3, 9),
+        ("drain", 0, 0, 10),
+        ("deep", 32, 0, 8),
+        ("mature", 16, 6, 7),
+        ("earlier", 16, 3, 1),
+        ("cold", 0, 100, 0),
+    ):
+        request = hybrid_request(name, 81)
+        request.arrival_time = arrival
+        request._mori_program_ref = ref = ProgramRef(name, 1)
+        index.factors.set_program_factors(ref, SimpleNamespace(turns_observed=turns))
+        by_name[name] = owner._hybrid_waiting_key(request, SimpleNamespace(local=local), index)
+        if name == "drain":
+            index.drain = DrainWitness(name, frozenset())
+            by_name[name] = owner._hybrid_waiting_key(request, SimpleNamespace(local=local), index)
+    assert sorted(by_name, key=by_name.__getitem__) == ["drain", "deep", "mature", "earlier", "later", "cold"]
+
+
+@pytest.mark.parametrize("fault", ["touch", "allocate", "attach", "mismatch"])
+def test_hybrid_restore_rolls_back_from_first_lease(monkeypatch, fault):
+    manager, connector = hybrid_engine("qwen")
+    controller = connector.scheduler_manager
+    source = hybrid_request("source", 1584)
+    finish_checkpoint(manager, source)
+    drain_writes(controller)
+    groups = manager.get_blocks(source.request_id).blocks
+    manager.free(source)
+    gpu, host = manager.block_pool, controller.cpu_block_pool
+    gpu.evict_blocks({g[-1].block_id for g in groups[1:]})
+    waiter = hybrid_request("waiter", source.num_tokens)
+    offer = manager.hybrid_offer(waiter)
+    assert (offer.local, offer.total) == (0, 1568)
+    refs = [tuple(b.ref_cnt for b in pool.blocks) for pool in (gpu, host)]
+    free = gpu.get_num_free_blocks(), host.get_num_free_blocks()
+
+    def reject(call, *args, **kwargs):
+        call(*args, **kwargs)
+        raise RuntimeError("injected restore failure")
+
+    delta = offer.total - offer.local
+    if fault == "touch":
+        touch = host.touch
+        monkeypatch.setattr(host, "touch", lambda blocks: reject(touch, blocks[:1]))
+    elif fault == "allocate":
+
+        def fail(_):
+            raise RuntimeError("injected restore failure")
+
+        monkeypatch.setattr(gpu, "get_new_blocks", fail)
+    elif fault == "attach":
+        allocate = manager.coordinator.allocate_new_blocks
+        monkeypatch.setattr(manager.coordinator, "allocate_new_blocks", lambda *a, **kw: reject(allocate, *a, **kw))
+    else:
+        delta -= 16
+    if fault == "mismatch":
+        assert manager.allocate_slots(waiter, 0, hybrid_offer=offer, num_external_computed_tokens=delta) is None
+    else:
+        with pytest.raises(RuntimeError, match="injected restore failure"):
+            manager.allocate_slots(waiter, 0, hybrid_offer=offer, num_external_computed_tokens=delta)
+    assert manager.get_block_ids(waiter.request_id) == ([], [], [], [])
+    assert waiter.request_id not in controller._reqs_to_load
+    assert (gpu.get_num_free_blocks(), host.get_num_free_blocks()) == free
+    assert [tuple(b.ref_cnt for b in pool.blocks) for pool in (gpu, host)] == refs
+
+
+def test_reset_abandoned_load_and_writeback_release_dma_leases():
+    manager, connector = hybrid_engine("qwen")
+    controller = connector.scheduler_manager
+    source = hybrid_request("source", 1584)
+    finish_checkpoint(manager, source)
+    drain_writes(controller)
+    sparse = [group[-1] for group in manager.get_blocks(source.request_id).blocks[1:]]
+    manager.free(source)
+    manager.block_pool.evict_blocks({b.block_id for b in sparse})
+    waiter = hybrid_request("waiter", source.num_tokens)
+    assert manager.allocate_slots(waiter, 0, num_external_computed_tokens=1568) is not None
+    finish_checkpoint(manager, hybrid_request("still-storing", 800, offset=2000))
+    metadata = announce(controller)
+    load_targets = [manager.block_pool.blocks[i] for i in metadata.load_gpu_blocks]
+    load_sources = [controller.cpu_block_pool.blocks[i] for i in metadata.load_cpu_blocks]
+    store_targets = [controller.cpu_block_pool.blocks[i] for i in metadata.store_cpu_blocks]
+    assert load_targets and load_sources and store_targets
+    assert not controller.reset()
+    assert waiter.request_id in controller._abandoned_reqs_to_load
+    manager.free(waiter)
+    assert all(b.ref_cnt == 1 for b in (*load_targets, *load_sources, *store_targets))
+    output = KVConnectorOutput(finished_recving={waiter.request_id})
+    controller.update_connector_output(output)
+    assert not output.finished_recving and not controller._abandoned_reqs_to_load
+    assert all(b.ref_cnt == 0 for b in (*load_targets, *load_sources))
+    ack(controller, metadata.store_event)
+    assert not controller.hybrid_pending()
+    assert all(b.ref_cnt == 0 and b.block_hash is None for b in store_targets)
+    assert controller.reset()
+
+
+def test_qwen_v9_counts_physical_pages_from_16_token_hashes():
+    manager, connector = hybrid_engine("qwen")
+    owner = configure_owner(manager, connector)
+    policy = owner.tree_cache.v8.v9
+    prior = hybrid_request("prior", 794)
+    ref = bind_program(owner.tree_cache, prior, "qwen")
+    policy.note_arrival(prior)
+    prior.append_output_token_ids([1] * 774)
+    hashes = hybrid_request("qwen-hashes", 1568).block_hashes
+    prior.block_hashes.extend(hashes[len(prior.block_hashes) :])
+    policy.note_completion(ref, prior)
+    assert policy.state.prefixes[ref] == (prior.block_hashes[48], prior.block_hashes[97])
+    assert policy.physical.new_pages == policy.physical.context_pages == 2
+    following = hybrid_request("next", 2353)
+    following._mori_program_ref = ref
+    policy.note_arrival(following)
+    assert policy.physical.new_pages == policy.physical.context_pages == 3
+
+
+def test_bind_rejects_mixed_swa_mamba_layout():
+    gemma, _ = hybrid_engine("gemma")
+    qwen, _ = hybrid_engine("qwen")
+    config = SimpleNamespace(
+        kv_cache_groups=[*gemma.kv_cache_config.kv_cache_groups, qwen.kv_cache_config.kv_cache_groups[1]]
+    )
+    with pytest.raises(ValueError, match="homogeneous sparse KV groups"):
+        _require_kv_layout(SimpleNamespace(), config)

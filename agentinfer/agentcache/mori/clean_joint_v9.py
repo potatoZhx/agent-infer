@@ -74,18 +74,19 @@ class NativeV9:
         self.last_forward = now
 
     def note_arrival(self, request):
-        ref = request_program(request)
-        reused = self.state.observe_prefix(ref, request.block_hashes) if ref else 0
+        ref, stride = request_program(request), self.tree.page_size // self.tree.device.pool.hash_block_size
+        hashes = request.block_hashes[stride - 1 :: stride] if stride > 1 else request.block_hashes
+        reused = self.state.observe_prefix(ref, hashes) if ref else 0
         self.physical.new_pages += (added := request.num_prompt_tokens // self.tree.page_size - reused)
         self.physical.context_pages += added
 
     def note_completion(self, ref, request):
-        depth, out = request.num_tokens // self.tree.page_size, request.num_output_tokens // self.tree.page_size
-        self.physical.context_pages += out
+        page, stride = self.tree.page_size, self.tree.page_size // self.tree.device.pool.hash_block_size
+        self.physical.context_pages += (out := request.num_tokens // page - request.num_prompt_tokens // page)
         self.physical.new_pages += out
         self.output_estimate = ema(self.output_estimate, request.num_output_tokens)
         if ref is not None:
-            self.state.prefixes[ref] = tuple(request.block_hashes[:depth])
+            self.state.prefixes[ref] = tuple(request.block_hashes[stride - 1 :: stride])
 
     def report(self, _page_bytes):
         return native_v9_report(self)
