@@ -10,7 +10,9 @@
 
 ---
 
-> **当前修订 `v1.4 — R6.3d Run 8h`（2026-12-10，Commit `a1ffb99`）**。针对 `1c465ce` 在 `AgentX 64/32` 暴露的高批宽拖延悖论（$B=7.58$ 下 `batching_gain == 0` 导致 13 次 `80 s` 阻塞）与 `index.offers`/`last_match` 缓存逐 token 失效问题，`R6.3d` 采用 `gain = min(remaining, first) * t0`、与 4 s 周期对齐的 `max(4.0, b_dma)` DRAM 破冰宽限、修复 `_commit` 拒单回落 `no_admit` 并新增 `prefix_revision`/`offer_revision` 缓存去抖。`500` 行与 `v8.py` 锁定、`392` Ruff、`175 passed` pytest、Gemma/Qwen3.8 10k 几何及 SWE 2,435 闭环（**`3,073.128 s`，净胜 V8.8 `-91.04 s`**）全绿；`AgentX64` 虚拟提速 **`-65.17 s`**、总排队降 **`84.2%`**。**Stage A L20X GPU 回放暂停待用户确认。** 证据 `../b0_diagnostics/d3-r63d-run8h-cpu-e29a7c14/`。
+> **当前修订 `v2.0 — Stage B Hybrid Architecture`（2026-12-10，三方架构收敛）**。承接 `Stage A R6.3d (a1ffb99)` 冻结里程碑与并行分支 [`local/mori-hybrid-safe @ eb49937`](file:///data/zx/agent-kvc/.worktrees/mori-hybrid-safe) 的 `v4.1 / attempt 07` L20X 实测取证，确立 **Stage B CleanJoint 混合注意力系统架构**：① **分叉拓扑**：自 `eb49937` 派生工作树 `local/clean-joint-stage-b-hybrid`，直接复用已验证的 `HybridHiRadix`（权威查找 + `(node, group)` 分歧恢复）、`HybridKVAdmissionBudget` 与混合测试集，迁入 `CleanJoint` 单决策经济器（对比早期 `Model β` 仅做旁路查表的设计演进）；② **单门统一裁决**：废除 L3 `admission_room` 阻塞与恐慌 `force_cold`，统一至 L2 单快照（含 `WAITING_FOR_REMOTE_KVS` 在途恢复与全局 `max_in_flight_tokens`）；③ **3-Zone 字节加权定价 + 不变量 A/B**：Zone 0 免费覆盖过期稀疏槽，Zone 1a 有界尾部降级，Zone 1b 按存活跨度重算悬崖定价并在冷驱逐时原子闭合回收、修 `_full_priority` 任意组备份判定并禁止静默 `unbacked_overflow` 丢弃；④ **全双工分向 DMA 与请求局部 Decode 让步**：拆分独立 H2D/D2H 工作线程与流、按字节约束 D2H 批量、清理异步备份死锁门限并预留 `decode_headroom`。详情见 [§7](#7-stage-b-混合注意力统一架构规范v20基于-localmori-hybrid-safe--eb49937)。
+
+> **历史修订 `v1.4 — R6.3d Run 8h`（2026-12-10，Commit `a1ffb99`，Stage A 冻结基线）**。针对 `1c465ce` 在 `AgentX 64/32` 暴露的高批宽拖延悖论（$B=7.58$ 下 `batching_gain == 0` 导致 13 次 `80 s` 阻塞）与 `index.offers`/`last_match` 缓存逐 token 失效问题，`R6.3d` 采用 `gain = min(remaining, first) * t0`、与 4 s 周期对齐的 `max(4.0, b_dma)` DRAM 破冰宽限、修复 `_commit` 拒单回落 `no_admit` 并新增 `prefix_revision`/`offer_revision` 缓存去抖。`500` 行与 `v8.py` 锁定、`392` Ruff、`175 passed` pytest、Gemma/Qwen3.8 10k 几何及 SWE 2,435 闭环（**`3,073.128 s`，净胜 V8.8 `-91.04 s`**）全绿；`AgentX64` 虚拟提速 **`-65.17 s`**、总排队降 **`84.2%`**。已加注标签 `clean-joint-stage-a-r63d` 并归档至 `local/clean-joint-artifacts-20261203`。证据 `../b0_diagnostics/d3-r63d-run8h-cpu-e29a7c14/`。
 
 > **历史修订 `v1.3 — R6.3c Run 7c`（2026-12-10）**。DCO 签署提交 `1c465ce` 在 L20X GPU 7 上完成两项实机测试：**`SWE 32/16` 全量完赛 makespan = `2,342.501 s`（净胜 `V8.8` Parity 基线 `-54.33 s`）**；随后补测 **`AgentX 64/32` 在 `2,150/2,151` 步时因 `sched p95 = 3.38 ms / p99 = 15.38 ms`、`quote p99 = 404.3 µs` 拖高时延，触发 `live_makespan_lower_bound_s = 2,246.321 s > 2,228.08 s` 护栏中止**（尽管局部复用 `94.540%`、`0` 抢占/`0` 未来读取）。证据 `../b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe/swe/attempt-01/metrics.json`、`../b0_diagnostics/d3-r63c-run7c-agentx-gpu-e18fc19e/agentx-abort-metrics.json`。
 
@@ -39,7 +41,8 @@
 | `v1.1 · R6.2 Run 4` | 2026-12-09 | `427f0a0` | Bellman 前缀损失、ACTING 限幅与衰减、HBM 单独热度增益、Host 可负担性与二分报价。605 项测试通过，SWE 及几何报价性能仍超限，D3 未提交。证据 `../b0_diagnostics/d3-r62-run4-cpu-si8PNPqt/candidate-commit.txt:1-14`、`../b0_diagnostics/d3-r62-run4-cpu-si8PNPqt/run4-gates.json:5-47`。 |
 | **`v1.2 · R6.3b Run 6c`** | **2026-12-10** | **`bfe64bd`** | **CPU 门禁全线通关**：对齐 `config.py` 中 `v9` 与 `V8` 阈值、删除非热 `bypass`、修复零损失 Tier-0 回收与常驻 Decode 重试、`prefix_revision`/单调 `no_admit` 与统一 `reclaimable`/`bucket not in prices` 增量报价（`499` 行，`v8.py` 锁定，`103` 测试与 `392` Ruff 全过）。SWE 2,435 **`3,141.38 s`**（胜 V8.8 `-22.79 s`, `q99=16.4 µs`, `s95=142.9 µs`, `s99=4.38 ms`），Gemma/Qwen3.8 `q99=7.17/12.32 µs`、`s99=791.7/790.0 µs`；L20X GPU 7 SWE 于 `2,410/2,435` 触发 `2,461.88 s > 2,420.83 s` 止损。 |
 | **`v1.3 · R6.3c Run 7c`** | **2026-12-10** | **`1c465ce`** | **实卡 SWE Parity 大胜 & AgentX 调度 CPU 瓶颈定位**：CPU SWE **`3,149.57 s`**，Gemma/Qwen3.8 `q99=7.32/13.66 µs`。**L20X GPU 7 `SWE 32/16` 实测 `2,342.501 s`（胜 V8.8 Parity `-54.33 s`，`87.813%` 复用，`0` 抢占，`sched p95=311.7 µs / p99=7.05 ms`）**，仅 `nvidia-smi` 偶发超时致 `gpu_isolation=false`；随后补测 **`AgentX 64/32` 达 `94.540%` 复用、`0` 抢占，但 `sched p95=3.38 ms / p99=15.38 ms`、`quote p99=404.3 µs` 致 `2,150/2,151` 步时下界 `2,246.321 s` 超护栏中止**。 |
-| **`v1.4 · R6.3d Run 8h`** | **2026-12-10** | **`a1ffb99`** | **高并发拖延悖论修复 & 全线 CPU 门禁通关（GPU 暂停待审）**：`min(rem, first) * t0` + 周期对齐 `max(4.0, b_dma)` 有界 DRAM 破冰 + Line-319 `_commit` 拒单回落 `no_admit` + `prefix_revision`/`offer_revision` 缓存去抖（`500` 行、`v8.py` 锁定、`392` Ruff、`175` 测试全过）。SWE CPU **`3,073.128 s`**（胜 V8.8 **`-91.04 s`**, `q99=10.17 µs`, `s95=136.9 µs`, `s99=3.85 ms`, `rej=26`），Gemma/Qwen3.8 复测 **`q99=6.76/12.02 µs`**、**`s99=810.8/795.4 µs`**；AgentX64 虚拟 **`1,817.99 s`**（`-65.17 s` vs `1c465ce`, `w_ge60=0`, 排队降 `84.2%`）。 |
+| **`v1.4 · R6.3d Run 8h`** | **2026-12-10** | **`a1ffb99`** | **高并发拖延悖论修复 & 全线 CPU 门禁通关（Stage A 冻结）**：`min(rem, first) * t0` + 周期对齐 `max(4.0, b_dma)` 有界 DRAM 破冰 + Line-319 `_commit` 拒单回落 `no_admit` + `prefix_revision`/`offer_revision` 缓存去抖（`500` 行、`v8.py` 锁定、`392` Ruff、`175` 测试全过）。SWE CPU **`3,073.128 s`**（胜 V8.8 **`-91.04 s`**, `q99=10.17 µs`, `s95=136.9 µs`, `s99=3.85 ms`, `rej=26`），Gemma/Qwen3.8 复测 **`q99=6.76/12.02 µs`**、**`s99=810.8/795.4 µs`**；AgentX64 虚拟 **`1,817.99 s`**（`-65.17 s` vs `1c465ce`, `w_ge60=0`, 排队降 `84.2%`）。 |
+| **`v2.0 · Stage B Hybrid Spec`** | **2026-12-10** | **`eb49937` $\to$ `local/clean-joint-stage-b-hybrid`** | **Stage B 混合注意力统一规范收敛**：由 `mori-hybrid-safe`（`v4.1` + `attempt 07` 实证根因）派生 Stage B 分支，`HybridHiRadix` 权威接管查找与 `(node, group)` 分歧恢复，退役 L3 准入阻塞与 `force_cold`，确立 3-Zone 字节加权经济模型（不变量 A/B）、分向全双工 H2D/D2H 工作线程及请求局部 Decode 让步；目标运行 B1 (`Gemma3 40/20 Cell B`, `49,151` 槽) 与 B2 (`Qwen3.8 64/32`, `1,483` 槽) 各 1 组实卡验证。 |
 
 ---
 
@@ -354,3 +357,33 @@ $$\text{bucket.dev\_backed} + \text{bucket.dev\_unbacked} \equiv \text{bucket.re
    - **SWE 32/16**：`≤ 2,420.83 s` 护栏（Parity/Beat 目标 `≤ 2,396.86 s`）、`0` 抢占、`sched_cpu_ns p99 < 1 ms`；
    - **AgentX 64/32**：`≤ 2,228.08 s` 护栏（Parity/Beat 目标 `≤ 2,206.02 s`）、`0` 抢占、`sched_cpu_ns p99 < 1 ms`。
 4. **Gate 4 — Stage B1 (`Gemma-3 12B`) & B2 (`Qwen3.8-27B`)**：将已验证的 `Model β` 接缝合入 `v9` 联合调度，消除 `58%` 悬崖重算与 `148+` 运行时抢占，跑出多组混合注意力 AgentX 最终主表与消融证据。
+
+---
+
+## 7. Stage B 混合注意力统一架构规范（`v2.0`，基于 `local/mori-hybrid-safe @ eb49937`）
+
+### 7.1 代码分叉拓扑与设计演进说明
+- **分支基座选择**：自已通过 676 项 CPU 测试及 Gemma/Qwen3.8 物理卡 Parity 探针的 `local/mori-hybrid-safe @ eb49937` 派生工作树 `/data/zx/agent-kvc/.worktrees/clean-joint-stage-b-hybrid`（分支 `local/clean-joint-stage-b-hybrid`），直接复用意图验证完备的 `HybridHiRadix`、`HybridKVAdmissionBudget`、`HybridMoriKVCacheManager`、`HybridMoriHiCacheController`、`HybridMoriCPUOffloadConnector` 与混合注意力探针/回放套件，将 Stage A 验证定型的 `CleanJoint v9` 紧致经济核心迁入混合调度器（远低于把多组混合运行时逆向移植到密集分支的风险；同时明确注记：Dense 分支的 `scheduler.py:204-216` 原即拒绝多组输入，Stage B 实测需使用 `HybridHiRadix` 作为权威查表与分歧恢复规划器，是对早期 `Model β` 仅做旁路查表草图的架构升级）。
+- **L3 退役与单一准入决策**：
+  - 彻底移除 L3 [`program_cache.py`](file:///data/zx/agent-kvc/.worktrees/mori-hybrid-safe/agentinfer/agentcache/mori/runtime/program_cache.py) 的 `admission_room()` 阻塞、跨回合 `holder` 水位互殴及恐慌 `force_cold=True` 自毁检查点（解决 `attempt 07` 同 tick `0` 块倾倒与 L3/L2 互相踩踏）；L3 仅留轻量因果指标采集（`acting_since`、`turns_observed`、`p_cont`、`Survival` 与显式 `/programs/release` 通知）。
+  - L2 [`hybrid_scheduler.py`](file:///data/zx/agent-kvc/.worktrees/mori-hybrid-safe/agentinfer/agentcache/mori/engine/hybrid_scheduler.py) 持有唯一准入与逐出大脑：基于同一份 [`HybridKVAdmissionBudget`](file:///data/zx/agent-kvc/.worktrees/mori-hybrid-safe/agentinfer/agentcache/mori/engine/hybrid_kv/budget.py) 快照，纳入 **`RUNNING` + `WAITING_FOR_REMOTE_KVS`（#65938 锁定驻留） + 当前候选需求**，`claimed_sparse` 单次去重并仅扣减一次水印与全引擎共享 `max_in_flight_tokens` 瞬态包络（注意关闭丢失候选的 `include_blocks=False` 分歧恢复行冗余构造以控 `schedule() < 1.5 ms`）。
+  - 准入增益与温热破冰统一沿用 $G_{\text{first}}(r) = \min(D_r, d_{\text{first}})\, t_0$ 及周期对齐 $\max(4.0, b_{\text{dma}})$ 宽限，分歧温热条件升级为 `mixed_restorable_tokens >= 0.5 * prompt_tokens` 且 `host_restore_blocks > 0`、`host_free >= needed`。
+
+### 7.2 3-Zone `HybridHiRadix` 桶级定价与不变量保障
+1. **分组桶计数与 `O(K·G)` 报价**：在 [`hiradix.py`](file:///data/zx/agent-kvc/.worktrees/mori-hybrid-safe/agentinfer/agentcache/mori/engine/hybrid_kv/hiradix.py) `_HybridTierIndex` 维护全局 `O(1)` 的 **`zone0_free_sparse`**（无主、就绪、非钉死的过期稀疏槽）与每桶每组 `(dev_backed[g], dev_unbacked[g], host_only[g])`；报价曲线按 `4 s` 周期增量重排，`quote(need_full, need_sparse)` 扣减 `zone0_free_sparse` 后直接累加多组损失。
+2. **保护稀疏要塞（消除 `attempt 07` $\kappa = 1$ 塌方）**：
+   - 修复 `_full_priority` 仅测同组或任一组 GPU 副本语义错误，使未完整写回的 GPU 叶子正确计价；
+   - 实现**不变量 A（存活跨度重算悬崖分子）**与**不变量 B（精确计划对每个被毁检查点仅收一次至下一可执行边界的全量损失；一旦 DRAM 溢出冷丢弃任一 `sparse_deps(cp)` 块，必须原子级联回收该检查点的整个孤立闭包至 Zone 0）**，并**彻底移除静默丢弃 `unbacked_overflow`** 的退化逻辑。
+
+### 7.3 全双工分向 DMA 与请求局部 Decode 让步（消除 `attempt 07` `0%-SM` 冻结）
+1. **拆分全双工 H2D/D2H 工作队列**：打破 `vLLM SimpleCPUOffloadWorker`（`copy_backend.py:48-130`）单工作线程共用单条 `SimpleQueue()` FIFO 的序列化锁死，在混合卸载链路实现**H2D 与 D2H 双独立队列/双工作线程**（分别绑定已有 `load_stream` 与 `store_stream`），保持 `compute_done` 栅栏与各自方向完成序，并延续 `dma_pins` 至 ACK 完成。
+2. **按字节限制 D2H 批量 & 解除异步备份死锁**：将 `stage_evictions` 批量下限从“固定 `16` 槽”（在 Qwen `49 MiB/slot` 下变成 `784 MiB` 重锤）改为**按字节封顶**；移除 `offload.py` 中 `not _active_restore_pairs` 与 `host.free_reclaimable() > 0` 的双死锁门槛，允许在存在经济可淘汰冷 Host 叶子的前提下持续把回合末 `sparse_deps`（320 MB / 147 MB）异步写出至 DRAM。
+3. **预留 `decode_headroom` 与请求局部让步**：在全组预留立即可分配的 Decode 裕量；当运行中请求仍遇在途局部换出缺槽时，推进 `req_index` **仅跳过当前缺块请求、继续调度同一批内其余可前向的 RUNNING 请求**（绝不用单请求 D2H 冻结全车 Decode 导致 20 秒 `0%-SM`），保留原生抢占机制仅应对真实内存耗尽。
+
+### 7.4 Stage B 验收门禁与未运行项诚实声明
+- **物理启动检查**：启动阶段强制核验 [`run_agentx_cell.py`](file:///data/zx/agent-kvc/results/mori-hybrid-safe-20261207/run_agentx_cell.py) 中目标工作树路径与可用槽位数——`Gemma 3 12B IT Cell B` 精确 **`49,151`** 槽（须可容纳 `32,768` token 冷入口 `7,493` 瞬态槽及 `5 × 64` SWA 尾窗），`Qwen3.8-27B` 精确 **`1,483`** 槽（`49 MiB/slot`、`8,192` 步预算下严格保持 `784`-token 对齐与 `p + 9` 异步包络）。
+- **必过门禁（严格遵守 `23:00–05:00 CST` 禁用 GPU `0–3`）**：
+  1. CPU 单测与混合 Parity 探针（`probe_gemma3_restore`、`probe_qwen38_branches`）100% 确定性通过、`0` 抢占、`0` 未来读取；
+  2. **Stage B1 (`Gemma 3 12B IT`, `AgentX 40/20 Cell B`, 1 组实卡)**：目标全面击败 `Vanilla (3,038.60 s, 15 抢占)`、`PT (3,114.32 s, 1 抢占)` 与 `MORI 07 (5,226.46 s)`，保持 `0` 抢占与高 HBM/总命中；
+  3. **Stage B2 (`Qwen3.8-27B`, `AgentX 64/32`, 1 组实卡)**：目标击败 `Vanilla (12,535.68 s, 55 抢占)`、`PT (6,845.13 s, 23 抢占)`、`MORI 07 (8,489.65 s)` 并冲击优于 `MORI 04 (6,306.90 s)`，保持 `0` 抢占。
+- **未运行项声明**：截至 `v2.0` 文档创建，工作树 `local/clean-joint-stage-b-hybrid` 刚刚自 `eb49937` 初始化，Stage B CleanJoint 混合适配代码尚未编写，B1 与 B2 的 CleanJoint 实卡回放均**尚未执行**。
