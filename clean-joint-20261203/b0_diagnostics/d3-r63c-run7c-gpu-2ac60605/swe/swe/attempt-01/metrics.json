@@ -1,0 +1,132 @@
+{
+  "source": "/data/zx/agent-kvc/results/clean-joint-20261203/stage_a_v4/gpu_v9_20261209T213400Z_3469403/pair-01/swe/clean_joint",
+  "requests": 2435,
+  "tasks": 32,
+  "mk_s": 2342.501149,
+  "client_window_s": 2342.501149,
+  "wrapper_elapsed_s": 2384.680471394,
+  "slot_jct_s": 897.9121516951709,
+  "common_jct_s": 1290.5952709225,
+  "common_jct_basis": "monotonic cohort executor start to task return",
+  "out_tps": 193.3198624868636,
+  "ttft_s": {
+    "mean": 5.3967375485169145,
+    "p50": 0.681148724630475,
+    "p90": 12.545597774162887,
+    "p95": 30.929830181784734,
+    "p99": 74.67063849281517,
+    "max": 86.56435827538371
+  },
+  "hits_pct": {
+    "hbm": 66.43913860648404,
+    "dram": 21.373989695432886,
+    "total": 87.81312830191692
+  },
+  "gb": {
+    "h2d": 1731.256123392,
+    "d2h": 2237.476110336
+  },
+  "decode_batches": 249484,
+  "decode_batch_size": 1.8053943339051803,
+  "preemptions": 0,
+  "prom_preemptions": 0.0,
+  "future_oracle_reads": 0,
+  "gpu": {
+    "index": 7,
+    "uuid": "GPU-0e488755-d8ed-b688-81e7-8e377dc10fd5",
+    "name": "NVIDIA L20X",
+    "memory_total": "143771 MiB",
+    "worker_cuda_visible_devices": "7",
+    "engine_cuda_visible_devices": "GPU-0e488755-d8ed-b688-81e7-8e377dc10fd5",
+    "samples": 476,
+    "successful_samples": 475,
+    "failed_samples": 1,
+    "telemetry_coverage": 0.9978991596638656,
+    "unknown_gap_s": 18.311107423,
+    "unknown_intervals_ns": [
+      [
+        10841556872788823,
+        10841575183896246
+      ]
+    ],
+    "hardware_isolation_gaps": true,
+    "observed_competing_pids": [],
+    "competing_pids_detected": false,
+    "max_sample_gap_s": 18.311107423,
+    "utilization_p50": 100.0,
+    "sm_clock_p50_mhz": 1980.0,
+    "sampled_gpu_busy_s": 2061.349581405,
+    "throttle_samples": {
+      "0x0000000000000000": 337,
+      "0x0000000000000004": 138
+    },
+    "unclassified_compute_observations": 0
+  },
+  "prom_max_gap_s": 15.312234168,
+  "actions": {
+    "v9_action": 2435
+  },
+  "v9": {
+    "future_oracle_reads": 0,
+    "loser_plans": 0,
+    "max_winner_plans": 1,
+    "pos": 777,
+    "winner_plans": 1,
+    "winner_plans_total": 1747,
+    "plan_rejections": 0,
+    "plan_ns": {
+      "count": 1747,
+      "max": 45285941,
+      "p50": 1548564,
+      "p95": 9552851,
+      "p99": 20834917
+    },
+    "sched_cpu_ns": {
+      "count": 253454,
+      "max": 83156604,
+      "p50": 125515,
+      "p95": 311744,
+      "p99": 7053950
+    },
+    "inline_dma_ns": {
+      "count": 253454,
+      "max": 370634341,
+      "p50": 1,
+      "p95": 1,
+      "p99": 3526975
+    },
+    "pressured_sched_cpu_ns": {
+      "count": 1747,
+      "max": 83156604,
+      "p50": 9975792,
+      "p95": 35040014,
+      "p99": 51748008
+    },
+    "quote_ns": {
+      "count": 253454,
+      "max": 742832,
+      "p50": 1,
+      "p95": 1,
+      "p99": 125515
+    },
+    "turnover_horizon_s": {
+      "hbm": 13.136268538914308,
+      "dram": 107.89534189120329
+    },
+    "calibration": {
+      "t0": 0.003181925306011758,
+      "cb": 0.0020666829860039645,
+      "s_pf": 5.880425726313325,
+      "bw_h2d": 49216022681.41717,
+      "bw_d2h": 42936541826.62625
+    }
+  },
+  "git_commit": "1c465ce21fcd899d67e9a72ebff1362261137853",
+  "validation": {
+    "input_digests_and_request_roster": true,
+    "gpu_samples_with_no_competitors_or_unknown_gaps": false,
+    "no_preemptions": true,
+    "no_prometheus_counter_resets": true,
+    "plan_p99_within_1ms": false
+  }
+}

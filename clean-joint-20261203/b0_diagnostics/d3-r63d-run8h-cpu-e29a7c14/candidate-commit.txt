@@ -1,0 +1,16 @@
+a1ffb99ae139714c659ff0d4569921e4a4b172d5
+commit a1ffb99ae139714c659ff0d4569921e4a4b172d5
+Author:     Zhang Xuan <xuanzhang@mail.ustc.edu.cn>
+AuthorDate: Thu Dec 10 09:10:55 2026 +0800
+Commit:     Zhang Xuan <xuanzhang@mail.ustc.edu.cn>
+CommitDate: Thu Dec 10 09:10:55 2026 +0800
+
+    CleanJoint R6.3d: fix AgentX high-batch procrastination, prefix/offer cache churn, and commit-rejection no_admit
+    
+    Signed-off-by: Zhang Xuan <xuanzhang@mail.ustc.edu.cn>
+
+ agentinfer/agentcache/mori/clean_joint_v9.py       | 149 +++++++++++----------
+ agentinfer/agentcache/mori/hiradix.py              |  49 +++++--
+ agentinfer/agentcache/mori/scheduler.py            |  17 +--
+ .../agentcache/mori/test_clean_joint_v8_engine.py  | 120 +++++++++++++++++
+ 4 files changed, 241 insertions(+), 94 deletions(-)

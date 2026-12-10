@@ -1,0 +1,94 @@
+{
+  "gemma": {
+    "slots": 106129,
+    "groups": 6,
+    "bytes_per_slot": 1048576,
+    "initial_indexed_device_pages": 105745,
+    "warmup": 500,
+    "admissions": 19920,
+    "pressured_admissions": 7968,
+    "grouped_drain_projections": 40,
+    "preemptions": 0,
+    "failed_decodes": 0,
+    "future_oracle_reads": 0,
+    "loser_plans": 0,
+    "max_winner_plans": 1,
+    "winner_plans_total": 8367,
+    "sched_cpu_ns": {
+      "ticks": 10000,
+      "p50_ns": 567630,
+      "p99_ns": 803200,
+      "max_ns": 8485200
+    },
+    "quote_ns": {
+      "ticks": 10000,
+      "p50_ns": 4745,
+      "p99_ns": 7316,
+      "max_ns": 121915
+    },
+    "pressured_sched_cpu_ns": {
+      "ticks": 7968,
+      "p50_ns": 547691,
+      "p99_ns": 815422,
+      "max_ns": 8485200
+    },
+    "pressured_quote_ns": {
+      "ticks": 7968,
+      "p50_ns": 4927,
+      "p99_ns": 7867,
+      "max_ns": 121915
+    },
+    "inline_dma_ns": {
+      "ticks": 10000,
+      "p50_ns": 67734,
+      "p99_ns": 155494,
+      "max_ns": 3250445
+    }
+  },
+  "qwen38": {
+    "slots": 1473,
+    "groups": 4,
+    "bytes_per_slot": 51380224,
+    "initial_indexed_device_pages": 1185,
+    "warmup": 500,
+    "admissions": 19920,
+    "pressured_admissions": 7968,
+    "grouped_drain_projections": 40,
+    "preemptions": 0,
+    "failed_decodes": 0,
+    "future_oracle_reads": 0,
+    "loser_plans": 0,
+    "max_winner_plans": 1,
+    "winner_plans_total": 8367,
+    "sched_cpu_ns": {
+      "ticks": 10000,
+      "p50_ns": 613534,
+      "p99_ns": 824759,
+      "max_ns": 4742727
+    },
+    "quote_ns": {
+      "ticks": 10000,
+      "p50_ns": 6148,
+      "p99_ns": 13655,
+      "max_ns": 100623
+    },
+    "pressured_sched_cpu_ns": {
+      "ticks": 7968,
+      "p50_ns": 623258,
+      "p99_ns": 834085,
+      "max_ns": 4742727
+    },
+    "pressured_quote_ns": {
+      "ticks": 7968,
+      "p50_ns": 6348,
+      "p99_ns": 18451,
+      "max_ns": 100623
+    },
+    "inline_dma_ns": {
+      "ticks": 10000,
+      "p50_ns": 67837,
+      "p99_ns": 155437,
+      "max_ns": 253477
+    }
+  }
+}

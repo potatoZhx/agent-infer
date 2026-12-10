@@ -1,0 +1,86 @@
+{
+  "preemptions": 0,
+  "failed_decodes": 0,
+  "forward_steps": 237090,
+  "decode_steps": 233888,
+  "decode_sequences": 450417,
+  "completed": 2435,
+  "d2h_pages": 1278180,
+  "observed_return_ages": 2240,
+  "h2d_pages": 959127,
+  "gc_objects_collected": 0,
+  "gc_cpu_ns_outside_schedule": 19513164426,
+  "gc_collections_outside_schedule": 57,
+  "progress": 9,
+  "virtual_makespan_s": 3149.5697472043753,
+  "future_oracle_reads": 0,
+  "loser_plans": 0,
+  "max_winner_plans": 1,
+  "pos": 626,
+  "winner_plans": 1,
+  "winner_plans_total": 1886,
+  "plan_rejections": 284,
+  "plan_ns": {
+    "count": 1886,
+    "max": 26258007,
+    "p50": 808563,
+    "p95": 4987896,
+    "p99": 11360319
+  },
+  "sched_cpu_ns": {
+    "count": 237090,
+    "max": 88735733,
+    "p50": 46341,
+    "p95": 142935,
+    "p99": 4380002
+  },
+  "inline_dma_ns": {
+    "count": 237090,
+    "max": 57690258,
+    "p50": 1,
+    "p95": 1,
+    "p99": 597053
+  },
+  "pressured_sched_cpu_ns": {
+    "count": 1886,
+    "max": 88735733,
+    "p50": 6194258,
+    "p95": 25874004,
+    "p99": 43514715
+  },
+  "quote_ns": {
+    "count": 237090,
+    "max": 493873,
+    "p50": 1,
+    "p95": 1,
+    "p99": 16384
+  },
+  "turnover_horizon_s": {
+    "hbm": 13.474308129346383,
+    "dram": 113.54509111369387
+  },
+  "calibration": {
+    "t0": 0.007999999999810832,
+    "cb": 0.0010000000002037255,
+    "s_pf": 10.273496037678058,
+    "bw_h2d": 25000000000.0,
+    "bw_d2h": 25000000000.0
+  },
+  "max_return_age_s": 975.2525503230047,
+  "survival_returned": 0.8862755795155108,
+  "virtual_phases_s": {
+    "idle": 124.54741315566434,
+    "prefill": 562.7421485519927,
+    "decode": 2321.520999998976,
+    "dma": 140.7591854899177
+  },
+  "decode_batch_size": 1.9257807155561637,
+  "passed": true,
+  "source": "/data/zx/agent-kvc/results/mori-design-parity-20261128/pass-2/runs/swebench-01/replay",
+  "worker_model": {
+    "t0": 0.008,
+    "cb": 0.001,
+    "s_pf": 10.0,
+    "bw": 25000000000.0
+  }
+}

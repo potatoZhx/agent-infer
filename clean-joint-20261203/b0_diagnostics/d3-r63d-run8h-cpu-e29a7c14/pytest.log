@@ -1,0 +1,30 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0
+rootdir: /data/zx/agent-kvc/.worktrees/clean-joint-v9-delta-j
+configfile: pyproject.toml
+plugins: timeout-2.4.0, anyio-4.15.1
+collected 175 items
+
+tests/scheduling/test_clean_joint_v8.py ..............                   [  8%]
+tests/scheduling/test_clean_joint_v9.py ......                           [ 11%]
+tests/agentcache/mori/test_clean_joint_v8_engine.py .................... [ 22%]
+.....................................................................    [ 62%]
+tests/agentcache/mori/test_hiradix.py ...................                [ 73%]
+tests/agentcache/mori/test_scheduler.py ................................ [ 91%]
+...............                                                          [100%]
+
+=============================== warnings summary ===============================
+../../../../zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/torch/jit/_script.py:365: 14 warnings
+  /data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.
+    warnings.warn(
+
+tests/agentcache/mori/test_clean_joint_v8_engine.py::test_peek_is_read_only_and_host_warmth_erodes_within_epoch
+  /data/zx/agent-kvc/.worktrees/clean-joint-v9-delta-j/tests/agentcache/mori/test_clean_joint_v8_engine.py:762: DeprecationWarning: Pickle, copy, and deepcopy support will be removed from itertools in Python 3.14.
+    clock = tree.clock.__reduce__()
+
+tests/agentcache/mori/test_clean_joint_v8_engine.py::test_peek_is_read_only_and_host_warmth_erodes_within_epoch
+  /data/zx/agent-kvc/.worktrees/clean-joint-v9-delta-j/tests/agentcache/mori/test_clean_joint_v8_engine.py:766: DeprecationWarning: Pickle, copy, and deepcopy support will be removed from itertools in Python 3.14.
+    assert tree.clock.__reduce__() == clock
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+====================== 175 passed, 16 warnings in 32.53s =======================

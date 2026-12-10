@@ -1,0 +1,37 @@
+CleanJoint R6.3c Stage A Live L20X validation
+Candidate 1c465ce21fcd899d67e9a72ebff1362261137853; worktree clean at preflight. [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/preflight.log:4-5, /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/preflight.log:6-6]
+Commands and frozen run evidence [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/launches.log:1-1, /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/run-contract.txt:1-21, /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/preflight-swe.log:116-117, /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/preflight-agentx64.log:129-130]
+
+SWE 32/16 FAIL | L20X GPU 7 | broker exit 0. [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe-launch.json:1-8, /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe/verdicts.json:1-24]
+Makespan guard PASS | 2342.501149 s | <= 2420.83 s [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe/swe/attempt-01/metrics.json:1-132]
+Makespan parity PASS | 2342.501149 s | <= 2396.86 s [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe/swe/attempt-01/metrics.json:1-132]
+Reuse PASS | 87.81312830191692% | >= 80% [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe/swe/attempt-01/metrics.json:1-132]
+Preemptions PASS | native 0, Prometheus 0.0 | both == 0 [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe/swe/attempt-01/metrics.json:1-132]
+Future oracle reads PASS | 0 | == 0 [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe/swe/attempt-01/metrics.json:1-132]
+Scheduler CPU p95 PASS | 311744 ns | < 500000 ns [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe/swe/attempt-01/metrics.json:1-132]
+Scheduler CPU p99 PASS | 7053950 ns | < 8000000 ns [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe/swe/attempt-01/metrics.json:1-132]
+GPU isolation FAIL | false | true [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe/swe/attempt-01/metrics.json:1-132]
+Prometheus counters PASS | true | true [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe/swe/attempt-01/metrics.json:1-132]
+GPU isolation evidence | 475/476 successful samples, competing PIDs [], unknown coverage 18.311107423 s. [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe/swe/attempt-01/metrics.json:41-53]
+One targeted nvidia-smi query exceeded its 12-second timeout. [/data/zx/agent-kvc/results/clean-joint-20261203/stage_a_v4/gpu_v9_20261209T213400Z_3469403/pair-01/swe/clean_joint/gpu-telemetry.jsonl:67-67]
+Replay exit | 2026-12-09T22:22:14+00:00 stage=swe replay_pid=3468816 gpu=7 exit=1 [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/exits.log:1-1]
+Terminal requests 2435 across 32 tasks [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe/swe/attempt-01/metrics.json:1-132]
+Raw cell /data/zx/agent-kvc/results/clean-joint-20261203/stage_a_v4/gpu_v9_20261209T213400Z_3469403/pair-01/swe/clean_joint
+verdict /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe/verdicts.json
+checkpoints /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe/checkpoints.jsonl
+broker /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe/swe/attempt-01/broker.log
+metrics /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe/swe/attempt-01/metrics.json
+
+AgentX 64/32 SKIPPED | SWE did not pass all acceptance gates. [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/launches.log:1-1, /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/run-contract.txt:6-6]
+
+Owned broker reservations: 0 [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/cleanup-verification.log:1-12]
+Owned queued requests: 0 [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/cleanup-verification.log:1-12]
+Owned status rows: 0 [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/cleanup-verification.log:1-12]
+Owned GPU compute processes: 0 [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/cleanup-verification.log:1-12]
+Owned CPU/engine processes: 0 [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/cleanup-verification.log:1-12]
+git rev-parse HEAD: 1c465ce21fcd899d67e9a72ebff1362261137853 [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/cleanup-verification.log:1-12]
+git status --porcelain: empty [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/cleanup-verification.log:1-12]
+Broker status: /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/broker-final-status.json
+Broker queue: /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/broker-final-queue.json
+GPU 6/7 process inventory: /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/gpu-final-processes.csv
+Report /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/stage-a-report.txt

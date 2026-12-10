@@ -1,0 +1,16 @@
+1c465ce21fcd899d67e9a72ebff1362261137853
+commit 1c465ce21fcd899d67e9a72ebff1362261137853
+Author: Zhang Xuan <xuanzhang@mail.ustc.edu.cn>
+Date:   Thu Dec 10 04:09:47 2026 +0800
+
+    clean_joint: R6.3c fix batched H2D restore ownership, causal HBM flux, 10s DRAM horizon, and idle/quote timing
+    
+    Signed-off-by: Zhang Xuan <xuanzhang@mail.ustc.edu.cn>
+
+ agentinfer/agentcache/mori/clean_joint_v9.py       | 26 +++++++++----------
+ agentinfer/agentcache/mori/hiradix.py              | 14 +++++++---
+ agentinfer/agentcache/mori/scheduler.py            |  2 ++
+ agentinfer/scheduling/clean_joint/v9.py            |  2 +-
+ .../agentcache/mori/test_clean_joint_v8_engine.py  | 30 ++++++++++++++++++++++
+ tools/calibration/replay_clean_joint_v91.py        |  3 ++-
+ 6 files changed, 59 insertions(+), 18 deletions(-)

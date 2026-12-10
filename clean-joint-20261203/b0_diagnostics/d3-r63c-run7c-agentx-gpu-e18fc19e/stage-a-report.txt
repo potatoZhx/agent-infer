@@ -1,0 +1,27 @@
+CleanJoint R6.3c Stage A live L20X validation
+Candidate 1c465ce21fcd899d67e9a72ebff1362261137853. The worktree was clean before launch and after cleanup. [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-agentx-gpu-e18fc19e/agentx-preflight.log:1-16, /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-agentx-gpu-e18fc19e/cleanup-verification.log:8-9]
+AgentX used L20X GPU 7, broker task f506f911, and the locked CLI selector --workload agentx64. [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-agentx-gpu-e18fc19e/agentx-launch.txt:1-3, /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-agentx-gpu-e18fc19e/agentx-broker-active.json:51-61]
+
+AgentX 64/32 ABORT. The watchdog stopped the engine after the live makespan lower bound breached the guard. The owned client still waited after engine shutdown, so it received SIGTERM to let the runner clean up. Broker exit 1. [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-agentx-gpu-e18fc19e/agentx/checkpoints.jsonl:173-179, /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-agentx-gpu-e18fc19e/agentx-abort-cleanup.log:1-1, /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-agentx-gpu-e18fc19e/agentx/verdicts.json:3-13]
+SWE 32/16 SKIPPED after the AgentX abort. [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-agentx-gpu-e18fc19e/agentx/verdicts.json:7-13]
+
+Makespan guard FAIL | lower bound 2246.3209929466248 s | <= 2228.08 s
+Makespan parity FAIL | lower bound 2246.3209929466248 s | <= 2206.02 s
+Reuse UNVERIFIED | 94.54042564331891% observed | 94.54429740389126% final upper bound | >= 90%
+Preemptions UNVERIFIED | native 0, Prometheus 0.0 observed | both == 0
+Future oracle reads UNVERIFIED | 0 observed | == 0
+Scheduler CPU p95 UNVERIFIED | last observed 3377443 ns | < 500000 ns
+Scheduler CPU p99 UNVERIFIED | last observed 15384775 ns | < 8000000 ns
+GPU isolation UNVERIFIED | one pre-abort nvidia-smi sampling timeout | true required
+Prometheus counters UNVERIFIED | terminal counter validation unavailable | true required
+Recorded progress 2150 of 2151 native first steps and 2149 completions.
+Metrics evidence [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-agentx-gpu-e18fc19e/agentx-abort-metrics.json:2-17, /data/zx/agent-kvc/results/clean-joint-20261203/stage_a_v4/gpu_v9_20261209T222617Z_3708088/pair-01/agentx64/clean_joint/events.jsonl:6711-6711, /data/zx/agent-kvc/results/clean-joint-20261203/stage_a_v4/gpu_v9_20261209T222617Z_3708088/pair-01/agentx64/clean_joint/gpu-telemetry.jsonl:114-114, /data/zx/agent-kvc/results/clean-joint-20261203/stage_a_v4/gpu_v9_20261209T222617Z_3708088/pair-01/agentx64/clean_joint/metrics-timeline.prom:98273-98280]
+
+Cleanup PASS. Zero owned GPU processes, broker reservations, or queued requests. GPU 7 available. [/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-agentx-gpu-e18fc19e/cleanup-verification.log:1-9, /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-agentx-gpu-e18fc19e/cleanup-verification-status.json:86-91, /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-agentx-gpu-e18fc19e/cleanup-verification-queue.json:2-3]
+
+Report /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-agentx-gpu-e18fc19e/stage-a-report.txt
+Abort diagnostics /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-agentx-gpu-e18fc19e/agentx-abort-metrics.json
+Raw cell /data/zx/agent-kvc/results/clean-joint-20261203/stage_a_v4/gpu_v9_20261209T222617Z_3708088/pair-01/agentx64/clean_joint
+Live watchdog /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-agentx-gpu-e18fc19e/agentx-watchdog.jsonl:1-47
+Replay checkpoints /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-agentx-gpu-e18fc19e/agentx/checkpoints.jsonl:1-179
+Run contract /data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-agentx-gpu-e18fc19e/run-contract.txt:1-27

@@ -1,0 +1,24 @@
+{
+  "swe": {
+    "broker_exit": 0,
+    "cell": "/data/zx/agent-kvc/results/clean-joint-20261203/stage_a_v4/gpu_v9_20261209T213400Z_3469403/pair-01/swe/clean_joint",
+    "attempt": 1,
+    "monitor_artifacts": "/data/zx/agent-kvc/results/clean-joint-20261203/b0_diagnostics/d3-r63c-run7c-gpu-2ac60605/swe/swe/attempt-01",
+    "status": "complete",
+    "server_pgid": 3469696,
+    "client_start_ns": 10841231849073826,
+    "client_start_wall_ns": 1796852535562024525,
+    "client_end_ns": 10843616529545220,
+    "gates": {
+      "makespan": true,
+      "parity": true,
+      "reuse": true,
+      "zero_preemptions": true,
+      "zero_oracle_reads": true,
+      "cpu_p95": true,
+      "cpu_p99": true,
+      "gpu_isolation": false,
+      "prometheus_counters": true
+    }
+  }
+}

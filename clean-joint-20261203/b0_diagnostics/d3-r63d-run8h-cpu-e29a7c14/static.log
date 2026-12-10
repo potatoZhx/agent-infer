@@ -1,0 +1,8 @@
+=== STATIC ===
+v8_blob=93dab54a56a658f744ab3c0e0e18a4a81969242b
+  149 agentinfer/scheduling/clean_joint/v9.py
+  351 agentinfer/agentcache/mori/clean_joint_v9.py
+  500 total
+loc_total=500
+All checks passed!
+392 files already formatted

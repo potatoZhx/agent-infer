@@ -1,0 +1,94 @@
+{
+  "gemma": {
+    "slots": 106129,
+    "groups": 6,
+    "bytes_per_slot": 1048576,
+    "initial_indexed_device_pages": 105745,
+    "warmup": 500,
+    "admissions": 19920,
+    "pressured_admissions": 7968,
+    "grouped_drain_projections": 40,
+    "preemptions": 0,
+    "failed_decodes": 0,
+    "future_oracle_reads": 0,
+    "loser_plans": 0,
+    "max_winner_plans": 1,
+    "winner_plans_total": 8367,
+    "sched_cpu_ns": {
+      "ticks": 10000,
+      "p50_ns": 575045,
+      "p99_ns": 801748,
+      "max_ns": 9433699
+    },
+    "quote_ns": {
+      "ticks": 10000,
+      "p50_ns": 4561,
+      "p99_ns": 6783,
+      "max_ns": 118373
+    },
+    "pressured_sched_cpu_ns": {
+      "ticks": 7968,
+      "p50_ns": 556481,
+      "p99_ns": 813383,
+      "max_ns": 9433699
+    },
+    "pressured_quote_ns": {
+      "ticks": 7968,
+      "p50_ns": 4751,
+      "p99_ns": 7306,
+      "max_ns": 118373
+    },
+    "inline_dma_ns": {
+      "ticks": 10000,
+      "p50_ns": 68041,
+      "p99_ns": 155495,
+      "max_ns": 1767308
+    }
+  },
+  "qwen38": {
+    "slots": 1473,
+    "groups": 4,
+    "bytes_per_slot": 51380224,
+    "initial_indexed_device_pages": 1185,
+    "warmup": 500,
+    "admissions": 19920,
+    "pressured_admissions": 7968,
+    "grouped_drain_projections": 40,
+    "preemptions": 0,
+    "failed_decodes": 0,
+    "future_oracle_reads": 0,
+    "loser_plans": 0,
+    "max_winner_plans": 1,
+    "winner_plans_total": 8367,
+    "sched_cpu_ns": {
+      "ticks": 10000,
+      "p50_ns": 645271,
+      "p99_ns": 1387839,
+      "max_ns": 5357821
+    },
+    "quote_ns": {
+      "ticks": 10000,
+      "p50_ns": 5937,
+      "p99_ns": 17378,
+      "max_ns": 221325
+    },
+    "pressured_sched_cpu_ns": {
+      "ticks": 7968,
+      "p50_ns": 661038,
+      "p99_ns": 1434137,
+      "max_ns": 5357821
+    },
+    "pressured_quote_ns": {
+      "ticks": 7968,
+      "p50_ns": 6152,
+      "p99_ns": 24389,
+      "max_ns": 221325
+    },
+    "inline_dma_ns": {
+      "ticks": 10000,
+      "p50_ns": 71078,
+      "p99_ns": 193625,
+      "max_ns": 17319438
+    }
+  }
+}
