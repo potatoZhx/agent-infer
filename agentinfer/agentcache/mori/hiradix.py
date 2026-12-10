@@ -1037,37 +1037,38 @@ class HybridRadix:
                 yield from (pair[tier] for pair in cp.sparse_deps.values() if pair[tier] is not None)
             edge = edge.parent
 
-    def hot_slots(self, index, waiting_requests=()):
+    def acting_hot_slots(self, index):
         refs = frozenset(index.hot[index.scale - 1]) if index is not None and index.scale else frozenset()
-        waiting = tuple(
-            (
-                r,
-                r.num_tokens,
-                r.num_computed_tokens,
-                r.status,
-                r.request_id in self.restore_disabled,
-                self.restore_mismatches.get(r.request_id) == self.revision,
-            )
-            for r in waiting_requests
-        )
-        key = self.revision, refs, waiting
+        key = self.revision, refs
         if self._hot_cache is not None and self._hot_cache[0] == key:
             return self._hot_cache[1]
+        result = frozenset(
+            block.block_id
+            for ref in refs
+            if (tip := self.tips.get(ref)) is not None and self.tree.placement.has_program(ref)
+            for block in self.owned_blocks(tip, 0)
+        )
+        self._hot_cache = key, result
+        self._hot_ready = len(result & self.ready[0])
+        return result
+
+    def waiter_hot(self, request, offer):
+        if offer is None or request.num_computed_tokens:
+            return frozenset()
+        pool = self.tree.device.pool
+        return frozenset(
+            b.block_id
+            for group in offer.device_tables
+            for b in group
+            if b is not None and not b.is_null and b.pool is pool
+        )
+
+    def sync_waiting_tips(self, prefixes):
         for tip in self.waiting_tips:
             self._remove_tip(tip)
         self.waiting_tips.clear()
-        protected = set()
-        for ref in refs:
-            if (tip := self.tips.get(ref)) is None or not self.tree.placement.has_program(ref):
-                continue
-            protected.update(block.block_id for block in self.owned_blocks(tip, 0))
-        pool = self.tree.device.pool
-        for request, _, computed, *_ in waiting:
-            if computed:
-                continue
-            prefix = self.lookup(request)
-            use_mixed = self.can_restore(request, prefix)
-            for mixed, tokens in ((False, prefix.L), (True, prefix.T if use_mixed else 0)):
+        for request, prefix, use_mixed in prefixes:
+            for tokens in (prefix.L, prefix.T if use_mixed else 0):
                 if not tokens:
                     continue
                 units = tokens // self.hash_size
@@ -1075,16 +1076,28 @@ class HybridRadix:
                 tip = HybridTip(edge, units, request_program(request), waiting=True)
                 self.waiting_tips.append(tip)
                 self._add_tip(tip)
-                protected.update(
-                    b.block_id
-                    for group in self.tables(prefix, mixed=mixed)
-                    for b in group
-                    if b is not None and not b.is_null and b.pool is pool
-                )
-        result = frozenset(protected)
-        self._hot_cache = key, result
-        self._hot_ready = len(result & self.ready[0])
-        return result
+
+    def hot_slots(self, index, waiting_requests=()):
+        """Return combined heat for callers observing the whole waiting queue."""
+        acting = self.acting_hot_slots(index)
+        prefixes = [
+            (r, prefix, self.can_restore(r, prefix))
+            for r in waiting_requests
+            if not r.num_computed_tokens and (prefix := self.lookup(r)).T
+        ]
+        self.sync_waiting_tips(prefixes)
+        if not prefixes:
+            return acting
+        pool = self.tree.device.pool
+        return acting.union(
+            b.block_id
+            for _, prefix, use_mixed in prefixes
+            for mixed in (False, True)
+            if not mixed or use_mixed
+            for group in self.tables(prefix, mixed=mixed)
+            for b in group
+            if b is not None and not b.is_null and b.pool is pool
+        )
 
     def can_restore(self, request, prefix):
         rid = request.request_id
@@ -1095,7 +1108,7 @@ class HybridRadix:
         )
 
     def hot_ready_count(self, index, hot):
-        if self._hot_cache is not None and self._hot_cache[1] is hot:
+        if self._hot_cache is not None and self._hot_cache[1] is hot and self._hot_cache[0][0] == self.revision:
             return self._hot_ready
         return len(hot & self.ready[0])
 

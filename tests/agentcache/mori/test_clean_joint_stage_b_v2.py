@@ -6,7 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 from random import Random
 from statistics import median
-from time import perf_counter_ns
+from time import monotonic, perf_counter_ns
 from types import SimpleNamespace
 
 import numpy as np
@@ -354,19 +354,28 @@ def test_hybrid_49k_lookup_and_decode_microbenchmark():
     runner.status = RequestStatus.RUNNING
     owner.running.append(runner)
     owner.requests[runner.request_id] = runner
-    decode_us = []
-    for _ in range(60):
-        runner.append_output_token_ids([1])
-        started = perf_counter_ns()
-        assert owner.schedule().num_scheduled_tokens == {"decode": 1}
-        decode_us.append((perf_counter_ns() - started) / 1000)
-        runner.num_in_flight_tokens = 0
+
+    def sample_decode():
+        decode_us = []
+        for _ in range(60):
+            runner.append_output_token_ids([1])
+            started = perf_counter_ns()
+            assert owner.schedule().num_scheduled_tokens == {"decode": 1}
+            decode_us.append((perf_counter_ns() - started) / 1000)
+            runner.num_in_flight_tokens = 0
+        return median(decode_us)
+
+    decode_p50 = sample_decode()
     print(
-        f"Gemma 49k / 10 waiters: lookup median {median(lookup_us):.2f} us, decode schedule median {median(decode_us):.2f} us"
+        f"Gemma 49k / 10 waiters: lookup median {median(lookup_us):.2f} us, decode schedule median {decode_p50:.2f} us"
     )
     assert median(lookup_us) <= 100
-    assert median(decode_us) <= 300
+    assert decode_p50 <= 300
     assert len(owner.waiting) == 10
+    owner.waiting.clear()
+    pure_decode_p50 = sample_decode()
+    print(f"Gemma 49k / pure decode: schedule median {pure_decode_p50:.2f} us")
+    assert pure_decode_p50 <= 300
 
 
 def test_breakout_guards_hold_cell_b_width():
@@ -514,7 +523,7 @@ def test_hot_slots_cache_and_idle_gpu_fallback(monkeypatch):
     manager.free(first)
     index.changed(
         program,
-        SimpleNamespace(acting_since=index.now, native_acting=True, hold_s=10.0, turns_observed=2),
+        SimpleNamespace(acting_since=monotonic(), native_acting=True, hold_s=10.0, turns_observed=2),
     )
 
     hot_a = hybrid.hot_slots(index)
@@ -557,6 +566,193 @@ def bind_program(tree, request, name):
 def drain_writes(controller):
     while controller._hybrid_writes:
         ack(controller, announce(controller).store_event)
+
+
+def enqueue_hybrid_waiter(owner, request):
+    owner.requests[request.request_id] = request
+    owner.waiting.add_request(request)
+
+
+def start_hybrid_resident(owner, request, computed):
+    assert owner.kv_cache_manager.allocate_slots(request, computed) is not None
+    request.num_computed_tokens = computed
+    request.is_prefill_chunk = computed < request.num_prompt_tokens
+    request.status = RequestStatus.RUNNING
+    owner.requests[request.request_id] = request
+    owner.running.append(request)
+
+
+def park_qwen_restore(owner, prompt=1570):
+    manager, tree = owner.kv_cache_manager, owner.tree_cache
+    source = hybrid_request("restore-source", 1570, offset=5000)
+    finish_checkpoint(manager, source)
+    drain_writes(tree.cache_controller)
+    blocks = {b.block_id for group in manager.get_blocks(source.request_id).blocks for b in group if not b.is_null}
+    manager.free(source)
+    manager.block_pool.evict_blocks(blocks)
+    request = hybrid_request("holding", prompt, offset=5000, output=1)
+    del owner._enqueue_waiting_request  # Exercise the native holding queue.
+    enqueue_hybrid_waiter(owner, request)
+    step = owner.schedule()
+    assert not step.num_scheduled_tokens
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert request in owner.kv_holding_waiting and request in owner._inflight_prefills
+    assert request.request_id in tree.cache_controller._reqs_to_load
+    return request
+
+
+def seed_qwen_waiters(owner, count, *, prefix_pages=2):
+    manager = owner.kv_cache_manager
+    waiters = []
+    for i in range(count):
+        offset = 10_000 + i * 1000
+        source = hybrid_request(f"seed-{i}", prefix_pages * 784 + 2, offset=offset)
+        finish_checkpoint(manager, source)
+        drain_writes(owner.tree_cache.cache_controller)
+        manager.free(source)
+        request = hybrid_request(f"warm-{i}", source.num_tokens, offset=offset, output=1)
+        enqueue_hybrid_waiter(owner, request)
+        waiters.append(request)
+    return waiters
+
+
+def seed_qwen_acting(owner, pages):
+    manager, tree = owner.kv_cache_manager, owner.tree_cache
+    source = hybrid_request("acting-source", pages * 784 + 1, output=1)
+    ref = bind_program(tree, source, "acting")
+    finish_checkpoint(manager, source)
+    drain_writes(tree.cache_controller)
+    manager.free(source)
+    tree.v8.changed(ref, SimpleNamespace(acting_since=monotonic(), native_acting=True, hold_s=10.0, turns_observed=2))
+    return tree.hybrid.acting_hot_slots(tree.v8)
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_hybrid_resident_retries_without_acting_heat(monkeypatch, chunked):
+    manager, connector = hybrid_engine("qwen", capacity=28)
+    owner = configure_owner(manager, connector, budget=784)
+    runner = hybrid_request("resident", 1570 if chunked else 784, offset=3000, output=2)
+    start_hybrid_resident(owner, runner, 784)
+    if not chunked:
+        runner.append_output_token_ids([1])
+    hot = seed_qwen_acting(owner, 21)
+    hybrid = owner.tree_cache.hybrid
+    assert hybrid.free_uncached(0) == 0
+    assert hot and hybrid.hot_ready_count(owner.tree_cache.v8, hot) == manager.block_pool.get_num_free_blocks()
+    protections = []
+    allocate = manager.allocate_slots
+
+    def observe_allocate(*args, **kwargs):
+        protections.append(manager.block_pool.hybrid_protected)
+        return allocate(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "allocate_slots", observe_allocate)
+    assert owner.schedule().num_scheduled_tokens == {runner.request_id: 784 if chunked else 1}
+    assert protections == [hot, frozenset()]
+
+
+def test_cell_b_02_running_chunk_and_holding_progress_under_waiter_pressure():
+    manager, connector = hybrid_engine("qwen", capacity=102)
+    owner = configure_owner(manager, connector, budget=900)
+    holding = park_qwen_restore(owner)
+    chunk = hybrid_request("chunk", 2360, offset=3000, output=1)
+    start_hybrid_resident(owner, chunk, 784)
+    waiters = seed_qwen_waiters(owner, 18)
+    first = waiters[-1]
+    first.arrival_time = min(r.arrival_time for r in waiters) - 1
+    hybrid = owner.tree_cache.hybrid
+    assert len(hybrid.hot_slots(owner.tree_cache.v8, waiters)) > 0.85 * 102
+    assert owner.get_request_counts() == (1, 19)
+    manager.watermark_blocks = 6
+    owner._update_from_kv_xfer_finished(KVConnectorOutput(finished_recving={holding.request_id}))
+
+    tokens = owner.schedule().num_scheduled_tokens
+    assert list(tokens)[:3] == [chunk.request_id, holding.request_id, first.request_id]
+    assert tokens[chunk.request_id] == 784
+    assert tokens[holding.request_id] == tokens[first.request_id] == 2
+    assert holding.status == RequestStatus.RUNNING
+    assert holding not in owner.kv_holding_waiting
+
+
+def test_highest_ranked_waiters_admit_when_waiter_prefixes_fill_hbm():
+    manager, connector = hybrid_engine("qwen", capacity=82)
+    owner = configure_owner(manager, connector)
+    waiters = seed_qwen_waiters(owner, 15)
+    first, second = waiters[-2:]
+    first.arrival_time, second.arrival_time = 0, 1
+    runner = hybrid_request("resident", 17, offset=3000, output=1)
+    start_hybrid_resident(owner, runner, 17)
+    hybrid = owner.tree_cache.hybrid
+    assert manager.usage < 0.2
+    assert len(hybrid.hot_slots(owner.tree_cache.v8, waiters)) > 0.9 * 82
+    manager.watermark_blocks = 8
+
+    tokens = owner.schedule().num_scheduled_tokens
+    assert list(tokens)[:2] == [first.request_id, second.request_id]
+    assert tokens[first.request_id] == tokens[second.request_id] == 2
+
+
+def test_skipped_hbm_waiter_protected_from_cold_waiter_until_idle():
+    manager, connector = hybrid_engine("qwen", capacity=28)
+    owner = configure_owner(manager, connector, budget=20 * 784)
+    (warm,) = seed_qwen_waiters(owner, 1, prefix_pages=3)
+    # The HBM hit remains, but this continuation would exceed the pool.
+    extended = hybrid_request("extended", 24 * 784, offset=10_000, output=1)
+    owner.waiting.remove_request(warm)
+    enqueue_hybrid_waiter(owner, extended)
+    cold = hybrid_request("cold", 20 * 784, offset=50_000, output=1)
+    enqueue_hybrid_waiter(owner, cold)
+    runner = hybrid_request("resident", 17, offset=3000, output=1)
+    start_hybrid_resident(owner, runner, 17)
+    assert manager.hybrid_offer(extended).local == 2352
+
+    assert not owner.schedule().num_scheduled_tokens
+    assert manager.hybrid_offer(extended).local == 2352
+    assert owner.tree_cache.hybrid.admission_miss is not None
+
+    owner.running.remove(runner)
+    manager.free(runner)
+    assert list(owner.schedule().num_scheduled_tokens) == [cold.request_id]
+    assert manager.hybrid_offer(extended).local < 2352
+    assert owner.tree_cache.hybrid.admission_miss is None
+
+
+def test_idle_retries_with_a_parked_holding_request_and_acting_heat(monkeypatch):
+    manager, connector = hybrid_engine("qwen", capacity=80, host_pages=128)
+    owner = configure_owner(manager, connector)
+    holding = park_qwen_restore(owner, prompt=4705)
+    tree, pool = owner.tree_cache, manager.block_pool
+    assert len(seed_qwen_acting(owner, 70)) > 0.9 * 80
+    assert not owner.running
+    assert owner.schedule().num_scheduled_tokens == {}
+    assert tree.hybrid.admission_miss is None
+    owner._update_from_kv_xfer_finished(KVConnectorOutput(finished_recving={holding.request_id}))
+    assert not tree.cache_controller._reqs_to_load
+    assert holding in owner._inflight_prefills and holding in owner.kv_holding_waiting
+
+    allocations = []
+    get_new_blocks = pool.get_new_blocks
+
+    def observe_allocation(count):
+        if count:
+            allocations.append(pool.hybrid_protected)
+        return get_new_blocks(count)
+
+    monkeypatch.setattr(pool, "get_new_blocks", observe_allocation)
+    assert owner.schedule().num_scheduled_tokens == {holding.request_id: 3136}
+    assert allocations and all(not protected for protected in allocations)
+    assert holding.status == RequestStatus.RUNNING
+
+
+def test_idle_fallback_can_use_the_watermark_reserve():
+    manager, connector = hybrid_engine("qwen", capacity=6)
+    owner = configure_owner(manager, connector)
+    request = hybrid_request("waiter", 1570, output=1)
+    enqueue_hybrid_waiter(owner, request)
+    manager.watermark_blocks = 1
+
+    assert owner.schedule().num_scheduled_tokens == {request.request_id: 1568}
+    assert owner.tree_cache.hybrid.admission_miss is None
 
 
 def identities(tables):
@@ -881,7 +1077,7 @@ def test_split_full_quote_and_swa_owner_retirement():
     assert quote([full[10], swa[0][120]]) == 0.0
 
 
-def test_waiting_order_prioritizes_drain_hbm_depth_turns_then_arrival():
+def test_waiting_order_prioritizes_drain_holding_hbm_depth_turns_then_arrival():
     manager, connector = hybrid_engine("gemma")
     owner = configure_owner(manager, connector)
     index = owner.tree_cache.v8
@@ -893,16 +1089,30 @@ def test_waiting_order_prioritizes_drain_hbm_depth_turns_then_arrival():
         ("mature", 16, 6, 7),
         ("earlier", 16, 3, 1),
         ("cold", 0, 100, 0),
+        ("parked", 0, 0, 11),
+        ("restored", 0, 0, 12),
     ):
         request = hybrid_request(name, 81)
         request.arrival_time = arrival
         request._mori_program_ref = ref = ProgramRef(name, 1)
         index.factors.set_program_factors(ref, SimpleNamespace(turns_observed=turns))
-        by_name[name] = owner._hybrid_waiting_key(request, SimpleNamespace(local=local), index)
         if name == "drain":
             index.drain = DrainWitness(name, frozenset())
-            by_name[name] = owner._hybrid_waiting_key(request, SimpleNamespace(local=local), index)
-    assert sorted(by_name, key=by_name.__getitem__) == ["drain", "deep", "mature", "earlier", "later", "cold"]
+        if name == "restored":
+            request.num_computed_tokens = 16
+        offer = SimpleNamespace(local=local) if name != "restored" else None
+        holding = (request,) if name == "parked" else ()
+        by_name[name] = owner._hybrid_waiting_key(request, offer, index, holding=holding)
+    assert sorted(by_name, key=by_name.__getitem__) == [
+        "drain",
+        "restored",
+        "parked",
+        "deep",
+        "mature",
+        "earlier",
+        "later",
+        "cold",
+    ]
 
 
 @pytest.mark.parametrize("fault", ["touch", "allocate", "attach", "mismatch"])

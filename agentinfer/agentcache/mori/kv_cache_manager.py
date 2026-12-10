@@ -168,13 +168,17 @@ class MoriKVCacheManager(KVCacheManager):
                     hot = pool.hybrid_protected
                     if hot and count + reserved:
                         free = pool.get_num_free_blocks()
+                        # Only the current acting set has a cached ready count.
                         protected = hybrid.hot_ready_count(self.hiradix.v8, hot)
                         if count + reserved + protected > free:
                             hits = {
                                 b.block_id
                                 for group in kwargs["new_computed_blocks"]
                                 for b in group
-                                if not b.is_null and b.block_id in hot and not b.ref_cnt
+                                if b is not None
+                                and b.pool is pool
+                                and b.block_id in hot
+                                and b.block_id in hybrid.ready[0]
                             }
                             if count + reserved + protected - len(hits) > free:
                                 return free + 1
