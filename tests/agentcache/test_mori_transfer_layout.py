@@ -51,6 +51,26 @@ def _bind_layerwise_worker(monkeypatch, source, destination, stream, *, cuda=Tru
     return connector
 
 
+@pytest.mark.cpu
+def test_registration_validates_one_backing_buffer_for_aliased_groups(monkeypatch):
+    backing = torch.zeros((4, 32), dtype=torch.uint8)
+    placement = SimpleNamespace(size=backing.numel())
+    config = SimpleNamespace(num_blocks=4, kv_cache_tensors=[placement] * 6)
+    worker = mori.SimpleCPUOffloadWorker(None, config, 1024)
+    worker._backend = mori.DmaCopyBackend()
+    stream = SimpleNamespace(cuda_stream=23)
+    worker.gpu_kv_caches = {"unique": backing}
+    worker._backend._store_params = cuda_mem_ops.build_params(worker.gpu_kv_caches, worker.gpu_kv_caches, stream)
+    monkeypatch.setattr(worker, "register_kv_caches", Mock())
+    connector = mori.MoriCPUOffloadConnector.__new__(mori.MoriCPUOffloadConnector)
+    connector.worker_handler = worker
+
+    connector.register_kv_caches({"raw": backing})
+    worker._backend._store_params.bpb[0] += 8
+    with pytest.raises(AssertionError, match="MORI DMA layout mismatch"):
+        connector.register_kv_caches({"raw": backing})
+
+
 @pytest.mark.L20
 @pytest.mark.cards_1
 @pytest.mark.parametrize(("use_v2", "layerwise"), [(True, True), (False, True), (True, False)])

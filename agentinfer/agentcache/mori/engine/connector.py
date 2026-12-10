@@ -172,10 +172,14 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
         backend = worker._backend
         if isinstance(backend, DmaCopyBackend) and backend._store_params is not None:
             config = worker.kv_cache_config
-            bytes_per_block = sum(t.size for t in config.kv_cache_tensors) // config.num_blocks
-            assert int(backend._store_params.bpb.sum()) == bytes_per_block
+            # Group tensor descriptors share the same native backing allocation.
+            bytes_per_block = config.kv_cache_tensors[0].size // config.num_blocks
             assert worker.gpu_kv_caches is not None
-            assert sum(t.stride(0) * t.element_size() for t in worker.gpu_kv_caches.values()) == bytes_per_block
+            registered = sum(t.stride(0) * t.element_size() for t in worker.gpu_kv_caches.values())
+            assert registered == int(backend._store_params.bpb.sum()) == bytes_per_block, (
+                f"MORI DMA layout mismatch: {registered} registered bytes per block, "
+                f"{int(backend._store_params.bpb.sum())} DMA bytes, {bytes_per_block} backing bytes"
+            )
         if not self._layerwise_loads:
             return
         # A cross-layer or aliased storage layout can only use the batch fence.
