@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AgentInfer project
 
-"""Commit one MORI batch using vLLM's dense text request and worker contracts."""
+"""Commit one MORI batch using vLLM's text request and worker contracts."""
 
 from collections.abc import Iterable
 from time import monotonic
@@ -27,6 +27,7 @@ class ScheduleBatch:
         self.blocks: dict[str, KVCacheBlocks] = {}
         self.tokens: dict[str, int] = {}
         self.has_sync_kv_loads = False
+        self.async_restores: set[str] = set()
         self.input_budget = scheduler.scheduler_config.max_num_batched_tokens
         self.budget = scheduler.max_num_scheduled_tokens
         if scheduler.pause_state == PauseState.PAUSED_ALL:
@@ -67,12 +68,20 @@ class ScheduleBatch:
             )
             if token_caps is not None:
                 new_tokens = min(new_tokens, token_caps.get(request.request_id, 0))
-            if existing_block_only:
+            if existing_block_only and owner.kv_layout is None:
                 used = request.num_computed_tokens % owner.block_size
                 if not used:
                     continue
                 new_tokens = min(new_tokens, owner.block_size - used)
+            if owner.kv_layout is not None and owner.need_mamba_block_aligned_split and new_tokens > 0:
+                new_tokens = owner._mamba_block_aligned_split(request, new_tokens)
             if new_tokens <= 0:
+                continue
+            if (
+                existing_block_only
+                and owner.kv_layout is not None
+                and owner.kv_cache_manager.resident_block_demand(request, new_tokens, owner.num_lookahead_tokens)
+            ):
                 continue
             blocks = owner.kv_cache_manager.allocate_slots(
                 request,
@@ -95,8 +104,12 @@ class ScheduleBatch:
         """Admit only the MORI candidates. Unselected queue entries stay in place."""
         owner = self.scheduler
         for request in requests:
-            if limit <= 0 or len(owner.running) + owner.num_waiting_for_streaming_input >= owner.max_num_active_reqs:
+            if len(owner.running) + owner.num_waiting_for_streaming_input >= owner.max_num_active_reqs:
                 break
+            if limit <= 0 and request.request_id not in self.async_restores:
+                if owner.kv_layout is None:
+                    break
+                continue
             if not owner._handle_blocked_waiting_request(request):
                 continue
             if request.num_stale_output_tokens and not request.drop_stale_output:
@@ -104,7 +117,7 @@ class ScheduleBatch:
             source = queue if queue_for_request is None else queue_for_request(request)
             accepted = self._admit(source, request, min(limit, token_caps[request.request_id]))
             if accepted is None:
-                if owner._safe_reservation()[0] is not None:
+                if owner.kv_layout is not None or owner._safe_reservation()[0] is not None:
                     continue
                 break
             limit -= accepted
@@ -121,25 +134,45 @@ class ScheduleBatch:
         cache_lookup = request.num_computed_tokens == 0
         if cache_lookup:
             local_blocks, local, request.shared_prefix_boundary, divergent = owner._get_local_prefix_cache_hit(request)
-            assert not divergent and local % owner.block_size == 0
-            if not request.skip_reading_prefix_cache:
-                external, asynchronously = connector.get_num_new_matched_tokens(request, local)
+            assert not divergent
+            aligned = local - local % owner.block_size
+            if owner.kv_layout is None:
+                assert aligned == local
+            if not request.skip_reading_prefix_cache and (owner.kv_layout is None or request_id in self.async_restores):
+                external, asynchronously = connector.get_num_new_matched_tokens(request, aligned)
                 if external is None:
                     return 0
+                if local != aligned:
+                    if external > local - aligned:
+                        local = aligned
+                        local_blocks = manager.truncate_computed_blocks(local_blocks, local)
+                    else:
+                        external, asynchronously = 0, False
         computed = local + external if cache_lookup else request.num_computed_tokens
+        replay = 0
+        previous_replay_start = request.replay_start
         if asynchronously:
             assert external > 0
             scheduled = 0
         else:
+            if owner.kv_layout is not None and cache_lookup:
+                replay = owner._mark_prefix_replay(request, computed)
+                computed -= replay
             remaining = request.num_tokens - computed
-            if remaining <= 0 or not owner.scheduler_config.enable_chunked_prefill and remaining > limit:
+            if remaining <= 0 or limit <= 0 or not owner.scheduler_config.enable_chunked_prefill and remaining > limit:
+                request.replay_start = previous_replay_start
                 return None
             scheduled = min(remaining, limit)
+            if owner.kv_layout is not None and owner.need_mamba_block_aligned_split:
+                scheduled = owner._mamba_block_aligned_split(request, scheduled, local, external)
+                if scheduled <= 0:
+                    request.replay_start = previous_replay_start
+                    return None
 
         reserved = owner._inflight_prefill_reserved_blocks() if asynchronously else 0
         blocks = manager.allocate_slots(
             request,
-            scheduled,
+            max(0, scheduled - replay),
             num_new_computed_tokens=local,
             new_computed_blocks=local_blocks,
             num_lookahead_tokens=0 if asynchronously else owner.num_lookahead_tokens,
@@ -150,6 +183,7 @@ class ScheduleBatch:
             has_scheduled_reqs=bool(owner.running),
         )
         if blocks is None:
+            request.replay_start = previous_replay_start
             return None
         full_blocks = manager.get_blocks(request_id)
         connector.update_state_after_alloc(request, full_blocks, external)
@@ -171,6 +205,8 @@ class ScheduleBatch:
         queue.remove_request(request)
         request.num_computed_tokens = computed
         if asynchronously:
+            if owner.kv_layout is not None and owner.needs_kv_cache_zeroing:
+                owner._skip_zero_block_ids.update(manager.get_zeroing_block_ids_in_range(request_id, local, computed))
             request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
             owner._inflight_prefills.add(request)
             owner._enqueue_waiting_request(request)

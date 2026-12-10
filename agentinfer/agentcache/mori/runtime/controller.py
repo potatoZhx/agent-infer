@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Protocol
 
@@ -23,7 +23,6 @@ from agentinfer.scheduling.domain import ProgramRef
 from agentinfer.scheduling.identity import AgentIdentity, JsonMapping
 from agentinfer.scheduling.mori import MoriConfig, build_mori_strategy
 from agentinfer.scheduling.mori.config import MoriHybridKVLayout, parse_mori_program_config
-from agentinfer.scheduling.mori.ledger import MoriHybridProgramFactors
 from agentinfer.scheduling.runtime import ProgramScheduler
 from agentinfer.scheduling.transitions import ProgramPlacement, TransitionKind, TransitionRequest
 
@@ -81,9 +80,6 @@ class _Admission:
     child_count: int | None
     preparation_ns: int | None
     waiting: dict[str, tuple[Request, Callable[[Request], None]]]
-    prompt_tokens: int = 0
-    computed_tokens: int = 0
-    output_tokens: int = 0
     seen: set[str] = field(default_factory=set)
     admitted: bool = False
     cancelled: bool = False
@@ -101,13 +97,9 @@ class MoriProgramAdmissionController:
         self._operations: list[ProgramOperation] = []
         self._inactive: set[ProgramRef] = set()
         self._admitted: dict[str, None] = {}
-        self._native_attempts: dict[str, str] = {}
         self.observation = cache.observe_backend()
         self._backend = self._backend_pool()
         components = build_mori_strategy(config)
-        if config.kv_layout is not None and hasattr(cache, "pending_requests"):
-            components.strategy.hybrid_cache = cache
-            cache.pending_requests = self._pending_requests
         self.runtime = ProgramScheduler(
             components.strategy,
             components.initial_factors,
@@ -159,11 +151,6 @@ class MoriProgramAdmissionController:
         self.observation = self.cache.observe_backend()
         self._backend = self._backend_pool()
 
-    def _pending_requests(self, ref: ProgramRef):
-        for group in self._attempts.values():
-            if not group.cancelled and group.program == ref:
-                yield from (request for request, _ in group.waiting.values())
-
     def add_request(self, request: Request, native_add: Callable[[Request], None]) -> None:
         params = request.sampling_params
         extra = (params.extra_args or {}) if params is not None else {}
@@ -197,6 +184,8 @@ class MoriProgramAdmissionController:
             prompt = request.num_prompt_tokens
             first_step = self.cache.first_step_tokens(request) if self.config.relief_enabled else None
             estimates = (("mori_safe_first_step_tokens", first_step),) if first_step is not None else ()
+            if self.config.kv_layout is not None:
+                estimates += (("mori_max_output_tokens", request.max_tokens),)
             admitted = self.runtime.on_request_arrival(
                 attempt,
                 AgentIdentity(program_id),
@@ -219,7 +208,6 @@ class MoriProgramAdmissionController:
                 child_count,
                 preparation_ns,
                 waiting,
-                prompt_tokens=prompt,
             )
         elif (
             group.program.program_id != program_id
@@ -238,24 +226,13 @@ class MoriProgramAdmissionController:
         group.seen.add(request.request_id)
         if group.admitted:
             native_add(request)
-            self._native_attempts[request.request_id] = attempt
             return
         group.waiting[request.request_id] = (request, native_add)
         self._flush_and_publish()
 
-    def _record_computed_tokens(self, group: _Admission, tokens: int) -> None:
-        program = self.runtime.strategy_factors.for_program(group.program)
-        if isinstance(program, MoriHybridProgramFactors):
-            group.computed_tokens = max(group.computed_tokens, tokens)
-            program.materialized_tokens = max(program.materialized_tokens, group.computed_tokens)
-            program.tokens = max(program.tokens, group.computed_tokens)
-
     def progress(self, attempt: str, delta: int) -> None:
         if delta <= 0:
             raise ValueError("MORI progress must be positive")
-        if self.config.kv_layout is not None and (group := self._attempts.get(attempt)) is not None and group.admitted:
-            group.output_tokens += delta
-            self._record_computed_tokens(group, group.prompt_tokens + group.output_tokens)
         self.runtime.on_response_progress(attempt, delta)
 
     def finish(self, attempt: str, total: int | None, prompt: int, cached: int) -> None:
@@ -265,13 +242,9 @@ class MoriProgramAdmissionController:
         if not group.admitted:
             self.cancel(attempt)
             return
-        if self.config.kv_layout is not None and total is not None and not group.cancelled:
-            self._record_computed_tokens(group, total)
         del self._attempts[attempt]
         self.runtime.on_reported_completion(attempt, total, prompt, cached)
         self._flush_and_publish()
-        if self.config.kv_layout is not None:
-            self.on_native_step_complete(capacity_changed=True)
 
     def _cancel_waiting(self, attempt: str, group: _Admission) -> None:
         group.cancelled = True
@@ -285,8 +258,6 @@ class MoriProgramAdmissionController:
             self._cancel_waiting(attempt, group)
             self.runtime.cancel_request(attempt)
             self._flush_and_publish()
-            if self.config.kv_layout is not None:
-                self.on_native_step_complete(capacity_changed=True)
 
     def take_aborted_requests(self) -> list[Request]:
         """Transfer utility-triggered cancellations to the native Core output channel."""
@@ -297,50 +268,17 @@ class MoriProgramAdmissionController:
         """Return native children the engine cannot find in its own waiting/running queues."""
         ids = None if request_ids is None else {request_ids} if isinstance(request_ids, str) else set(request_ids)
         finished = []
-        affected = False
         for attempt, group in tuple(self._attempts.items()):
             children = tuple(group.waiting) if ids is None else group.waiting.keys() & ids
             for request_id in children:
                 request, _ = group.waiting.pop(request_id)
                 request.status = finished_status
                 finished.append(request)
-                affected = True
             if (ids is None or children) and not group.waiting and not group.cancelled and not group.admitted:
                 self._cancel_waiting(attempt, group)
                 self.runtime.cancel_request(attempt)
         self._flush_and_publish()
-        if affected and self.config.kv_layout is not None:
-            self.on_native_step_complete(capacity_changed=True)
         return finished
-
-    def on_native_step_complete(
-        self,
-        child_ids: Iterable[str] = (),
-        *,
-        computed_tokens: Mapping[str, int] | None = None,
-        capacity_changed: bool = False,
-    ) -> None:
-        if self.config.kv_layout is None:
-            return
-        for req_id in child_ids:
-            if (attempt := self._native_attempts.get(req_id)) is not None and (
-                group := self._attempts.get(attempt)
-            ) is not None:
-                if computed_tokens is not None and req_id in computed_tokens:
-                    self._record_computed_tokens(group, computed_tokens[req_id])
-        factors = self.runtime.strategy_factors.global_factors
-        if capacity_changed and (factors.waiting or factors.warm or self._operations or self._admitted):
-            self.tick()
-
-    def on_native_requests_finished(self, child_ids: Iterable[str]) -> None:
-        if self.config.kv_layout is None:
-            return
-        removed = False
-        for req_id in child_ids:
-            if self._native_attempts.pop(req_id, None) is not None:
-                removed = True
-        if removed:
-            self.on_native_step_complete(capacity_changed=True)
 
     def tick(self) -> bool:
         prior = self._flush_operations()
@@ -393,7 +331,9 @@ class MoriProgramAdmissionController:
             return False
         operations = tuple(
             ProgramOperation(
-                request.program, request.placement, force_cold=request.placement is ProgramPlacement.INACTIVE
+                request.program,
+                request.placement,
+                force_cold=self.config.kv_layout is None and request.placement is ProgramPlacement.INACTIVE,
             )
             for request in requests
         )
@@ -429,10 +369,9 @@ class MoriProgramAdmissionController:
         for attempt in self._admitted:
             group = self._attempts[attempt]
             group.admitted = True
-            for req_id, (request, native_add) in group.waiting.items():
+            for request, native_add in group.waiting.values():
                 request._mori_program_ref = group.program
                 native_add(request)
-                self._native_attempts[req_id] = attempt
             group.waiting.clear()
         self._admitted.clear()
         return applied

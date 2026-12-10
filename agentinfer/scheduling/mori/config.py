@@ -6,6 +6,8 @@ import math
 from dataclasses import dataclass
 from typing import Literal
 
+BUFFER_PER_PROGRAM = 100
+
 
 @dataclass(frozen=True)
 class MoriHybridKVLayout:
@@ -15,9 +17,14 @@ class MoriHybridKVLayout:
     full_groups: int
     swa_window_blocks: tuple[int, ...]
     mamba_active_blocks: tuple[int, ...]
-    buffer_blocks: int = 1
+    buffer_blocks: int | None = None
     swa_steady_blocks: tuple[int, ...] = ()
     swa_hit_blocks: tuple[int, ...] = ()
+    swa_transient_blocks: int = 0
+
+    def __post_init__(self) -> None:
+        if self.buffer_blocks is None:
+            object.__setattr__(self, "buffer_blocks", max(1, self.sequence_blocks(BUFFER_PER_PROGRAM)))
 
     def sequence_blocks(self, tokens: int) -> int:
         return (max(tokens, 0) + self.block_size - 1) // self.block_size

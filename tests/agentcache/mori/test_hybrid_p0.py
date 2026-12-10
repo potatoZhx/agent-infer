@@ -4,11 +4,6 @@
 
 from argparse import Namespace
 from dataclasses import replace
-from itertools import permutations
-from os import environ
-from pathlib import Path
-from subprocess import run
-from sys import executable
 from types import SimpleNamespace
 
 import pytest
@@ -27,45 +22,24 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.simple_kv_offload.worker import SimpleCPUOffloadWorker
 
 from agentinfer.agentcache.entrypoints.cli.serve_profile import AgentInferServeError
-from agentinfer.agentcache.mori.engine.hybrid import MoriHybridCPUOffloadConnector, validate_hybrid_kv_layout
+from agentinfer.agentcache.mori.engine.connector import MoriCPUOffloadConnector
+from agentinfer.agentcache.mori.engine.vllm_compat import _validate_kv_layout
 from agentinfer.agentcache.mori.serving.profile import configure_embedded
 from agentinfer.scheduling.domain import ProgramRef, ProgramState, ProgramStatus, ProgramTokenObservation, ProgramView
 from agentinfer.scheduling.mori.config import MoriConfig, MoriHybridKVLayout, parse_mori_program_config
 from agentinfer.scheduling.mori.factors import MoriFactors, MoriGlobalFactors, MoriProgramFactors
-from agentinfer.scheduling.mori.ledger import MoriHybridProgramFactors, MoriLedger
+from agentinfer.scheduling.mori.ledger import MoriLedger
 from agentinfer.scheduling.mori.safe.relief import displacement_plan
 from agentinfer.scheduling.mori.safe.reservations import age_holder, protected_backfill_room
 from agentinfer.scheduling.mori.strategy import MoriStrategy
 from agentinfer.scheduling.snapshot import SchedulingSnapshot
 from agentinfer.scheduling.transitions import ProgramPlacement
-from tests.agentcache.mori.helpers import _request
 from tests.helpers.marks import test_marks
 
 pytestmark = test_marks(hardware="cpu", ci="ready")
 
-BASE = "acf04ca7f3e060cf558c74ff23227b026c4c1593"
 
-
-def test_dense_sources_match_baseline_and_default_ledger_is_token_based():
-    root = Path(__file__).resolve().parents[3]
-    if run(["git", "cat-file", "-e", f"{BASE}^{{commit}}"], cwd=root, capture_output=True).returncode:
-        pytest.skip("Dense baseline commit is absent from this checkout")
-    engine = "agentinfer/agentcache/mori/engine"
-    run(
-        [
-            "git",
-            "diff",
-            "--exit-code",
-            BASE,
-            "--",
-            *(
-                f"{engine}/{name}"
-                for name in ("scheduler.py", "schedule_batch.py", "connector.py", "vllm_compat.py", "kv")
-            ),
-        ],
-        cwd=root,
-        check=True,
-    )
+def test_default_ledger_is_token_based():
     assert parse_mori_program_config({}) == MoriConfig(policy="safe", kv_layout=None)
     snapshot, factors, active, _, warm, holder = ledger_inputs()
     ledger = MoriLedger(snapshot, factors, kv_layout=None)
@@ -113,8 +87,8 @@ def native_configs(
     if cap is not None:
         extra["remote_parking_cap"] = cap
     transfer = KVTransferConfig(
-        kv_connector="HybridMoriCPUOffloadConnector",
-        kv_connector_module_path="agentinfer.agentcache.mori.engine.hybrid_connector",
+        kv_connector="MoriCPUOffloadConnector",
+        kv_connector_module_path="agentinfer.agentcache.mori.engine.connector",
         kv_role="kv_both",
         kv_connector_extra_config=extra,
         kv_load_failure_policy=failure_policy,
@@ -194,7 +168,9 @@ def ledger_inputs(tokens=96):
     )
     factors = MoriFactors(state)
     for ref in (a, b, warm, holder):
-        factors.set_program_factors(ref, MoriProgramFactors(tokens=tokens, prefix_group="prefix"))
+        factors.set_program_factors(
+            ref, MoriProgramFactors(tokens=tokens, retained_tokens=tokens, prefix_group="prefix")
+        )
     factors.for_program(a).future_credit = tokens
     return snapshot, factors, a, b, warm, holder
 
@@ -202,10 +178,10 @@ def ledger_inputs(tokens=96):
 @pytest.mark.parametrize(("kind", "size", "count", "bound"), [("gemma", 16, 5, 7), ("qwen", 784, 3, 3)])
 def test_layout_ledger_and_relief_in_physical_blocks(kind, size, count, bound):
     config, kv = native_configs(kind)
-    layout = validate_hybrid_kv_layout(config, kv)
+    layout = _validate_kv_layout(config, kv)
     assert layout.block_size == size and layout.full_groups == 1
     assert (layout.swa_window_blocks or layout.mamba_active_blocks) == (bound,) * count
-    steady = 3 if kind == "gemma" else bound
+    steady = 4 if kind == "gemma" else bound
     tokens = size * 12
     assert layout.hbm_working_set_blocks(tokens, decode_horizon=0) == 12 + count * bound
     assert layout.hbm_working_set_blocks(tokens) == 13 + count * bound
@@ -223,13 +199,14 @@ def test_layout_ledger_and_relief_in_physical_blocks(kind, size, count, bound):
     state = factors.global_factors
     factors.for_program(a).future_credit = ledger.required(a)
     ledger.update_shared_prefix(10)
-    footprint = 14 + count * bound
-    assert ledger.hbm_room == 200 - 2 * footprint
+    footprint = 13 + count * steady + layout.buffer_blocks
+    credit = layout.shared_prefix_blocks(tokens // 2)
+    reserve = layout.swa_transient_blocks
+    assert ledger.hbm_room == 200 - 2 * footprint + credit - reserve
     assert ledger.dram_room == dram_blocks
     assert ledger.future_release == footprint
-    assert list(ledger.release_prefixes((a, b), 10)) == [footprint, 2 * footprint]
+    assert list(ledger.release_prefixes((a, b), 10)) == [footprint - credit, 2 * footprint - credit + reserve]
     assert displacement_plan(ledger, (a,), holder)[0].placement is ProgramPlacement.ASYNC
-    assert displacement_plan(ledger, (a, b), holder)[1].program == warm
     assert ledger.program_dram_blocks(warm) == dram_blocks
     state.first_step_tokens[holder] = 10**9
     assert age_holder(ledger, 5) is None
@@ -241,117 +218,41 @@ def test_layout_ledger_and_relief_in_physical_blocks(kind, size, count, bound):
     assert protected_backfill_room(4, 9, (3, 3, 4), usable_hbm_blocks=200) == 1
 
 
-def test_hybrid_disjoint_chats_with_historical_prefix_samples_pay_full_physical_demand():
-    config, kv = native_configs("gemma")
-    layout = validate_hybrid_kv_layout(config, kv)
-    tokens = 23 * layout.block_size
-    first = _request("a", range(1, 24), tokens)
-    second = _request("b", range(101, 124), tokens)
-    assert set(first.block_hashes).isdisjoint(second.block_hashes)
-    snapshot, factors, a, b, _, _ = ledger_inputs(tokens)
-    snapshot = replace(snapshot, total_kv_tokens=95)
-    state = factors.global_factors
-    state.prefix_lengths["_empty_"] = 1024
-    state.shared_tokens = 64
-    for ref in (a, b):
-        factors.for_program(ref).prefix_group = "_empty_"
-    ledger = MoriLedger(snapshot, factors, layout)
-    assert ledger.hbm_room == -25
-    ledger.update_shared_prefix(10)
-    assert state.shared_tokens == 0
-    assert ledger.hbm_room == -25
-    assert list(ledger.release_prefixes((a, b), 10)) == [60, 120]
-    dense = MoriLedger(snapshot, factors)
-    dense.update_shared_prefix(10)
-    assert state.shared_tokens == 1024
-    assert dense.hbm_room == 95 - 2 * (tokens + 100) + 1024
-    assert ledger.hbm_room == -25
-
-
-def test_swa_budget_tracks_acting_and_pending_native_teardown():
+def test_gemma_steady_slots_and_shared_transient_reserve():
     config, kv = native_configs("gemma")
     config.max_in_flight_tokens = 16_384
     config.model_config.max_model_len = 65_536
     for index, group in enumerate(kv.kv_cache_groups[1:], 1):
-        kv.kv_cache_groups[index] = replace(
-            group, kv_cache_spec=replace(group.kv_cache_spec, sliding_window=1021, extra_retained_tokens=3)
-        )
-    layout = validate_hybrid_kv_layout(config, kv)
-    assert layout.swa_window_blocks == (1089,) * 5
-    assert layout.swa_steady_blocks == (65,) * 5
-    assert layout.hbm_working_set_blocks(32_767) == 2048 + 5445
-    assert layout.hbm_working_set_blocks(32_767, steady_swa=True) == 2048 + 325
-    legacy = MoriHybridKVLayout(16, 1, layout.swa_window_blocks, ())
-    assert legacy.hbm_working_set_blocks(32_767, steady_swa=True) == 2048 + 5445
+        kv.kv_cache_groups[index] = replace(group, kv_cache_spec=replace(group.kv_cache_spec, sliding_window=1024))
+    layout = _validate_kv_layout(config, kv)
+    assert layout.swa_steady_blocks == (66,) * 5
+    assert layout.swa_transient_blocks == 5120
+    assert layout.buffer_blocks == 7
 
     snapshot, factors, a, b, _, holder = ledger_inputs(32_767)
-    state = factors.global_factors
-    program = MoriHybridProgramFactors(tokens=32_767, future_credit=7494, native_teardown_pending=True)
-    factors.set_program_factors(a, program)
-    snapshot = replace(snapshot, total_kv_tokens=49_152)
+    factors.global_factors.prefix_lengths["prefix"] = 1024
+    snapshot = replace(snapshot, total_kv_tokens=49_151)
     ledger = MoriLedger(snapshot, factors, layout)
-    assert ledger.hbm_room == 49_152 - 2 * 7494
-    assert ledger.required(a) == ledger.required(b) == ledger.required(holder) == 7494
-
+    steady = 2048 + 330 + 7
+    shared_full = 64
+    assert ledger.required(a) == ledger.required(b) == steady
+    assert ledger.hbm_room == 49_151 - 2 * steady - 5120 + shared_full
+    assert ledger.admission_blocks(holder) == steady - shared_full
+    assert list(ledger.release_prefixes((a, b), 10)) == [steady - shared_full, 2 * steady - shared_full + 5120]
     after_reporting = replace(
         snapshot,
         programs=tuple(
-            replace(view, status=ProgramStatus.ACTING) if view.ref == a else view for view in snapshot.programs
+            replace(view, status=ProgramStatus.ACTING) if view.ref in (a, b) else view for view in snapshot.programs
         ),
     )
     settled = MoriLedger(after_reporting, factors, layout)
-    assert settled.required(a) == 7494
-    program.native_teardown_pending = False
-    assert settled.required(a) == 2374
+    for ref in (a, b):
+        factors.for_program(ref).acting_since = snapshot.observed_at_monotonic_s
     assert settled.hbm_room - ledger.hbm_room == 5120
-    assert list(settled.release_prefixes((a, b), 10)) == [2374, 2374 + 7494]
-    assert settled.future_release == 2374
-
-    state.first_step_tokens[holder] = 49_153
-    assert age_holder(ledger, 5) is None
-    assert ledger.backfill_room(holder, room=49_170) == 0
-    state.first_step_tokens[holder] = 49_152
-    assert age_holder(ledger, 5) == holder
-    assert ledger.backfill_room(holder, room=49_170) == 18
+    assert settled.admission_blocks(holder) == steady - shared_full + 5120
 
 
-@pytest.mark.parametrize("overlay", ["gemma", "qwen"])
-def test_hybrid_ignores_named_historical_prefix_credit_when_budgeting_and_releasing(overlay):
-    config, kv = native_configs(overlay)
-    layout = replace(validate_hybrid_kv_layout(config, kv), full_groups=2)
-    size = layout.block_size
-    snapshot, factors, a, b, _, _ = ledger_inputs()
-    state = factors.global_factors
-    c = ProgramRef("third", 0)
-    snapshot = replace(snapshot, programs=(*snapshot.programs, replace(snapshot.program(a), ref=c)))
-    state.active[c] = None
-    factors.set_program_factors(c, MoriProgramFactors(prefix_group="prefix"))
-    state.prefix_lengths["prefix"] = 64 * size
-    for ref, pages in zip((a, b, c), (80, 70, 3), strict=True):
-        factors.for_program(ref).tokens = pages * size
-
-    ledger = MoriLedger(snapshot, factors, layout)
-    demand = sum(ledger.required(ref) for ref in (a, b, c))
-    state.shared_tokens = 51
-    assert ledger.hbm_room == snapshot.total_kv_tokens - demand
-    ledger.update_shared_prefix(10)
-    assert state.shared_tokens == 0
-    for order in permutations((a, b, c)):
-        freed = 0
-        expected = []
-        for victim in order:
-            freed += ledger.required(victim)
-            expected.append(freed)
-        assert list(ledger.release_prefixes(order, 10)) == expected
-    factors.for_program(a).future_credit = ledger.required(a)
-    assert ledger.future_release == ledger.required(a)
-    del state.active[a]
-    assert ledger.hbm_room == snapshot.total_kv_tokens - ledger.required(b) - ledger.required(c)
-
-
-@pytest.mark.parametrize(
-    "reason", ["tp", "dp", "pcp", "policy", "prefix", "spec", "dense", "hash", "mamba", "mtp", "full"]
-)
+@pytest.mark.parametrize("reason", ["tp", "dp", "pcp", "policy", "prefix", "spec", "hash", "mamba", "mtp", "full"])
 def test_layout_rejects_unsupported_native_configs(reason):
     config, kv = native_configs("qwen")
     if reason in {"tp", "dp", "pcp"}:
@@ -365,8 +266,6 @@ def test_layout_rejects_unsupported_native_configs(reason):
         config.cache_config.enable_prefix_caching = False
     elif reason == "spec":
         config.speculative_config = object()
-    elif reason == "dense":
-        kv = replace(kv, kv_cache_groups=kv.kv_cache_groups[:1])
     elif reason == "hash":
         config.cache_config.prefix_match_unit = 16
     elif reason in {"mamba", "mtp", "full"}:
@@ -380,7 +279,7 @@ def test_layout_rejects_unsupported_native_configs(reason):
             group, kv_cache_spec=replace(group.kv_cache_spec, **update[reason])
         )
     with pytest.raises(ValueError, match="MORI hybrid"):
-        validate_hybrid_kv_layout(config, kv)
+        _validate_kv_layout(config, kv)
 
 
 @pytest.mark.parametrize("value", [None, False, True, 1, "true"])
@@ -397,13 +296,10 @@ def test_profile_routes_only_explicit_hybrid_p0(value):
             configure_embedded(args)
         return
     profile = configure_embedded(args)
-    path = "MoriHybrid" if value else "Mori"
-    assert profile.async_scheduler_cls.endswith(f".{path}AsyncSchedulerBridge")
-    assert profile.sync_scheduler_cls.endswith(f".{path}SyncSchedulerBridge")
-    assert args.kv_transfer_config.kv_connector == (
-        "HybridMoriCPUOffloadConnector" if value else "MoriCPUOffloadConnector"
-    )
-    assert args.kv_transfer_config.kv_connector_module_path.endswith(".hybrid_connector" if value else ".connector")
+    assert profile.async_scheduler_cls.endswith(".MoriAsyncSchedulerBridge")
+    assert profile.sync_scheduler_cls.endswith(".MoriSyncSchedulerBridge")
+    assert args.kv_transfer_config.kv_connector == "MoriCPUOffloadConnector"
+    assert args.kv_transfer_config.kv_connector_module_path.endswith(".connector")
     assert profile.agentcache_config.get("mori_hybrid_p0") is (True if value else None)
     assert profile.agentcache_config["mori"]["aging_threshold_s"] is None
 
@@ -481,31 +377,10 @@ def test_dense_profile_rejects_remote_parking_cap(settings):
         configure_embedded(args)
 
 
-def test_dense_bridge_import_defers_hybrid_engine_loading():
-    root = str(Path(__file__).resolve().parents[3])
-    run(
-        [
-            executable,
-            "-B",
-            "-c",
-            """
-import sys
-from vllm.utils.import_utils import resolve_obj_by_qualname
-from agentinfer.agentcache.mori.runtime import bridge
-module = "agentinfer.agentcache.mori.engine.hybrid_scheduler"
-assert bridge.MoriSyncSchedulerBridge
-assert bridge.MoriAsyncSchedulerBridge
-assert module not in sys.modules
-hybrid = resolve_obj_by_qualname(f"{bridge.__name__}.MoriHybridAsyncSchedulerBridge")
-assert module in sys.modules
-assert hybrid is bridge.MoriHybridAsyncSchedulerBridge
-assert issubclass(hybrid, sys.modules[module].HybridMoriAsyncScheduler)
-""",
-        ],
-        cwd=root,
-        env={**environ, "PYTHONPATH": root},
-        check=True,
-    )
+def test_dense_layout_remains_single_full_attention():
+    config, kv = native_configs("qwen")
+    dense = replace(kv, kv_cache_groups=kv.kv_cache_groups[:1])
+    assert _validate_kv_layout(config, dense) is None
 
 
 def test_hybrid_worker_accepts_packed_uniform_type_cache_groups():
@@ -523,5 +398,25 @@ def test_hybrid_worker_accepts_packed_uniform_type_cache_groups():
             for group in kv.kv_cache_groups
         ],
     )
-    worker = MoriHybridCPUOffloadConnector(config, KVConnectorRole.WORKER, packed)
+    worker = MoriCPUOffloadConnector(config, KVConnectorRole.WORKER, packed)
     assert type(worker.worker_handler) is SimpleCPUOffloadWorker
+    assert not worker.mori_batch_loads
+    assert not worker._triton_writeback
+
+
+def test_hybrid_worker_delegates_async_load_and_store(monkeypatch):
+    from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import SimpleCPUOffloadConnector
+
+    config, kv = native_configs("gemma")
+    worker = MoriCPUOffloadConnector(config, KVConnectorRole.WORKER, kv)
+    calls = []
+    context = object()
+    monkeypatch.setattr(
+        SimpleCPUOffloadConnector,
+        "start_load_kv",
+        lambda connector, forward_context, **kwargs: calls.append((connector, forward_context, kwargs)),
+    )
+    monkeypatch.setattr(SimpleCPUOffloadConnector, "wait_for_save", lambda connector: calls.append(connector))
+    worker.start_load_kv(context, attn_metadata=None)
+    worker.wait_for_save()
+    assert calls == [(worker, context, {"attn_metadata": None}), worker]

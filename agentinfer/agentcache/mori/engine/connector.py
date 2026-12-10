@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector i
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.kv_offload.cpu.swap_blocks_triton import MIN_N, swap_blocks_batch
 from vllm.v1.simple_kv_offload.copy_backend import DmaCopyBackend
 from vllm.v1.simple_kv_offload.cuda_mem_ops import BatchMemcpyParams, copy_blocks
@@ -125,8 +126,13 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
         if self.cpu_capacity_per_rank <= 0:
             raise ValueError("MORI CPU offloading requires a positive per-rank CPU capacity")
 
-        self._layerwise_loads = options.get("mori_layerwise_loads", False)
-        self._triton_writeback = options.get("mori_triton_writeback", False) and current_platform.is_cuda()
+        groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else ()
+        if len(groups) > 1 or groups and type(groups[0].kv_cache_spec) is not FullAttentionSpec:
+            self.mori_batch_loads = False
+        self._layerwise_loads = self.mori_batch_loads and options.get("mori_layerwise_loads", False)
+        self._triton_writeback = (
+            self.mori_batch_loads and options.get("mori_triton_writeback", False) and current_platform.is_cuda()
+        )
         # Native vLLM defers reuse of in-flight destinations for consumers.
         self._fence_previous_forward = not transfer.is_kv_consumer
         if role is KVConnectorRole.WORKER:
@@ -161,9 +167,17 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
         self._layer_load_params = None
         self._dense_layer_load = None
         worker = self.worker_handler
-        if not self._layerwise_loads or worker is None:
+        if worker is None:
             return
         backend = worker._backend
+        if isinstance(backend, DmaCopyBackend) and backend._store_params is not None:
+            config = worker.kv_cache_config
+            bytes_per_block = sum(t.size for t in config.kv_cache_tensors) // config.num_blocks
+            assert int(backend._store_params.bpb.sum()) == bytes_per_block
+            assert worker.gpu_kv_caches is not None
+            assert sum(t.stride(0) * t.element_size() for t in worker.gpu_kv_caches.values()) == bytes_per_block
+        if not self._layerwise_loads:
+            return
         # A cross-layer or aliased storage layout can only use the batch fence.
         if not isinstance(backend, DmaCopyBackend) or set(kv_caches) != set(worker.gpu_kv_caches):
             logger.info_once("MORI layerwise H2D unavailable for this KV storage layout")
@@ -206,14 +220,15 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
 
     def has_pending_block_frees(self) -> bool:
         manager = self.scheduler_manager
-        if manager is not None and (manager._eviction_store_gpu_ids or manager._prefetch_pins):
+        if manager is not None and (manager.has_pending_evictions() or manager.has_draining_prefetches()):
             return True
         return super().has_pending_block_frees()
 
     def has_pending_push_work(self) -> bool:
         # Standalone H2D restores are tracked by job ID and can outlive the
         # last request. Keep sending empty steps until the worker returns ACK.
-        return bool(getattr(self.scheduler_manager, "_prefetch_pins", None)) or super().has_pending_push_work()
+        manager = self.scheduler_manager
+        return (manager is not None and manager.has_pending_push_work()) or super().has_pending_push_work()
 
     def _submit_layer_load(self, metadata: SimpleCPUOffloadMetadata) -> _PreparedLayerLoad:
         worker = self.worker_handler
@@ -288,6 +303,8 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
                 prepared.done.synchronize()
 
     def start_load_kv(self, forward_context, **kwargs) -> None:
+        if not self.mori_batch_loads:
+            return SimpleCPUOffloadConnector.start_load_kv(self, forward_context, **kwargs)
         worker = self.worker_handler
         if worker is None or worker._connector_metadata is None:
             return
@@ -369,6 +386,8 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
         super().clear_connector_metadata()
 
     def wait_for_save(self) -> None:
+        if not self.mori_batch_loads:
+            return SimpleCPUOffloadConnector.wait_for_save(self)
         worker = self.worker_handler
         if worker is None or worker._connector_metadata is None:
             return

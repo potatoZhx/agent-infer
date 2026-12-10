@@ -18,7 +18,6 @@ from agentinfer.scheduling.mori.config import parse_mori_program_config
 
 _MORI_BRIDGE = "agentinfer.agentcache.mori.runtime.bridge"
 _MORI_CONNECTOR = "agentinfer.agentcache.mori.engine.connector"
-_MORI_HYBRID_CONNECTOR = "agentinfer.agentcache.mori.engine.hybrid_connector"
 _MORI_MIDDLEWARE = "agentinfer.agentcache.mori.serving.admission_api.MoriSchedulingMiddleware"
 
 
@@ -66,8 +65,8 @@ def _configure_kv(namespace: Namespace, *, hybrid_p0: bool = False) -> None:
         raise AgentInferServeError("MORI requires a RAM CPU offload --kv-transfer-config with kv_role=kv_both")
     namespace.kv_transfer_config = replace(
         transfer,
-        kv_connector="HybridMoriCPUOffloadConnector" if hybrid_p0 else "MoriCPUOffloadConnector",
-        kv_connector_module_path=_MORI_HYBRID_CONNECTOR if hybrid_p0 else _MORI_CONNECTOR,
+        kv_connector="MoriCPUOffloadConnector",
+        kv_connector_module_path=_MORI_CONNECTOR,
     )
 
 
@@ -131,10 +130,9 @@ def configure_embedded(namespace: Namespace) -> ServeProfile:
             agentcache["mori_remote_parking_cap"] = cap
     config = _coerce_additional_config(namespace.additional_config)
     namespace.additional_config = {**config, "agentcache": agentcache}
-    scheduler_prefix = "MoriHybrid" if hybrid_p0 else "Mori"
     return ServeProfile(
-        async_scheduler_cls=f"{_MORI_BRIDGE}.{scheduler_prefix}AsyncSchedulerBridge",
-        sync_scheduler_cls=f"{_MORI_BRIDGE}.{scheduler_prefix}SyncSchedulerBridge",
+        async_scheduler_cls=f"{_MORI_BRIDGE}.MoriAsyncSchedulerBridge",
+        sync_scheduler_cls=f"{_MORI_BRIDGE}.MoriSyncSchedulerBridge",
         middlewares=(_MORI_MIDDLEWARE,),
         agentcache_config=agentcache,
     )

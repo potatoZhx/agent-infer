@@ -88,8 +88,8 @@ def pressure_relief_plan(
     for ref, _ in ordered:
         if ref == holder:
             continue
-        need = ledger.safety_required(ref)
         for end, budget in enumerate(budgets, 1):
+            need = ledger.admission_blocks(ref, displaced=candidates[:end])
             if budget >= need:
                 plan = displacement_plan(ledger, candidates[:end], ref)
                 reason = "mori_safe_protected_backfill" if holder is not None else "mori_safe_pressure_resume"

@@ -2,24 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AgentInfer project
 """MORI budget derived from Program estimates and effective host capacities."""
 
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass, replace
+from collections.abc import Iterator
+from dataclasses import dataclass
 
 from agentinfer.scheduling.domain import ProgramRef, ProgramStatus
-from agentinfer.scheduling.mori.config import MoriHybridKVLayout
-from agentinfer.scheduling.mori.factors import MoriFactors, MoriProgramFactors
+from agentinfer.scheduling.mori.config import BUFFER_PER_PROGRAM, MoriHybridKVLayout
+from agentinfer.scheduling.mori.factors import MoriFactors
 from agentinfer.scheduling.mori.safe.reservations import protected_backfill_room
 from agentinfer.scheduling.snapshot import SchedulingSnapshot
 
-BUFFER_PER_PROGRAM = 100
 SHARED_PREFIX_ACTIVE_WINDOW_SECONDS = 300.0
-
-
-@dataclass
-class MoriHybridProgramFactors(MoriProgramFactors):
-    # Cache accounting uses observed materialization. Admission uses the live turn demand in tokens.
-    materialized_tokens: int = 0
-    native_teardown_pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -27,23 +19,21 @@ class MoriLedger:
     snapshot: SchedulingSnapshot
     factors: MoriFactors
     kv_layout: MoriHybridKVLayout | None = None
-    physical_room: Callable[[dict], int] | None = None
-    physical_need: Callable[[ProgramRef], int | None] | None = None
-
-    def with_admission_transaction(self, transaction):
-        return replace(self, physical_room=lambda _: transaction.room(), physical_need=transaction.need)
 
     @property
     def hbm_room(self) -> int | float:
         """Port ThunderAgent BackendState.remaining_capacity for the local rank."""
-        if self.physical_room is not None:
-            return self.physical_room(self.factors.global_factors.active)
         capacity = self.snapshot.total_kv_tokens
         if capacity is None:
             return float("inf")
         state = self.factors.global_factors
         if self.kv_layout is not None:
-            return capacity - sum(self.required(ref) for ref in state.active)
+            return (
+                capacity
+                - sum(self.required(ref) for ref in state.active)
+                - self._transient_reserve(state.active)
+                + self._shared_credit(self.snapshot.observed_at_monotonic_s)
+            )
         active_tokens = sum(self.factors.for_program(ref).tokens for ref in state.active)
         return capacity - active_tokens - len(state.active) * BUFFER_PER_PROGRAM + state.shared_tokens
 
@@ -77,37 +67,31 @@ class MoriLedger:
         tokens = self.factors.for_program(ref).tokens
         if self.kv_layout is None:
             return tokens
-        idle = self.is_idle(ref)
-        if idle and self.physical_room is not None:
-            return self.kv_layout.hbm_hit_bundle_blocks(tokens)
-        steady = bool(self.kv_layout.swa_steady_blocks) and idle
-        return self.kv_layout.hbm_working_set_blocks(tokens, steady_swa=steady)
+        horizon = self.factors.for_program(ref).turn_horizon
+        return self.kv_layout.hbm_working_set_blocks(max(tokens, horizon), steady_swa=True)
 
     def program_dram_blocks(self, ref: ProgramRef) -> int:
         program = self.factors.for_program(ref)
         if self.kv_layout is None:
             return program.tokens
-        tokens = program.materialized_tokens if isinstance(program, MoriHybridProgramFactors) else program.tokens
-        return self.kv_layout.dram_resident_blocks(tokens)
+        return self.kv_layout.dram_resident_blocks(program.retained_tokens)
 
     def warm_dram_blocks(self, ref: ProgramRef) -> int:
         tokens = self.factors.global_factors.warm[ref]
         return tokens if self.kv_layout is None else self.kv_layout.dram_resident_blocks(tokens)
 
     def _prefix_credit(self, group: str) -> int:
-        return self.factors.global_factors.prefix_lengths.get(group, 0)
+        if self.kv_layout is not None and group == "_empty_":
+            return 0
+        tokens = self.factors.global_factors.prefix_lengths.get(group, 0)
+        return tokens if self.kv_layout is None else self.kv_layout.shared_prefix_blocks(tokens)
 
     def is_reasoning(self, ref: ProgramRef) -> bool:
         return self.snapshot.program(ref).status is ProgramStatus.REASONING
 
     def is_idle(self, ref: ProgramRef) -> bool:
-        if self.kv_layout is None:
-            return self.snapshot.program(ref).status is ProgramStatus.ACTING
         view = self.snapshot.program(ref)
-        if view is None or view.status is not ProgramStatus.ACTING:
-            return False
-        program = self.factors.for_program(ref)
-        return not isinstance(program, MoriHybridProgramFactors) or not program.native_teardown_pending
+        return view is not None and view.status is ProgramStatus.ACTING
 
     def _shared_group(self, ref: ProgramRef, now: float) -> str | None:
         program = self.factors.for_program(ref)
@@ -127,23 +111,22 @@ class MoriLedger:
 
     def update_shared_prefix(self, now: float) -> None:
         """Port ThunderAgent shared_prefix_tokens using a Runtime clock sample."""
-        state = self.factors.global_factors
-        if self.kv_layout is not None:
-            # Historical prefix groups cannot identify shared native blocks.
-            state.shared_tokens = 0
-            return
-        counts = self._shared_groups(now)
-        state.shared_tokens = sum((count - 1) * self._prefix_credit(group) for group, count in counts.items())
+        self.factors.global_factors.shared_tokens = self._shared_credit(now)
+
+    def _shared_credit(self, now: float) -> int:
+        return sum((count - 1) * self._prefix_credit(group) for group, count in self._shared_groups(now).items())
+
+    def _transient_reserve(self, programs) -> int:
+        layout = self.kv_layout
+        if layout is not None and any(self.is_reasoning(ref) for ref in programs):
+            return layout.swa_transient_blocks
+        return 0
 
     def release_prefixes(self, victims: tuple[ProgramRef, ...], now: float) -> Iterator[int]:
         """Account for shared prefix credits that disappear with victims."""
-        if self.kv_layout is not None:
-            credit = 0
-            for ref in victims:
-                credit += self.required(ref)
-                yield credit
-            return
         groups = self._shared_groups(now)
+        remaining = set(self.factors.global_factors.active)
+        initial_reserve = self._transient_reserve(remaining)
         credit = 0
         for ref in victims:
             credit += self.required(ref)
@@ -152,14 +135,22 @@ class MoriLedger:
                 if groups[group] > 1:
                     credit -= self._prefix_credit(group)
                 groups[group] -= 1
-            yield credit
+            remaining.discard(ref)
+            yield credit + initial_reserve - self._transient_reserve(remaining)
 
     def safety_required(self, ref: ProgramRef) -> int:
         return max(self.required(ref), self.factors.global_factors.first_step_tokens.get(ref, 0))
 
-    def admission_blocks(self, ref: ProgramRef) -> int:
-        need = self.physical_need(ref) if self.physical_need is not None else None
-        return self.safety_required(ref) if need is None else need
+    def admission_blocks(self, ref: ProgramRef, *, displaced: tuple[ProgramRef, ...] = ()) -> int:
+        need = self.safety_required(ref)
+        active = self.factors.global_factors.active.keys() - set(displaced)
+        if self.kv_layout is None or ref in active:
+            return need
+        now = self.snapshot.observed_at_monotonic_s
+        group = self._shared_group(ref, now)
+        if group and any(self._shared_group(other, now) == group for other in active):
+            need -= min(need, self._prefix_credit(group))
+        return need + self._transient_reserve((ref,)) - self._transient_reserve(active)
 
     def backfill_room(self, holder: ProgramRef, *, room: int | float | None = None) -> int:
         state = self.factors.global_factors

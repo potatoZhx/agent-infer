@@ -610,7 +610,16 @@ class ProgramScheduler(Generic[RetainedRequestT, StrategyGlobalFactorsT, Strateg
                 return f"{kind.value}_requires_paused"
         elif kind is TransitionKind.PAUSE:
             parked_demotion = program.state is ProgramState.PAUSED and request.placement is ProgramPlacement.INACTIVE
-            if not parked_demotion and (
+            retained_reentry = (
+                request.reason == "mori_reentry_capacity"
+                and program.state is ProgramState.ACTIVE
+                and all(
+                    (entry := self.request_pool.get(request_id)) is not None
+                    and entry.status is RequestPoolStatus.WAITING
+                    for request_id in self._program_requests.get(program.ref, ())
+                )
+            )
+            if not (parked_demotion or retained_reentry) and (
                 program.state is not ProgramState.ACTIVE or program.status is not ProgramStatus.ACTING
             ):
                 return "pause_requires_active_acting"

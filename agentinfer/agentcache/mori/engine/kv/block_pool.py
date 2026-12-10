@@ -14,6 +14,7 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHashWithGroupId,
     KVCacheBlock,
     get_block_hash,
+    get_group_id,
     make_block_hash_with_group_id,
 )
 
@@ -24,6 +25,11 @@ if TYPE_CHECKING:
 class MoriBlockPool(BlockPool):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        size = len(self.blocks)
+        self.alloc_gen = [0] * size
+        self.dma_pins = [0] * size
+        self.group_id = [-1] * size
+        self.prefix_epoch = 0
         self._tier_index: _TierIndex | None = None
         self._hiradix_owns_prefix_index = False
 
@@ -39,6 +45,11 @@ class MoriBlockPool(BlockPool):
         page = index.tree.pages.get(block_hash)
         if page is None:
             return None
+        if not index.tree.dense_kv:
+            groups = index.groups_for_page(page)
+            if any(g >= len(groups) or not groups[g] for g in kv_cache_group_ids):
+                return None
+            return [next(iter(groups[g].values())) for g in kv_cache_group_ids]
         replicas = index.replicas(page)
         blocks = []
         for group_id in kv_cache_group_ids:
@@ -52,22 +63,25 @@ class MoriBlockPool(BlockPool):
     def _insert_block_hash(
         self, block_hash_with_group_id: BlockHashWithGroupId, block: KVCacheBlock, num_tokens: int | None
     ) -> None:
+        bid = block.block_id
+        self.group_id[bid] = get_group_id(block_hash_with_group_id)
         if self.hiradix_index is None:
             super()._insert_block_hash(block_hash_with_group_id, block, num_tokens)
             return
-        # Native allocation and DMA use the identity attached to each page.
-        # Only HiRadix exposes the identity to shared prefix lookups.
         if block.block_hash is None:
             block.set_block_hash(block_hash_with_group_id, num_tokens=num_tokens)
         elif block.block_hash != block_hash_with_group_id:
-            self.cached_block_hashes_by_block.setdefault(block.block_id, set()).add(block_hash_with_group_id)
+            self.cached_block_hashes_by_block.setdefault(bid, set()).add(block_hash_with_group_id)
+        self.prefix_epoch += 1
 
     def _remove_cached_block_hashes(self, block: KVCacheBlock) -> list[BlockHashWithGroupId]:
+        bid = block.block_id
         if self.hiradix_index is None:
             return super()._remove_cached_block_hashes(block)
         hashes = [block.block_hash] if block.block_hash is not None else []
-        hashes.extend(self.cached_block_hashes_by_block.pop(block.block_id, ()))
+        hashes.extend(self.cached_block_hashes_by_block.pop(bid, ()))
         block.reset_hash()
+        self.prefix_epoch += 1
         return hashes
 
     def get_indexed_copy(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
@@ -77,7 +91,11 @@ class MoriBlockPool(BlockPool):
         page = index.tree.pages.get(get_block_hash(key))
         if page is None:
             return None
-        return next((block for block in index.replicas(page).values() if block.block_hash == key), None)
+        groups = index.groups_for_page(page)
+        group = get_group_id(key)
+        if group >= len(groups):
+            return None
+        return next((block for block in groups[group].values() if block.block_hash == key), None)
 
     def get_usage(self) -> float:
         index = self.hiradix_index
@@ -88,9 +106,14 @@ class MoriBlockPool(BlockPool):
         return (capacity - len(index.ready)) / capacity
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+        if num_blocks <= 0:
+            return []
         index = self._tier_index
         if index is None:
-            return super().get_new_blocks(num_blocks)
+            blocks = super().get_new_blocks(num_blocks)
+            for block in blocks:
+                self.alloc_gen[block.block_id] += 1
+            return blocks
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
@@ -101,10 +124,14 @@ class MoriBlockPool(BlockPool):
             raise RuntimeError("MORI HiRadix selected an invalid physical block ID")
         blocks = [self.blocks[block_id] for block_id in selected]
         if any(
-            block.is_null or block.ref_cnt or block.prev_free_block is None or block.next_free_block is None
+            block.is_null
+            or block.ref_cnt
+            or self.dma_pins[block.block_id]
+            or block.prev_free_block is None
+            or block.next_free_block is None
             for block in blocks
         ):
-            raise RuntimeError("MORI HiRadix selected a block outside the physical free queue")
+            raise RuntimeError("MORI HiRadix selected a pinned or active physical block")
 
         for block in blocks:
             self.free_block_queue.remove(block)
@@ -115,6 +142,8 @@ class MoriBlockPool(BlockPool):
             if self.enable_caching:
                 self._maybe_evict_cached_block(block)
             block.ref_cnt += 1
+            self.alloc_gen[block.block_id] += 1
+            self.group_id[block.block_id] = -1
             if self.metrics_collector:
                 self.metrics_collector.on_block_allocated(block)
         return blocks
@@ -145,10 +174,40 @@ class MoriBlockPool(BlockPool):
         self.free_block_queue.append_n(released)
         for block in released:
             index.on_block_ready(block.block_id)
+        if not index.tree.dense_kv and not index.host and not self.enable_kv_cache_events:
+            index.discard_released_replicas(released)
 
     def is_idle_cached_block(self, block_id: int) -> bool:
         block = self.blocks[block_id]
-        return block.ref_cnt == 0 and block.block_hash is not None and block_id not in self._reuse_watchers
+        return (
+            block.ref_cnt == 0
+            and not self.dma_pins[block_id]
+            and block.block_hash is not None
+            and block_id not in self._reuse_watchers
+        )
+
+    def pin_dma(self, block_ids: Iterable[int], delta: int) -> None:
+        """Track explicit DMA transfer pins on live GPU or Host physical slots."""
+        index = self._tier_index
+        for bid in block_ids:
+            next_pin = self.dma_pins[bid] + delta
+            if next_pin < 0:
+                raise RuntimeError(f"Negative DMA pin count on block {bid}")
+            self.dma_pins[bid] = next_pin
+            if index is not None:
+                index.refresh_block(bid)
+
+    def move_block_hashes(self, src_block: KVCacheBlock, dst_block: KVCacheBlock) -> None:
+        """Atomically rebind cached hashes on Mamba CoW redirect."""
+        index = self._tier_index
+        moved_gid = self.group_id[src_block.block_id]
+        super().move_block_hashes(src_block, dst_block)
+        if moved_gid >= 0:
+            self.group_id[dst_block.block_id] = moved_gid
+        if index is not None:
+            index.on_block_moved(src_block.block_id, dst_block)
+        self.group_id[src_block.block_id] = -1
+        self.prefix_epoch += 1
 
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
         """Touch a block increases its reference count by 1, and may remove

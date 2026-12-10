@@ -45,6 +45,7 @@
 | `v3.0` | 2026-12-09 | `mori_hybrid_safe_system_design_v3_0` | 梳理 `v2.1` 引擎与 `05` AgentBench 结果，识别出过早引入公平性、Coordinator 双重查询及 BlockPool/Occupancy 分裂。 |
 | `v4.0` | 2026-12-09 | `v4.0` Pivot | 删除 `fairness.py` 与 `occupancy.py`；回归 Dense `acf04ca7` 三层继承与忠实调度；`HybridHiRadix` 升为唯一权威；优化 `schedule()` CPU 热点至 `< 1.5 ms`。 |
 | **`v4.1`** | **2026-12-09** | **Current Worktree (`local/mori-hybrid-safe`)** | **废除 `mori-prefetch-*` 合成预取，落地按 `(node, group)` 常规路径直接取回**：1) `HybridMoriHiCacheController` 返回 `(plan.target_tokens - num_computed_tokens, True)` 走 `WAITING_FOR_REMOTE_KVS` 保留原生 `external_prefix_cache_hits_total`；2) `HybridMoriKVCacheManager` 协调器钩子零拷贝复用 `plan.gpu_deps` 仅分配并搬运 `plan.missing_copies`；3) `update_connector_output` 直接发布落地块并同步释放 `dma_pins(-1)`；4) 写明 `v4.2` FlashStates 原子 Checkpoint 驱逐消融路线。 |
+| **`v5.0`** | **2026-12-10** | **`eb49937` 复盘 + 已定稿方案** | **已对齐确认：回归统一 Dense MORI (`acf04ca7`) 底座 + 最小 Hybrid 适配增量（Cell B `08` 先行）**：1) 取消 Dense 5 文件 `0-diff` 限制，统一 `engine/`（Dense 回归全绿兜底）；2) L3 采用**方案 L3-1**（纯逻辑物理槽账本 + Gemma SWA 稳态 `330` + 全局共享在途 prefill 瞬态包络 `5,120`）；3) 先跑 Stage 1 纯净基线（Option A + 最小尾态保护，Gemma 探针 + Cell B `attempt 08`），过关后再做 Stage 2 消融与 Qwen AgentX。 |
 
 ---
 
@@ -526,3 +527,268 @@ Host 预算计一份共享 Full 前缀及提示重放和轮末检查点的两份
 | | `P2 (04)` | `6,306.90` | `2,495.19` | `10.41 / 299.23 / 343.24` | `15.8%` | `66.6%` | `139,355` | `0` |
 | | `P3-Core (05)` | `6,568.14` | `2,621.85` | `10.88 / 326.11 / 416.51` | `1.5%` *(Bug)* | `79.6%` | `166,414` | `0` |
 | **`v4.1 (06)` 待验** | 探针 `06` + AgentX 三单元 | *Pending* | *Pending* | *观测忠实 MORI 基线表现* | *目标恢复/超越* | *按需 State* | *剧降* | *`0`* |
+
+---
+
+## 8. `attempt 06/07` 实测复盘、并发吞吐核查与全链路算法对照
+
+> 本节忠实记录 `06`（`5d25dcb`）与 `07`（`eb49937`）全链路结果，
+> 核对 Cell B 真实纯 Decode 并发扩展曲线，并与 Dense `acf04ca7`、Vanilla、PT 对照归因。
+
+### 8.1 全量历史与 `attempt 06/07` 实测对照表
+
+（数据引自 [`codex_attempt07_report.md`](file:///data/zx/agent-kvc/results/mori-hybrid-safe-20261207/codex_attempt07_report.md)、
+`terminal.metrics`、`events.jsonl`、`physical.tsv` 与 `engine.log`。）
+
+| 场景 / 版本 | Makespan | 总命中率 (HBM + Ext) | 本地重算 Prompt | H2D 块 | `Σdec` | `TPOT P50` | 回放 `0%-SM` | `Run / Wait` | `TTFT P50 / Max` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Cell A Vanilla** | `2,886.75 s` | — | — | — | — | — | — | — | — |
+| **Cell A PT** | `2,917.22 s` | — | — | — | — | — | — | — | — |
+| **Cell A `06`** | `2,756.56 s` | `85.69%` (`70.2% + 15.5%`) | `14.81M` | `484,264` | `24,535 s` | `40.28 ms` | `8.03%` | — | `0.55 / 51.4 s` |
+| **Cell A `07`** | `2,984.77 s` | `82.82%` (`67.8% + 15.0%`) | `17.78M` | `418,257` | `28,670 s` | `44.44 ms` | `8.35%` | `9.96 / -` | `0.50 / 51.56 s` |
+| **Cell B Vanilla** | `3,038.60 s` | `77.63%` (`11.5% + 66.1%`) | `23.15M` | `4,607,136` | `20,171 s` | `32.39 ms` | `2.46%` | `7.14 / 3.88` | `8.43 / 55.3 s` |
+| **Cell B PT** | `3,114.32 s` | `79.72%` (`25.7% + 54.0%`) | `20.99M` | `3,734,411` | `16,830 s` | `23.81 ms` | `4.55%` | `6.03 / 0.31` | `0.56 / 315.5 s` |
+| **Cell B `01`** | `3,415.4 s` | `84.18%` (`67.7% + 16.5%`) | `16.38M` | `1,142,513` | `10,260 s` | `15.64 ms` | `3.90%` | `3.39 / 0.10` | `0.37 / 1,913.9 s` |
+| **Cell B `05`** | `3,809.49 s` | `77.40%` (`1.7% + 75.7%`) | `23.39M` | `5,231,902` | `26,094 s` | `47.29 ms` | `13.04%` | `7.43 / 0.23` | `7.01 / 132.7 s` |
+| **Cell B `07`** | `5,226.46 s` | `70.36%` (`18.0% + 52.3%`) | `30.68M` | `2,018,028` | `36,215 s` | `67.36 ms` | `16.26%` | `7.46 / 2.47` | `6.15 / 545.39 s` |
+| **Qwen Vanilla** | `12,535.68 s` | — | — | — | — | — | — | — | — |
+| **Qwen PT** | `6,845.13 s` | `79.41%` (`15.7% + 63.7%`) | `32.74M` | `135,517` | `74,126 s` | — | — | — | `1.99 / 344.5 s` |
+| **Qwen `04`** | `6,306.9 s` | `82.43%` (`15.8% + 66.6%`) | `27.94M` | `139,355` | `64,582 s` | `69.62 ms` | `2.26%` | `10.96 / 0.51` | `10.41 / 343.2 s` |
+| **Qwen `05`** | `6,568.14 s` | `81.13%` (`1.5% + 79.6%`) | `30.00M` | `166,414` | `72,938 s` | `80.92 ms` | `1.90%` | `11.84 / 0.54` | `10.88 / 416.5 s` |
+| **Qwen `07`** | `8,489.65 s` | `69.36%` (`19.0% + 50.4%`) | `48.70M` | `65,914` | `92,911 s` | `100.01 ms` | `1.63%` | `11.85 / 3.98` | `10.47 / 1,043.55 s` |
+
+核心异常现象：**`07` 在 Cell B 搬运的 H2D 块数只有 PT 的 54%（`202万` vs `373万`）、`05` 的 39%（`523万`），
+但 `Σdec` 却比 PT 翻倍（`36,215 s` vs `16,830 s`）；同时总命中率在 Cell B/Qwen 分别跌去 9–12 个百分点。**
+
+### 8.2 Cell B 并发与纯 Decode 吞吐核查（重要纠偏）
+
+此前曾把全回放 `Avg generation throughput` 均值（`194.8 / 195.0 tok/s`）误读为“Gemma 3 在 `Run=6` 已达算力极限”。
+按 `engine.log` 源码语义与实测日志拆分核对后，得出准确结论：
+
+1. **指标含义纠正**：`engine.log` 打印的 `Avg generation throughput` 是 10 秒滑动窗口均值（混有 prefill 抢占、
+   空闲间隙与 D2H 停顿）。在固定输出总量（`583,594` tok）的闭环压测里，全期平均自然约等于 `总输出 / makespan`
+   （Vanilla `194.8`、PT `195.0`、`07` `114.6 tok/s`），**不能代表纯 Decode 峰值容量**。
+2. **按并发度拆分纯 Decode（`prompt_tok/s == 0`）与混合窗实测值**：
+
+| Cell B 版本 | `Run=1` 纯 Decode | `Run=2–3` 纯 Decode | `Run=6` 纯 Decode | `Run=7–9` 表现 | 峰值 10s 吞吐 |
+| --- | ---: | ---: | ---: | --- | ---: |
+| **Vanilla** | `108.0` (max `170.6`) | `Run=2: 217.4` | `322.8` (`53.8/req`) | 混合 `188–260` | **`422.6 tok/s`** |
+| **PT** | `105.4` | `Run=3: 214.7` (`71.6/req`) | 混合 `210.9` | 混合 `193–254` | **`413.0 tok/s`** |
+| **Hybrid `01`** | `103.7` | `Run=2: 237.0` (`118.5/req`) | 混合 `195.7` | — | `337.6 tok/s` |
+| **Hybrid `07`** | `97.1` | `Run=3: 240.9` | 混合 `126.3` | **纯 Decode `92.9–169.1`（跌半）** | `352.9 tok/s` |
+
+- **结论**：Gemma 3 12B 纯 Decode 随并发度升高呈明显正扩展（`1→108`、`2→217`、`6→322.8`、峰值 `422.6 tok/s`），
+  在 `Run=6–8` **并未遇到纯 Decode 算力墙**。`07` 在同样 `7–8` 并发下即使在**纯 Decode 窗口**也跌至
+  `92.9–107.2 tok/s`（`13.3–13.4 tok/s/req`），根源不是算力打满，而是 **D2H/FIFO 阻塞停顿 +
+  大批量缓存失效带来的重算 prefill 干扰**。
+- **`01` 为什么 `TPOT P50=15.64 ms`（`Σdec=10,260 s`）**：因过度保守准入将并发压到 `3.39`、`kv_avg=35.5%`，
+  代价是 `TTFT Max=1,913.9 s`。最优平衡点是在 **保持高 HBM 命中（减少重算与 H2D）+ 消除 Decode 阻塞** 前提下，
+  把稳定并发维持在甜点区（约 **5–7 并发**，避免 `01` 式饿死或 `07` 式挤爆 HBM）。
+
+### 8.3 `v4.1 (07)` 全链路 4 大根因定位（`L3 -> L2 -> L1 -> L0`）
+
+1. **L3 同 tick `admission_room` 零记账漏水 + L3/L2 双门互殴**
+   - `_admit_parked()`（[`strategy.py`](file:///data/zx/agent-kvc/.worktrees/mori-hybrid-safe/agentinfer/scheduling/mori/strategy.py#L365-L368)）
+     循环放行多个 parked Program：`_resume()` 先将其移入 `state.active` 并置状态为 `REASONING`，
+     但请求要等 `tick()` 结束调用 `_flush_and_publish()` 才进入 `scheduler.requests`
+     （[`controller.py`](file:///data/zx/agent-kvc/.worktrees/mori-hybrid-safe/agentinfer/agentcache/mori/runtime/controller.py#L423-L436)）。
+   - 同循环下一个候选调用 `admission_room()`（[`program_cache.py`](file:///data/zx/agent-kvc/.worktrees/mori-hybrid-safe/agentinfer/agentcache/mori/runtime/program_cache.py#L168-L179)）
+     时，已放行兄弟既不在 `by_program` 里，又因状态已变成 `REASONING` 导致 `idle = (status is ACTING)` 为 `False`，
+     于是**记账为 `0` 块**！稳态时瞬间将 `6–10` 个请求同时倾倒进 vLLM `self.waiting`。
+   - 倾倒后 L2 `_waiting_fits_lifetime`（[`hybrid_scheduler.py`](file:///data/zx/agent-kvc/.worktrees/mori-hybrid-safe/agentinfer/agentcache/mori/engine/hybrid_scheduler.py#L195-L238)）
+     又按全生命周期拦住队头（Cell B 出现 17 个、Qwen 出现 56 个 `prompt=0 & wait>0` 空等窗，Qwen 尾延迟 `1,043.55 s`），
+     L3 下拍见 `hbm_room < 0` 触发 `_repair_hbm` 恐慌驱逐 `ACTING` HBM 缓存，打崩 HBM 命中率（`18.03%`）。
+2. **L2/L0 Decode 关键路径被阻塞式 D2H + `RUNNING break` + 单线程 FIFO 队列锁死**
+   - `v4.1` 偏离 Dense MORI 的同步内联写回与自定义 `ScheduleBatch`（见 `../agentinfer/agentcache/mori/engine/`
+     [`connector.py`](../agentinfer/agentcache/mori/engine/connector.py#L381-L422)、
+     [`kv/offload.py`](../agentinfer/agentcache/mori/engine/kv/offload.py#L141-L155) 与
+     [`schedule_batch.py`](../agentinfer/agentcache/mori/engine/schedule_batch.py#L43-L90)）。
+   - Zone 0 耗尽后，Decode 跨块进 `stage_evictions(batch_floor=64/16)`
+     （[`hybrid_kv/hiradix.py`](../agentinfer/agentcache/mori/engine/hybrid_kv/hiradix.py#L648-L684)）挂起异步 D2H，
+     `has_pending_block_frees() == True`
+     （[`hybrid_connector.py`](../agentinfer/agentcache/mori/engine/hybrid_connector.py#L60-L62)）触发 vLLM 原生
+     `Scheduler.schedule()`（`scheduler.py#L757-L761`）直接 `break` 冻结所有 `RUNNING` 请求。
+   - 但 `break` 后仍继续走 `WAITING` 循环（`scheduler.py#L873`）塞入高达 `3,069–4,377` 块 D2H 与 `11–22 GB` H2D；
+     `DmaCopyBackend`（`copy_backend.py#L63-L130`）**只有一个工作线程与一条 FIFO `SimpleQueue`**，
+     导致几十 MB 的 Decode 淘汰 D2H 排在几十 GB H2D 后死等，Cell B 出现 `346/2,526` 次在途 `0%-SM`
+     （最长连停 20 秒），Qwen `0.3–0.5s` Decode 延迟尖刺暴涨 5 倍。
+3. **L1 主动 D2H 熄火 + `max_priority`/`unbacked_overflow` 裸删稀疏尾块 + `force_cold=True` 毁链**
+   - 新增 `_queue_idle_checkpoint_stores`
+     （[`hybrid_kv/offload.py`](../agentinfer/agentcache/mori/engine/hybrid_kv/offload.py#L119-L191)）同时受限于
+     “无在途 H2D、无在途 D2H、`free_reclaimable > pool//32`”，且误用 `host.free_reclaimable()`，几乎永久停摆。
+   - [`hybrid_kv/hiradix.py`](../agentinfer/agentcache/mori/engine/hybrid_kv/hiradix.py#L726-L765) 加了 Host
+     `max_priority` 拦截与 `unbacked_overflow` 直接裸删稀疏块，只要丢掉 **1 块** SWA/Mamba 尾块即通过
+     `on_block_removed`（`#L1010-L1011`）注销整条 Checkpoint，导致 Qwen `364` 请求、Cell B `157` 请求
+     从满命中变 **`0` 命中**（`partial=0`）。
+   - 普通 `PAUSE(INACTIVE)` 在
+     [`controller.py`](../agentinfer/agentcache/mori/runtime/controller.py#L396) 设 `force_cold=True` 提前拆除
+     Checkpoint。
+4. **`05` 在 Cell B 跑输 PT/Vanilla 的历史共因**：
+   `05` 未把稀疏尾块纳入软保护，HBM 命中仅 `1.66%`，被迫回搬 `523万` 块、`Σdec=26.1k s`。
+
+### 8.4 五方核心算法对照表
+
+| 维度 | **Vanilla (vLLM 0.31)** | **PT (`progress_ttl`)** | **Dense MORI (`acf04ca`)** | **Hybrid `v4.1 (07)`** | **调研前沿 (FlashStates / HiState / SGLang URC)** |
+| --- | --- | --- | --- | --- | --- |
+| **L3 准入记账** | 无 | Program TTL | 纯逻辑账本 (`tokens + buf - shared`)，不探底层池 | 误改为实时探 `block_pool`，现同 tick 0 记账漏水 | 按异构真实显存需求记账（Full 线性 + 有界 State） |
+| **L2 调度与防抢占** | 原生 `Scheduler` | 同 Vanilla | 独立 `ScheduleBatch`：无 `_waiting_fits_lifetime`、写回时 `existing_block_only + continue` | 走原生 `Scheduler` + `_waiting_fits_lifetime`，缺块直接 `break` 冻死 Decode | Decode 与搬运解耦，严防大 H2D/D2H 拖垮 Decode |
+| **D2H 时机与通道** | Eager 异步进单线程队列 | 同 Vanilla | **纯淘汰触发**，走 **`writeback_inline`** 直连 `store_stream` 绕过单线程 FIFO | 关 Eager、新增停摆的空闲预备份；淘汰走单线程 FIFO 卡死 Decode | 小代价状态可按需分级落盘，Full 按淘汰写回 |
+| **GPU / Host 驱逐** | 全局简单 LRU | 同 Vanilla | GPU 分级优先，**Host 无 `max_priority` 拦截**直接按 LRU 接盘；普通 `INACTIVE` 不设 `force_cold` | Host `max_priority` 拦截 + `unbacked_overflow` 裸删稀疏块 + `force_cold=True` | **FlashStates / `#50700`**：Full+State 协同淘汰 + 保留分叉与 Last-2 叶子，防全段归零 |
+
+---
+
+## 9. `v5.0`（已确认执行）：回归统一 Dense MORI 底座的 Hybrid 最小适配增量方案
+
+> 经 Opus 与 Codex 双路源码联合审计并获用户确认（2026-12-10）：
+>
+> 1) **取消 Dense 5 文件 `0-diff` 限制**，参考 SGLang 在单一 MORI `engine/` 底座上用 `dense_kv` 分支统一实现
+> （由全量 Dense CPU 测试确保零退化）；
+> 2) **L3 采用方案 L3-1**（纯逻辑物理槽账本 + Gemma SWA 每请求稳态 `330` + 全局共享瞬态包络 `5,120`）；
+> 3) **先跑 Stage 1（`v5.0` 纯净统一基线：Gemma 探针 + Cell B `attempt 08`）**，过关后再跑 Stage 2 消融与 Qwen AgentX。
+
+### 9.1 架构原则：消除隔离双栈，统一回归单一 MORI 底座
+
+- **整体退场清理**：
+  - 引擎侧隔离叉：
+    [`hybrid_scheduler.py`](../agentinfer/agentcache/mori/engine/hybrid_scheduler.py)、
+    [`hybrid_connector.py`](../agentinfer/agentcache/mori/engine/hybrid_connector.py)、
+    [`hybrid.py`](../agentinfer/agentcache/mori/engine/hybrid.py) 与 `engine/hybrid_kv/*`（含 `budget.py`）；
+  - 控制面与桥接特殊分支：
+    [`HybridHiRadixProgramCache`](../agentinfer/agentcache/mori/runtime/program_cache.py#L76-L217)
+    的 `admission_room`/`admission_need`/`admission_rank`、
+    [`MoriLedger`](../agentinfer/scheduling/mori/ledger.py#L30-L40)
+    的 `physical_room`/`physical_need`、
+    [`_MoriHybridProgramAdmissionMixin`](../agentinfer/agentcache/mori/runtime/bridge.py#L73-L106)
+    以及 `controller.py` 中逐 step 回调。
+- **保留核心逻辑并上移/统一至 Dense 主干**：
+  - `MoriScheduler` / `ScheduleBatch` / `MoriCPUOffloadConnector` / `install_mori_inline_eviction_writeback` /
+    `HiRadix` / `MoriHiCacheController` / `MoriKVCacheManager` / `MoriBlockPool` / `MoriLedger`；
+  - 将有效的多组拓扑工具（`MoriHybridKVLayout`、per-group `device_groups`/`host_groups`、`(node, group)` 精准还原与
+    `active_checkpoints`、`write_fence`、`alloc_gen`、`dma_pins` 等）以 `dense_kv` (`kv_layout is None`) 守卫方式整合进统一模块。
+
+### 9.2 分层“适配增量”详单（基于 Dense MORI `acf04ca7`）
+
+#### 1) L0 传输与内联写回（[`connector.py`](../agentinfer/agentcache/mori/engine/connector.py)、[`vllm_compat.py`](../agentinfer/agentcache/mori/engine/vllm_compat.py)）
+
+**底层安全与带宽审计（vLLM 0.31.0 源码验证通过）**：
+
+- `get_kv_cache_config_from_groups`（`kv_cache_utils.py:1775-1820`）下所有组共享统一物理池且从 `byte_offset=0` 对齐切分；
+  `SimpleCPUOffloadWorker.register_kv_caches()`（`worker.py:110-162`）通过 `(region.device, region.data_ptr())` 对重复指针去重。
+- 实测日志文件已直接印证：**Gemma 3 12B**（48 层 = 1 Full×8 + 5 SWA×8）仅注册 **8 个张量 × 128 KiB = `1 MiB/块`**；
+  **Qwen3.8-27B**（64 层 = 1 Full×16 + 3 Mamba×16）仅注册 **16 个张量 × ~3.06 MiB = `49 MiB/块`**（仅 64 KiB 对齐填充约 `0.13%`）。
+  **不存在 6× 或 4× 拷贝放大！** 且同一物理槽任意时刻仅归属单个 `kv_cache_group_id`，配合 `touch()` + `dma_pins`，
+  原生 `_store_params` 可直接安全用于 `writeback_inline`。
+- 此外，每张量块字节均远超 Triton `MIN_N/28 KiB` 阈值（Gemma `128 KiB`、Qwen `3.06 MiB`），
+  Hybrid 下保持 `_triton_writeback = False` 走 `cuMemcpyBatchAsync` 即可。
+
+**Exact L0 Delta（4 项精确修改）**：
+
+1. **`mori_batch_loads` 按布局动态开关（`connector.py#L99-L140`）**：
+   仅当 `kv_cache_config` 为单组无界 FullAttention 时允许开启 `mori_batch_loads`；
+   Hybrid 固定置实例字段 `self.mori_batch_loads = False`
+   （`_layer_load_params` 已被 `L168` 校验 `set(kv_caches) != set(worker.gpu_kv_caches)` 自动关闭）。
+2. **修复 `MoriCPUOffloadConnector.start_load_kv` 严重隐患（`connector.py#L290-L342`）**：
+   Dense 默认 `start_load_kv` 会在同步加载后在计算流上调 `compute.wait_event(done)`；
+   当 Hybrid 使用 `mori_batch_loads=False`（走 `WAITING_FOR_REMOTE_KVS` 异步 H2D）时，
+   必须在入口加 `if not self.mori_batch_loads: return SimpleCPUOffloadConnector.start_load_kv(...)`，
+   否则会强行把异步 H2D 串行死锁在计算流上。`wait_for_save()` 同理在非内联路径退回基类异步流程。
+3. **布局不变量断言与 `vllm_compat.py` 接入**：
+   - 在 `register_kv_caches()` 校验所有注册张量每块字节数之和严格等于 `bytes_per_block`；
+   - 替换 `vllm_compat.py#L114-L130, L374` 的 `_require_dense_kv_layout` 为统一 `_validate_kv_layout(...)`；
+   - 放开 `install_mori_inline_eviction_writeback()`（`vllm_compat.py#L183-L213`），
+     置 `worker_connector.early_layerwise_loads = bool(connector.mori_batch_loads)`，
+     使 Hybrid `UniProcExecutor` + V2 runner 直接启用 `writeback_inline` / `writeback_retired`。
+4. **Pending 队列状态检查统一（`connector.py#L207-L216`）**：
+   统一代理给 `controller.has_pending_evictions()` / `has_pending_push_work()`（含在途 H2D drain 与残留 D2H 槽位）。
+
+#### 2) L2 统一调度器（[`scheduler.py`](../agentinfer/agentcache/mori/engine/scheduler.py)、[`schedule_batch.py`](../agentinfer/agentcache/mori/engine/schedule_batch.py)、[`kv_cache_manager.py`](../agentinfer/agentcache/mori/engine/kv/kv_cache_manager.py)）
+
+直接复用 `MoriScheduler`（Prefill/Decode 分批、LPM 重排、写回期 `existing_block_only=True` + `continue` 防冻结）
+与 `ScheduleBatch.finish()`（原生已支持多组 `block_ids`、`take_boundary_state_offloads()`、`take_kv_cache_block_copies()` 等）。
+
+**Exact L2 Delta（5 项精确修改）**：
+
+1. **修正 `dense_kv` 判定 Bug（`scheduler.py#L77-L78, L128`）**：
+   Dense 原句 `not (prefix_replay_tokens or need_mamba_block_aligned_split)` 会将 Gemma 3
+   （其 `SlidingWindowSpec.prefix_replay_tokens == 0`）误判为 Dense！
+   统一改为 `self.kv_layout = _validate_kv_layout(...)` 且 **`self.dense_kv = (self.kv_layout is None)`**；
+   对 `not self.dense_kv` 解禁多组校验与 `step_budget % block_size != 0`（如 Qwen3.8 的 `8192 % 784 != 0`）。
+2. **补回被 `dense_kv` 短路的写回准备与 Decode 驱逐保护（`scheduler.py#L426, L476`）**：
+   - 移除此前跳过的两处短路。当 `not self.dense_kv` 时，`_order_waiting` 按可执行 HBM 前缀排序；
+   - `_prefer_prefill`、`_can_plan_host_restore`、`_prepare_prefill` 与 `_prepare_decode` 直接按**物理槽位**维度核算
+     （Full + SWA/Mamba 每步增量与保留量，兼容 `scheduled=0` 的 `WAITING_FOR_REMOTE_KVS` 异步 H2D）；
+   - `dense_kv=True` 路径保持原 token 算术零变化。
+3. **泛化 `ScheduleBatch.running(existing_block_only=True)`（`schedule_batch.py#L70-L75`）**：
+   不仅判断 `computed % block_size`，对 Hybrid 需以无副作用方式确认所有层组（含 Mamba/SWA CoW）净新分配槽位为 `0`，
+   确保 `writeback_inline` 极罕见跨步时绝不误伤或触发 Mamba 检查点副作用。
+4. **`ScheduleBatch._admit` 补齐 Hybrid 原生语义（`schedule_batch.py#L113-L201`）**：
+   - 在 `not owner.dense_kv` 分支补入（参照 vLLM `scheduler.py:944-1148, 1277-1288`）：对齐后的 `local` 传给
+     `get_num_new_matched_tokens`；
+   - 支持 Mamba 分块对齐裁剪（`_mamba_block_aligned_split`）与 SWA bounded replay 回退（`_mark_prefix_replay`）；
+   - 异步 H2D 记录 `_skip_zero_block_ids` 避开清零，并在 `ScheduleBatch.running` 中对续算块同样做 Mamba 对齐裁剪。
+5. **统一 `KVCacheManager` 发布/恢复钩子（`kv/kv_cache_manager.py`）**：
+   - 保留 Dense 专属快路径（`_has_private_decode_slot`、`release_replaced_hiradix_blocks`、`stash_hiradix_chunk`）
+     在 `dense_kv=True` 下零开销运行；
+   - 对 `not self.dense_kv` 合入 per-group `confirm_hiradix`（prompt-replay 与轮末检查点印章）、`_active_restore`
+     零拷贝复用已有 GPU 依赖与缺失块分配、`get_computed_blocks_for_connector` 统一真值。
+
+#### 3) L3 纯逻辑物理槽账本（[`ledger.py`](../agentinfer/scheduling/mori/ledger.py)、[`strategy.py`](../agentinfer/scheduling/mori/strategy.py)、[`program_cache.py`](../agentinfer/agentcache/mori/runtime/program_cache.py)、[`controller.py`](../agentinfer/agentcache/mori/runtime/controller.py)）
+
+- **回归纯逻辑账本**：
+  - 删除 `admission_room` 实时探池、`physical_room` / `physical_need`、`HybridKVAdmissionBudget` 与 L2
+    `_waiting_fits_lifetime` 双重门禁；
+  - 修复 active Program 重入无条件放行漏洞（需按新轮次 `prompt + max_tokens` 记账，并在 `observe_backend()` 对 Hybrid
+    返回物理可用槽 `(gpu_blocks - 1, cpu_blocks - 1)`）；
+  - 修复 [`ledger.py#L131-L134`](../agentinfer/scheduling/mori/ledger.py#L131-L134) 将 `shared_tokens` 硬编码归零的
+    Bug，仅对 `kv_layout.shared_prefix_blocks` 计入已验证共享 Full 块抵扣（永不抵扣稀疏块）。
+- **两档 SWA 记账口径供最终拍板**：
+  - 公共基础：`P = ceil((t + 1) / B)`（Gemma `B=16, F=1`；Qwen `B=784, F=1`），
+    `buffer_blocks = max(1, ceil(100 / B))`（Gemma `7`，Qwen `1`），Mamba `active_g = 3`（Qwen 异步共 `9` 槽）。
+  - **方案 L3-1（推荐，Codex 全局共享瞬态 SWA 包络）**：
+    每个请求扣 SWA 稳态 `5 × 66 = 330`（Mamba `9`），再按在途未完成 prefill 全局共享一份上限 `5,120` 槽瞬态预留
+    （需在 chunk/pause 返回槽位前 prompt-trim 释放旧滑窗）。
+  - **方案 L3-2（Opus 单请求保守 SWA 包络）**：
+    `REASONING` 期每个请求直接计 SWA 峰值 `5 × 1,089 = 5,445`，转入 `ACTING` 后坍缩为 `5 × 65 = 325`。
+
+| 容量验证场景 | 可用槽 (GPU / CPU) | **方案 L3-1 (全局 SWA 包络)** | **方案 L3-2 (单请求峰值 SWA)** | 预期并发与热态表现 |
+| --- | ---: | --- | --- | --- |
+| **Gemma Cell B (`80K`)** | `49,151 / 106,092` | 单轮 `5,331`；`7×80K + 5,120 = 42,437`（余 `6,714`）；P75(`94K`) 容 `7`、P95(`109K`) 容 `6`、Max(`118K`) 容 `5` | 单轮 `10,453`（稳态 `5,333`）；无共享 `4.2–5.7`，计入公共前缀共享后约 **`5–7` 并发** | 稳住 `~5–7` 并发且 HBM 留出大片热缓存；DRAM 约容 `16–30` 暖会话 |
+| **Qwen3.8 (`80K`)** | `1,483 / 2,164` | 与 L3-2 一致：单轮 `113`；`80K` 理论 `13`，实载 P50–P90(`71–111K`) 容 **`10–13` 并发**（余大量热态空间）；`131K` 容 `8` | 同左（Qwen 无 SWA 组，全靠 `3×3=9` Mamba 槽） | 比 `07`（18 并发挤爆 HBM）健康，DRAM 容 `16–31` 暖会话 |
+
+#### 4) L1 统一 `HiRadix` 缓存与驱逐（[`hiradix.py`](../agentinfer/agentcache/mori/engine/kv/hiradix.py)、[`offload.py`](../agentinfer/agentcache/mori/engine/kv/offload.py)、[`block_pool.py`](../agentinfer/agentcache/mori/engine/kv/block_pool.py)）
+
+- **参考 SGLang URC 统一树结构**：
+  - `RadixNode` 统一为 `device_groups`/`host_groups` + `device_mask`/`host_mask` +
+    `device_full_children`/`host_full_children`；
+  - `_TierIndex` 统一纳管 `unused` + `reclaimable_sparse` + `protected_sparse` + `full_leaves` + `full_duplicates`
+    （Dense `sparse=()` 时对应集合全空、零额外开销）。
+- **必须删除的 3 项 `v4.1` 退化机制**：
+  1. **删除 `_queue_idle_checkpoint_stores`**（回到纯粹、低开销的按需淘汰写回）；
+  2. **删除 Host `max_priority` 拦截与 `unbacked_overflow` 裸删稀疏块**
+     （恢复 Dense 规则：GPU 淘汰有效页时，Host 无条件按自身最低优先级 `INACTIVE < IDLE < BUSY < SHARED` + LRU 腾换接收）；
+  3. **取消普通 `PAUSE(INACTIVE)` 的 `force_cold=True`**
+     （[`controller.py#L396`](../agentinfer/agentcache/mori/runtime/controller.py#L396) 统一为 `False`，
+     只降优先级，不主动销毁可用 Checkpoint）。
+- **混合注意力核心保留项（注意 Gemma 3 同样依赖稀疏尾块）**：
+  - 经 vLLM 源码确认 Gemma 3 `SlidingWindowSpec.prefix_replay_tokens == 0`（bounded replay 仅适用于 DSV4.1 MLA），
+  - 故 Gemma 3（`320` 块 SWA）与 Qwen3.8（`3` 块 Mamba）都必须在 `protected_sparse` 保护可执行尾块不被 Zone 0 吞噬；
+  - 同时把已失效 Full 叶子与 `reclaimable_sparse` 排在 `protected_sparse` 之前回收。
+
+### 9.3 Cell B 优先分阶段验证与消融路线
+
+经 Opus 与 Codex 一致建议，**先跑通“洁净回归 Dense 基线”以锁定因果归因，随后紧接着在同一 Cell B 环境下做多点稀疏与原子段消融**：
+
+1. **Stage 1（`v5.0` 纯净基线 — 仅跑 Cell B）**：
+   - D2H 走 **Option A（纯淘汰触发 `writeback_inline` / `writeback_retired`）** + 最小 `active_checkpoints` 尾态/prompt-replay 保护；
+   - 门禁：Dense 全量回归零退化；Cell B **0 崩溃、0 抢占、HBM ≥ 40%、回放 `0%-SM` < 10%**，
+     Makespan 明确跑赢 Vanilla (`3,038.6 s`) 与 PT (`3,114.3 s`)。
+2. **Stage 2（`v5.0-ablation-1` — Cell B 多点稀疏 + 小粒度协同淘汰消融）**：
+   - 在树与 `active_checkpoints` 保留 **分叉/公共前缀点 + 每分支最近 2 轮（Last-2）稀疏 Checkpoint**，
+     将单次原子损失粒度从 80K 缩小到单轮（Cell B 实测相邻轮增量中位仅 `598` tok ≈ `38` Full 块、
+     P95 `6,052` tok ≈ `379` 块；多留 1 个 Host 检查点仅多占 `320` 槽，80K 暖池拟合从 `18` 仅降为 `17`），
+     并配合 Full+State 尾部协同淘汰避免留存无效僵尸 Full 块。
+3. **Stage 3（`v5.0-ablation-2` — 按需对比 Option B）**：
+   - 若 Stage 2 显示纯淘汰内联写回稀疏块仍有可观同步 stall 或断链损失，再测试 **Option B**
+     （轮末/分叉点异步轻量预写回缺失稀疏尾块，Gemma 最坏 `320 MiB`、Qwen `147 MiB`，
+     同时保持 `has_pending_block_frees()` 免疫防停顿）。
+4. **Stage 4（全量扩测）**：Cell B 达标并定型后，扩展运行 **Qwen3.8 AgentX** 与 Cell A 回归验证。

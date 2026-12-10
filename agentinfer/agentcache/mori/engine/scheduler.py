@@ -25,6 +25,7 @@ from agentinfer.agentcache.mori.engine.kv.kv_cache_manager import MoriKVCacheMan
 from agentinfer.agentcache.mori.engine.kv.programs import request_program
 from agentinfer.agentcache.mori.engine.schedule_batch import ScheduleBatch
 from agentinfer.agentcache.mori.engine.vllm_compat import (
+    _validate_kv_layout,
     install_mori_inline_eviction_writeback,
     install_mori_request_preprocessing,
     mori_gpu_constructors,
@@ -52,6 +53,8 @@ class PrefillBatch:
     waiting_order: list[Request] = field(default_factory=list)
     protected: set[int] = field(default_factory=set)
     planned_host: set[int] = field(default_factory=set)
+    async_restores: set[str] = field(default_factory=set)
+    new_physical_blocks: int = 0
     needs_host_load: bool = False
     full: bool = False
 
@@ -64,6 +67,8 @@ class MoriScheduler(Scheduler):
     """Choose MORI batches from native vLLM queues using the manager's HiRadix."""
 
     max_prefill_tokens = _MAX_PREFILL_TOKENS
+    kv_layout = None
+    dense_kv = True
     _full_prefill_running: set[Request] | None = None
     _overlap = True
     _previous_step_had_forward = False
@@ -74,8 +79,10 @@ class MoriScheduler(Scheduler):
         async_enabled = isinstance(self, AsyncScheduler)
         if vllm_config.scheduler_config.async_scheduling is not async_enabled:
             raise ValueError("The MORI scheduler class must match vLLM's async scheduling mode")
-        if vllm_config.parallel_config.data_parallel_size != 1 or len(kv_cache_config.kv_cache_groups) != 1:
-            raise ValueError("MORI requires a single data-parallel rank and a single dense KV group")
+        if vllm_config.parallel_config.data_parallel_size != 1:
+            raise ValueError("MORI requires a single data-parallel rank")
+        self.kv_layout = _validate_kv_layout(vllm_config, kv_cache_config)
+        self.dense_kv = self.kv_layout is None
 
         with mori_gpu_constructors(vllm_config, kv_cache_config):
             super().__init__(vllm_config, kv_cache_config, *args, **kwargs)
@@ -108,7 +115,7 @@ class MoriScheduler(Scheduler):
     def _initialize_hiradix(self) -> None:
         step_budget = self._prefill_step_budget()
         if self.scheduler_config.enable_chunked_prefill:
-            if step_budget <= 0 or step_budget % self.block_size:
+            if step_budget <= 0 or self.dense_kv and step_budget % self.block_size:
                 raise ValueError(
                     f"MORI chunked prefill requires a positive step budget divisible by block_size "
                     f"(step budget={step_budget}, block_size={self.block_size})"
@@ -124,8 +131,6 @@ class MoriScheduler(Scheduler):
         self.max_prefill_tokens = settings.get("mori_max_prefill_tokens", _MAX_PREFILL_TOKENS)
         if type(self.max_prefill_tokens) is not int or self.max_prefill_tokens <= 0:
             raise ValueError("mori_max_prefill_tokens must be a positive integer")
-        # The batch-level boundary arithmetic is for a single dense KV group.
-        self.dense_kv = not (self.prefix_replay_tokens or self.need_mamba_block_aligned_split)
         if not isinstance(self.waiting, FCFSRequestQueue) or self.hash_block_size != self.block_size:
             raise ValueError("MORI HiRadix requires FCFS queues and one hash per allocation page")
         if self.vllm_config.speculative_config is not None:
@@ -170,10 +175,14 @@ class MoriScheduler(Scheduler):
         cold_page = _COLD_PREFIX_TOKENS // page_size - 1
         ranked = []
         for request in requests:
-            device_tokens = 0
+            device_tokens = mixed_tokens = 0
             if not request.skip_reading_prefix_cache:
                 depth = request.num_tokens // page_size
-                device_tokens = tree.touch_prefix(request.block_hashes, depth, for_lpm=True) * page_size
+                if self.kv_layout is None:
+                    device_tokens = tree.touch_prefix(request.block_hashes, depth, for_lpm=True) * page_size
+                else:
+                    cut = self.kv_cache_manager.lookup_cached(request)
+                    device_tokens, mixed_tokens = cut.hbm_tokens, cut.mixed_tokens
             duplicate = False
             if device_tokens <= _COLD_PREFIX_TOKENS <= request.num_tokens and not request.skip_reading_prefix_cache:
                 if _COLD_PREFIX_TOKENS % page_size == 0 and cold_page < len(request.block_hashes):
@@ -187,9 +196,9 @@ class MoriScheduler(Scheduler):
                     )
                 duplicate = key in cold
                 cold.add(key)
-            ranked.append((duplicate, 0 if duplicate else -device_tokens, request))
-        ranked.sort(key=lambda row: row[:2])
-        return [request for _, _, request in ranked]
+            ranked.append((duplicate, 0 if duplicate else -device_tokens, 0 if duplicate else -mixed_tokens, request))
+        ranked.sort(key=lambda row: row[:3])
+        return [request for *_, request in ranked]
 
     def _safe_reservation(self):
         admission = getattr(self, "program_admission", None)
@@ -209,6 +218,8 @@ class MoriScheduler(Scheduler):
         return min(self.max_num_scheduled_tokens, self.scheduler_config.max_num_batched_tokens)
 
     def _prefer_prefill(self, chunked, decode, waiting, holding, ranked=None):
+        if self.kv_layout is not None:
+            return self._prefer_group_prefill(chunked, decode, waiting, holding, ranked)
         tree = self.tree_cache
         page = tree.page_size
         batch = PrefillBatch()
@@ -333,7 +344,7 @@ class MoriScheduler(Scheduler):
                     continue
                 if not chunking and round_up(remaining, page) >= min(input_budget, budget):
                     continue
-            if host_hit and not self._can_plan_host_restore(batch, device, host, new_pins):
+            if host_hit and not self._can_plan_dense_host_restore(batch, device, host, new_pins):
                 host_hit = 0
             extend = remaining - host_hit
             padded = round_up(extend, page)
@@ -388,7 +399,108 @@ class MoriScheduler(Scheduler):
                 break
         return batch
 
-    def _can_plan_host_restore(self, batch, device, host, new_pins) -> bool:
+    def _prefer_group_prefill(self, chunked, decode, waiting, holding, ranked) -> PrefillBatch:
+        manager = self.kv_cache_manager
+        tree = self.tree_cache
+        layout = self.kv_layout
+        assert layout is not None
+        batch = PrefillBatch()
+        budget = min(self._prefill_step_budget(), self.max_prefill_tokens)
+        eligible = self._decode_requests(decode)
+        reserve = sum(manager.resident_block_demand(request, 1) for request in eligible)
+        free = manager.block_pool.get_num_free_blocks()
+        room = max(0, free - reserve)
+        chunking = self.scheduler_config.enable_chunked_prefill
+
+        for request in chunked:
+            target = min(request.num_tokens - request.num_computed_tokens, budget)
+            if self.need_mamba_block_aligned_split and target > 0:
+                target = self._mamba_block_aligned_split(request, target)
+            if target <= 0:
+                continue
+            pages = manager.resident_block_demand(request, target, self.num_lookahead_tokens)
+            if pages > room:
+                batch.full = True
+                break
+            batch.add_extend(request, target)
+            batch.new_physical_blocks += pages
+            room -= pages
+            budget -= target
+
+        if ranked is None:
+            ranked = self._order_waiting([request for request in waiting if self._ready(request)])
+        slots = self.max_num_active_reqs - len(self.running) - self.num_waiting_for_streaming_input
+        for request in (*holding, *ranked):
+            if slots <= 0:
+                break
+            if not self._ready(request) or request.num_stale_output_tokens and not request.drop_stale_output:
+                continue
+            restore = None
+            hbm = 0
+            local = request.num_computed_tokens
+            if not local and not request.skip_reading_prefix_cache:
+                summary = manager.lookup_cached(request)
+                hbm = summary.hbm_tokens
+                if summary.mixed_tokens > hbm:
+                    restore = tree.lookup_executable(request, include_blocks=False).restore_plan
+            if restore is not None and self._can_plan_host_restore(batch, restore, room):
+                hits = restore.gpu_deps
+                charge = len(restore.missing_copies) + sum(block.ref_cnt == 0 for block in hits)
+                compute = 0
+            else:
+                restore = None
+                if budget <= 0:
+                    continue
+                if local:
+                    hits = ()
+                    compute = min(request.num_tokens - local, budget)
+                    if self.need_mamba_block_aligned_split and compute > 0:
+                        compute = self._mamba_block_aligned_split(request, compute)
+                    charge = manager.resident_block_demand(request, compute, self.num_lookahead_tokens)
+                else:
+                    hits_by_group = tree.lookup_executable(request, build_restore=False).hbm_blocks if hbm else ()
+                    hits = tuple(block for row in hits_by_group for block in row if not block.is_null)
+                    replay = min(self.prefix_replay_tokens, hbm)
+                    remaining = request.num_tokens - hbm + replay
+                    if not chunking and remaining > budget:
+                        continue
+                    compute = min(remaining, budget)
+                    if self.need_mamba_block_aligned_split and compute > 0:
+                        compute = self._mamba_block_aligned_split(request, compute, hbm)
+                    charge = manager.group_prefill_demand(request, hbm, max(0, compute - replay), hits_by_group)
+                if compute <= 0:
+                    continue
+            pins = {block.block_id for block in hits if not block.ref_cnt}
+            new_pages = max(0, charge - len(pins))
+            extra_room = new_pages + len(pins - batch.protected)
+            if extra_room > room:
+                batch.full = bool(self.running)
+                continue
+            if restore is not None:
+                batch.async_restores.add(request.request_id)
+                batch.needs_host_load = True
+                batch.planned_host.update(src.block_id for _, _, _, src in restore.missing_copies)
+            batch.add_extend(request, compute)
+            batch.new_physical_blocks += new_pages
+            batch.protected.update(pins)
+            (batch.holding if request in holding else batch.waiting).append(request)
+            slots -= 1
+            room -= extra_room
+            budget -= compute
+        return batch
+
+    def _can_plan_host_restore(self, batch, restore, room: int) -> bool:
+        tree = self.tree_cache
+        return (
+            bool(restore.missing_copies)
+            and len(restore.missing_copies)
+            + sum(not block.ref_cnt and block.block_id not in batch.protected for block in restore.gpu_deps)
+            <= room
+            and not any(tree.has_loading_pair(node, group) for group, _, node, _ in restore.missing_copies)
+            and batch.planned_host.isdisjoint(src.block_id for _, _, _, src in restore.missing_copies)
+        )
+
+    def _can_plan_dense_host_restore(self, batch, device, host, new_pins) -> bool:
         tree = self.tree_cache
         if not tree.has_inline_writeback() or not tree.share_batch_loads:
             return tree.can_load(device, host)
@@ -423,9 +535,18 @@ class MoriScheduler(Scheduler):
         return not tree.evictions_pending()
 
     def _prepare_prefill(self, chunked, batch: PrefillBatch) -> bool:
-        if not self.dense_kv:
-            return True
         tree = self.tree_cache
+        if self.kv_layout is not None:
+            protected = frozenset(batch.protected)
+            tier = tree.device
+            # Pins consume free-queue entries but only reclaimable pins
+            # compete with new allocations for unused or recyclable pages.
+            reclaimable_pins = sum(bid in tier.unused or bid in tier.reclaimable_sparse for bid in protected)
+            pages = batch.new_physical_blocks + reclaimable_pins
+            if pages > tier.free_reclaimable():
+                tree.stage_evictions(pages, protected, protected_host=frozenset(batch.planned_host))
+            # The per-request native allocation hook checks exact demand.
+            return not tree.evictions_pending()
         pages = cdiv(batch.tokens, tree.page_size)
         if tree.page_size > 1:
             pages += len(chunked) + len(batch.waiting) + len(batch.holding)
@@ -473,8 +594,8 @@ class MoriScheduler(Scheduler):
 
     def _prepare_decode(self, decode: list[Request]) -> list[Request]:
         """Reserve decode pages and return the requests that can safely advance."""
-        if not self.dense_kv:
-            return decode
+        if self.kv_layout is not None:
+            return self._prepare_group_decode(decode)
         tree = self.tree_cache
         tier = tree.device
         # A dense non-speculative decode needs at most one new page per
@@ -528,6 +649,37 @@ class MoriScheduler(Scheduler):
                 return []
         return decode if self._reserve_device_pages(len(eligible)) else []
 
+    def _prepare_group_decode(self, decode: list[Request]) -> list[Request]:
+        tree = self.tree_cache
+        manager = self.kv_cache_manager
+        eligible = self._decode_requests(decode)
+        demand = {request: manager.resident_block_demand(request, 1) for request in eligible}
+        while (needed := sum(demand.values())) > tree.device.free_reclaimable():
+            staged = tree.stage_evictions(needed)
+            if staged == ():
+                break
+            zero_slot = [request for request in eligible if demand[request] == 0]
+            if tree.evictions_pending():
+                return zero_slot
+            # Free a private running allocation only after the native write fence.
+            if not decode:
+                return zero_slot
+            victim = min(decode, key=lambda request: (request.num_output_tokens, -request.num_prompt_tokens))
+            if self.deferred_frees or not self._request_blocks_can_be_freed(victim):
+                return zero_slot
+            if len(decode) == 1:
+                self.failed_decodes.add(victim.request_id)
+                return []
+            decode.remove(victim)
+            self.running.remove(victim)
+            self._preempt_request(victim, monotonic(), drop_stale_output=self.requires_kv_delivery)
+            self.waiting.remove_request(victim)
+            self.waiting.add_request(victim)
+            if victim in demand:
+                demand.pop(victim)
+                eligible.remove(victim)
+        return eligible
+
     def _finish_failed_decodes(self, outputs) -> None:
         if not self.failed_decodes:
             return
@@ -567,7 +719,8 @@ class MoriScheduler(Scheduler):
             if selected.budget and not self.failed_decodes:
                 if (chunked or waiting or holding) and not selected.defer_prefills and not tree.evictions_pending():
                     batch = self._plan_prefill(chunked, decode, waiting, holding)
-                    if batch.tokens and self._prepare_prefill(chunked, batch):
+                    if (batch.tokens or batch.async_restores) and self._prepare_prefill(chunked, batch):
+                        selected.async_restores = batch.async_restores
                         tree.prefill_host_sources = frozenset(batch.planned_host)
                         try:
                             remaining = selected.running(
@@ -631,7 +784,7 @@ class MoriScheduler(Scheduler):
         for request in self.running:
             target = chunked if request.is_prefill_chunk else decode
             target.append(request)
-        if chunked and tree.has_inline_writeback():
+        if self.dense_kv and chunked and tree.has_inline_writeback():
             for request in chunked:
                 if request.last_sched_seq > self.processed_step_seq:
                     self.kv_cache_manager.stash_hiradix_chunk(
@@ -645,6 +798,9 @@ class MoriScheduler(Scheduler):
                 if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                     self._handle_blocked_waiting_request(request)
             tree.drain_exclusive_loads()
+        if self.kv_layout is not None:
+            for request in chunked:
+                self.kv_cache_manager.trim_group_prefill(request)
         output, batch = self._schedule_batch(chunked, decode, waiting, holding, throttle_prefills)
         if self._rebind_confirmed_pages:
             updates = self.kv_cache_manager.take_hiradix_block_table_updates(output.num_scheduled_tokens)

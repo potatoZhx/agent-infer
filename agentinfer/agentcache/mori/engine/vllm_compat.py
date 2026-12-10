@@ -12,6 +12,8 @@ from threading import RLock, get_ident
 
 from vllm.logger import init_logger
 
+from agentinfer.scheduling.mori.config import BUFFER_PER_PROGRAM, MoriHybridKVLayout
+
 _CONSTRUCTION_LOCK = RLock()
 logger = init_logger("vllm.agentinfer.mori.compat")
 
@@ -111,23 +113,77 @@ def require_mori_engine_abi() -> None:
         raise MoriVllmABIError("MORI vLLM ABI: the scheduler or coordinator constructor binding has already changed")
 
 
-def _require_dense_kv_layout(vllm_config, kv_cache_config) -> None:
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+def _validate_kv_layout(vllm_config, kv_cache_config) -> MoriHybridKVLayout | None:
+    from vllm.utils.math_utils import cdiv
+    from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+    from vllm.v1.core.sched.request_queue import SchedulingPolicy
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, SlidingWindowSpec
 
     groups = kv_cache_config.kv_cache_groups
-    spec = groups[0].kv_cache_spec if len(groups) == 1 else None
-    if (
-        spec is None
-        or type(spec) is not FullAttentionSpec
-        or spec.sliding_window is not None
-        or spec.attention_chunk_size is not None
-        or spec.block_size != vllm_config.cache_config.block_size
-        or not vllm_config.cache_config.enable_prefix_caching
-        or vllm_config.speculative_config is not None
+    if len(groups) == 1:
+        spec = groups[0].kv_cache_spec
+        if (
+            type(spec) is FullAttentionSpec
+            and spec.sliding_window is None
+            and spec.attention_chunk_size is None
+            and spec.block_size == vllm_config.cache_config.block_size
+            and vllm_config.cache_config.enable_prefix_caching
+            and vllm_config.speculative_config is None
+        ):
+            return None
+        raise ValueError("MORI requires one dense full-attention group or a supported multi-group KV layout")
+
+    parallel = vllm_config.parallel_config
+    if (parallel.tensor_parallel_size, parallel.data_parallel_size, parallel.prefill_context_parallel_size) != (
+        1,
+        1,
+        1,
     ):
-        raise ValueError(
-            "MORI requires one dense full-attention group using native block-size prefix caching without speculation"
-        )
+        raise ValueError("MORI hybrid requires TP=DP=PCP=1")
+    if SchedulingPolicy(vllm_config.scheduler_config.policy) is not SchedulingPolicy.FCFS:
+        raise ValueError("MORI hybrid requires FCFS scheduling")
+    if not vllm_config.cache_config.enable_prefix_caching or vllm_config.speculative_config is not None:
+        raise ValueError("MORI hybrid requires prefix caching and no speculative decoding")
+
+    specs = tuple(group.kv_cache_spec for group in kv_cache_config.kv_cache_groups)
+    if {type(spec) for spec in specs} not in ({FullAttentionSpec, SlidingWindowSpec}, {FullAttentionSpec, MambaSpec}):
+        raise ValueError("MORI hybrid requires FullAttention and either SlidingWindow or Mamba groups")
+    size, hash_size = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
+    if size != hash_size or any(spec.block_size != size for spec in specs):
+        raise ValueError("MORI hybrid requires equal group, scheduler and hash block sizes")
+
+    full = 0
+    swa = []
+    swa_steady = []
+    swa_hits = []
+    mamba = []
+    for spec in specs:
+        if isinstance(spec, FullAttentionSpec):
+            if spec.sliding_window is not None or spec.attention_chunk_size is not None:
+                raise ValueError("MORI hybrid requires unrestricted FullAttention groups")
+            full += 1
+        elif isinstance(spec, SlidingWindowSpec):
+            admission = spec.max_admission_blocks_per_request(
+                vllm_config.max_in_flight_tokens, vllm_config.model_config.max_model_len
+            )
+            swa.append(admission)
+            swa_hits.append(max(1, cdiv(spec.sliding_window - 1, size)))
+            swa_steady.append(min(admission, cdiv(spec.sliding_window - 1 + spec.extra_retained_tokens, size) + 2))
+        else:
+            if spec.mamba_cache_mode != "align" or spec.num_speculative_blocks:
+                raise ValueError("MORI hybrid requires Mamba align mode without speculative blocks")
+            bound = spec.max_memory_usage_bytes(vllm_config) // spec.page_size_bytes
+            mamba.append(max(bound, 3) if vllm_config.scheduler_config.async_scheduling else bound)
+    return MoriHybridKVLayout(
+        size,
+        full,
+        tuple(swa),
+        tuple(mamba),
+        buffer_blocks=max(1, cdiv(BUFFER_PER_PROGRAM, size)),
+        swa_transient_blocks=cdiv(vllm_config.max_in_flight_tokens, size) * len(swa),
+        swa_steady_blocks=tuple(swa_steady),
+        swa_hit_blocks=tuple(swa_hits),
+    )
 
 
 def install_mori_request_preprocessing() -> None:
@@ -207,10 +263,10 @@ def install_mori_inline_eviction_writeback() -> None:
                     and hasattr(scheduler, "_drain_deferred_frees")
                     and tree.device.pool.hiradix_index is tree.device
                 ):
-                    # Freed dense pages have passed the native step fence.
+                    # Freed pages have passed the native step fence.
                     # The controller checks readiness again before pinning each victim.
                     controller.inline_retired_writeback = worker_connector.writeback_retired
-                    worker_connector.early_layerwise_loads = True
+                    worker_connector.early_layerwise_loads = bool(connector.mori_batch_loads)
                     if (
                         tree.share_issued_loads
                         and type(connector) is MoriCPUOffloadConnector
@@ -371,7 +427,7 @@ def mori_gpu_constructors(vllm_config, kv_cache_config) -> Iterator[None]:
 
     with _CONSTRUCTION_LOCK:
         require_mori_engine_abi()
-        _require_dense_kv_layout(vllm_config, kv_cache_config)
+        _validate_kv_layout(vllm_config, kv_cache_config)
         native = scheduler.KVCacheManager
 
         def make_manager(*args, **kwargs):

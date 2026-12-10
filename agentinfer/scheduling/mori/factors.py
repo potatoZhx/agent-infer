@@ -21,6 +21,8 @@ class MoriProgramFactors:
     acting_history: deque[float] = field(default_factory=lambda: deque(maxlen=5))
     reasoning_history: deque[float] = field(default_factory=lambda: deque(maxlen=5))
     future_credit: int | None = None
+    turn_horizon: int = 0
+    retained_tokens: int = 0
 
     def idleness(self, now: float) -> float:
         """Port ThunderAgent Program.idleness and the Router's missing-history default."""

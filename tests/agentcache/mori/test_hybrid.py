@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AgentInfer project
-"""v4.0 authoritative HybridHiRadix, cache-owned divergent prefetch, and physical budget tests."""
+"""Unified MORI tests for multi-group cache, asynchronous restores, and slot budgets."""
 
 from __future__ import annotations
 
@@ -28,10 +28,11 @@ from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadWorkerMetadata
 
-from agentinfer.agentcache.mori.engine.hybrid_kv.block_pool import HybridMoriBlockPool
-from agentinfer.agentcache.mori.engine.hybrid_kv.hiradix import HybridHiRadix
+from agentinfer.agentcache.mori.engine.kv.block_pool import MoriBlockPool
+from agentinfer.agentcache.mori.engine.kv.hiradix import HiRadix
 from agentinfer.agentcache.mori.engine.kv.programs import CacheClass
-from agentinfer.agentcache.mori.runtime.bridge import MoriHybridAsyncSchedulerBridge
+from agentinfer.agentcache.mori.ipc import ATTEMPT_ARG
+from agentinfer.agentcache.mori.runtime.bridge import MoriAsyncSchedulerBridge
 from agentinfer.agentcache.mori.runtime.controller import ProgramOperation
 from agentinfer.agentcache.mori.serving.admission_api import _ChatAdd
 from agentinfer.agentcache.mori.serving.profile import configure_embedded
@@ -79,8 +80,8 @@ def _hybrid_config(
     bytes_per_block = fa.page_size_bytes
     kv = KVCacheConfig(gpu_blocks, [KVCacheTensor(bytes_per_block * gpu_blocks, layers, 0, bytes_per_block)], groups)
     transfer = KVTransferConfig(
-        kv_connector="HybridMoriCPUOffloadConnector",
-        kv_connector_module_path="agentinfer.agentcache.mori.engine.hybrid_connector",
+        kv_connector="MoriCPUOffloadConnector",
+        kv_connector_module_path="agentinfer.agentcache.mori.engine.connector",
         kv_role="kv_both",
         kv_connector_extra_config={"cpu_bytes_to_use": cpu_blocks * bytes_per_block, "lazy_offload": False},
         kv_load_failure_policy="recompute",
@@ -142,11 +143,11 @@ def _hybrid_config(
 def _make_scheduler(kind: str = "gemma", **options):
     config, kv = _hybrid_config(kind, **options)
     grammar = SimpleNamespace(accept_tokens=lambda *_: True)
-    return MoriHybridAsyncSchedulerBridge(config, kv, grammar, config.cache_config.block_size)
+    return MoriAsyncSchedulerBridge(config, kv, grammar, config.cache_config.block_size)
 
 
 def _seed_tree_tier(tree, hashes, group_map, *, host: bool = False, program: str | ProgramRef | None = "p"):
-    """Publish hashed blocks directly into GPU or Host pool + HybridHiRadix."""
+    """Publish hashed blocks directly into GPU or Host pool + HiRadix."""
     tier = tree.host if host else tree.device
     pool = tier.pool
     page_size = tree.page_size
@@ -160,7 +161,7 @@ def _seed_tree_tier(tree, hashes, group_map, *, host: bool = False, program: str
             node = tree.pages[hashes[idx]]
             if not node.program and program is not None:
                 node.program = program
-            tier.bind(node, g, blk)
+            tier.bind(node, blk, group_id=g)
             pool.free_blocks([blk])
             blocks[g, idx] = blk
     return blocks
@@ -178,15 +179,15 @@ def _program_req(req_id: str, program_id: str, attempt: str, length: int, hashes
     return req
 
 
-def _managed_req(req_id: str, program_id: str, length: int, hashes):
-    req = _request(req_id, hashes, length)
+def _managed_req(req_id: str, program_id: str, length: int, hashes, *, max_tokens: int = 1):
+    req = _request(req_id, hashes, length, max_tokens=max_tokens)
     req.sampling_params.extra_args = _ChatAdd(program_id, length * 4, "g0", 1).facts
     req.sampling_params.stop_token_ids = [7]
     return req
 
 
 def _seed_divergent_restore(scheduler, request):
-    tree = scheduler.hybrid_tree
+    tree = scheduler.tree_cache
     pages = len(request.block_hashes)
     gpu_blocks = _seed_tree_tier(tree, request.block_hashes, {0: range(pages)})
     cpu_blocks = _seed_tree_tier(tree, request.block_hashes, dict.fromkeys(tree.mamba, (pages - 1,)), host=True)
@@ -194,7 +195,7 @@ def _seed_divergent_restore(scheduler, request):
 
 
 def _allocate_remote(scheduler, request):
-    num_external, async_load = scheduler.hybrid_offload.get_num_new_matched_tokens(request, 0)
+    num_external, async_load = scheduler.connector.scheduler_manager.get_num_new_matched_tokens(request, 0)
     assert async_load and num_external > 0
     return scheduler.kv_cache_manager.allocate_slots(
         request, 0, num_external_computed_tokens=num_external, delay_cache_blocks=True
@@ -228,7 +229,7 @@ def _drive_ack(scheduler, step, *, finished_recving=None, invalid=None, stop=())
     )
 
 
-def test_profile_routes_to_v4_hybrid_modules_and_requires_no_aging():
+def test_profile_routes_to_unified_modules_and_requires_no_aging():
     from argparse import Namespace
 
     args = Namespace(
@@ -237,8 +238,8 @@ def test_profile_routes_to_v4_hybrid_modules_and_requires_no_aging():
     )
     profile = configure_embedded(args)
     assert profile.agentcache_config["mori"]["aging_threshold_s"] is None
-    assert "HybridMoriCPUOffloadConnector" in args.kv_transfer_config.kv_connector
-    assert args.kv_transfer_config.kv_connector_module_path.endswith("hybrid_connector")
+    assert "MoriCPUOffloadConnector" in args.kv_transfer_config.kv_connector
+    assert args.kv_transfer_config.kv_connector_module_path.endswith(".connector")
 
 
 def test_managed_program_admits_first_chat_request():
@@ -247,11 +248,11 @@ def test_managed_program_admits_first_chat_request():
         request = _managed_req("first-chat", "probe-cold", scheduler.block_size + 1, (1,))
         scheduler.add_request(request)
         assert request._mori_program_ref.program_id == "probe-cold"
-        assert request.request_id in scheduler.program_admission._native_attempts
+        assert request.request_id in scheduler.requests
         step = scheduler.schedule()
         assert step.num_scheduled_tokens == {request.request_id: request.num_prompt_tokens}
         _drive_ack(scheduler, step, stop={request.request_id})
-        assert request.request_id not in scheduler.program_admission._native_attempts
+        assert request.request_id not in scheduler.requests
     finally:
         scheduler.shutdown()
 
@@ -267,8 +268,7 @@ def test_program_admission_charges_acting_checkpoint_without_a_native_request():
         ref = request._mori_program_ref
         active = runtime.strategy_factors.global_factors.active
         assert ref in active and runtime.registry.require(ref).status is ProgramStatus.REASONING
-        assert cache.admission_room(active) == cache.admission_room(())
-        attempt = admission._native_attempts[request.request_id]
+        attempt = request.sampling_params.extra_args[ATTEMPT_ARG]
         _drive_ack(scheduler, scheduler.schedule(), stop={request.request_id})
         admission.finish(attempt, request.num_tokens, request.num_prompt_tokens, cached=0)
         assert request.request_id not in scheduler.requests
@@ -276,7 +276,71 @@ def test_program_admission_charges_acting_checkpoint_without_a_native_request():
         ledger = runtime.strategy.ledger(runtime._snapshot(), runtime.strategy_factors)
         required = ledger.required(ref)
         assert list(ledger.release_prefixes((ref,), 0)) == [required]
-        assert cache.admission_room(active) == cache.admission_room(()) - required
+        assert ledger.hbm_room == cache.observe_backend().hbm_capacity_tokens - required
+    finally:
+        scheduler.shutdown()
+
+
+def test_hybrid_prefill_does_not_evict_for_hbm_prefix_pins(monkeypatch):
+    scheduler = _make_scheduler("qwen", gpu_blocks=36)
+    try:
+        tree = scheduler.tree_cache
+        page = scheduler.block_size
+        request = _request("hot", (1, 2, 3, 4), 4 * page + 1)
+        _seed_tree_tier(tree, request.block_hashes, {0: range(4), **dict.fromkeys(tree.mamba, (3,))})
+        for i in range(10, 33):
+            _seed_tree_tier(tree, [BlockHash(key(i))], {0: (0,)})
+        assert tree.device.free_reclaimable() == 8
+        ref = _admit_ref(scheduler, "p")
+        tree.stamp_checkpoint(ref, request.block_hashes, 4 * page)
+        assert tree.device.free_reclaimable() == 5
+        calls = []
+        stage_evictions = tree.stage_evictions
+
+        def record_eviction(*args, **kwargs):
+            calls.append((args, kwargs))
+            return stage_evictions(*args, **kwargs)
+
+        monkeypatch.setattr(tree, "stage_evictions", record_eviction)
+        scheduler.add_request(request)
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == {"hot": 1}
+        assert step.scheduled_new_reqs[0].num_computed_tokens == 4 * page
+        assert not calls
+    finally:
+        scheduler.shutdown()
+
+
+def test_active_program_reentry_checks_new_turn_horizon():
+    scheduler = _make_scheduler("qwen", gpu_blocks=32)
+    try:
+        admission = scheduler.program_admission
+        page = scheduler.block_size
+        first = _managed_req("first", "returner", page + 1, (1,))
+        scheduler.add_request(first)
+        aligned = scheduler.schedule()
+        assert aligned.num_scheduled_tokens == {first.request_id: page}
+        _drive_ack(scheduler, aligned)
+        _drive_ack(scheduler, scheduler.schedule(), stop={first.request_id})
+        admission.finish(first.sampling_params.extra_args[ATTEMPT_ARG], first.num_tokens, first.num_prompt_tokens, 0)
+
+        blocker = _managed_req("blocker", "blocker", 11 * page + 1, range(20, 31))
+        scheduler.add_request(blocker)
+        assert blocker.request_id in scheduler.requests
+
+        reentry = _managed_req("reentry", "returner", page + 1, (1,), max_tokens=12 * page)
+        ref = first._mori_program_ref
+        assert ref in admission.runtime.strategy_factors.global_factors.active
+        scheduler.add_request(reentry)
+        assert reentry.request_id not in scheduler.requests
+        factors = admission.runtime.strategy_factors
+        assert factors.for_program(ref).turn_horizon == 13 * page + 1
+        assert ref in factors.global_factors.warm
+
+        scheduler.finish_requests(blocker.request_id, RequestStatus.FINISHED_ABORTED)
+        admission.finish(blocker.sampling_params.extra_args[ATTEMPT_ARG], None, blocker.num_prompt_tokens, 0)
+        assert admission.release("blocker")
+        assert reentry.request_id in scheduler.requests
     finally:
         scheduler.shutdown()
 
@@ -286,7 +350,7 @@ def test_qwen_divergent_gpu_full_plus_dram_state_prefetch(full_in_dram):
     """GPU holds Full[0..3], DRAM holds Mamba[3]: prefetch MUST copy only the 3 Mamba slots and hit 100% on retry."""
     scheduler = _make_scheduler("qwen", gpu_blocks=64, cpu_blocks=64)
     try:
-        tree = scheduler.hybrid_tree
+        tree = scheduler.tree_cache
         size = scheduler.block_size
         req = _program_req("r1", "p1", "a1", 4 * size + 1, hashes=(1, 2, 3, 4))
         full_gpu = _seed_tree_tier(tree, req.block_hashes, {0: range(4)}, host=False, program="p1")
@@ -328,8 +392,7 @@ def test_qwen_divergent_gpu_full_plus_dram_state_prefetch(full_in_dram):
         assert step2.num_scheduled_tokens == {"r1": 1}
         assert step2.scheduled_new_reqs[0].num_computed_tokens == 4 * size
         assert req.num_computed_tokens == 4 * size + 1
-        assert scheduler.hybrid_counters["preemptions"] == 0
-        assert scheduler.hybrid_counters["allocation_failures"] == 0
+        assert not step2.preempted_req_ids
     finally:
         scheduler.shutdown()
 
@@ -345,7 +408,7 @@ def test_gemma_swa_checkpoint_stamping_zone0_reclamation_and_null_padding():
     """Turn 2 supersedes Turn 1's interior SWA tail -> Zone 0 immediate reclaim (0 D2H), null padding preserved."""
     scheduler = _make_scheduler("gemma", gpu_blocks=121, cpu_blocks=128, swa_window_blocks=4, step_blocks=16)
     try:
-        tree = scheduler.hybrid_tree
+        tree = scheduler.tree_cache
         cache = scheduler.kv_cache_manager
         hashes = [key(i) for i in range(1, 21)]
         req = _program_req("t2", "prog", "att", 20 * 16 + 1, hashes=range(1, 21))
@@ -398,7 +461,7 @@ def test_multi_branch_fork_preserves_sibling_checkpoint_on_eviction():
     """Sibling branch checkpoints on shared trunk stay independent when one branch advances or evicts."""
     scheduler = _make_scheduler("qwen", gpu_blocks=64, cpu_blocks=64)
     try:
-        tree = scheduler.hybrid_tree
+        tree = scheduler.tree_cache
         ref = _admit_ref(scheduler, "prog")
         assert tree.placement.register(ref) == ref
         # Shared trunk: hashes 1, 2; branch A: 3, 4; branch B: 5
@@ -428,10 +491,10 @@ def test_multi_branch_fork_preserves_sibling_checkpoint_on_eviction():
 
 
 def test_mamba_move_block_hashes_and_publish_on_confirm():
-    """Verify Mamba CoW move_block_hashes updates HybridHiRadix atomically and confirm_hiradix defers publication."""
+    """Verify Mamba CoW move_block_hashes updates HiRadix atomically and confirm_hiradix defers publication."""
     scheduler = _make_scheduler("qwen", gpu_blocks=64, cpu_blocks=64, step_blocks=4)
     try:
-        tree = scheduler.hybrid_tree
+        tree = scheduler.tree_cache
         cache = scheduler.kv_cache_manager
         gpu = cache.block_pool
         req = _program_req("cow", "p", "a", 2 * scheduler.block_size + 1, hashes=(10, 11))
@@ -460,7 +523,7 @@ def test_mamba_move_block_hashes_and_publish_on_confirm():
         probe_peer = _program_req("peer", "p3", "a3", 2 * scheduler.block_size + 1, hashes=(20, 21))
         assert cache.get_computed_blocks(probe_peer)[1] == 0
 
-        # Once compute finishes and confirms, HybridHiRadix exposes the confirmed prefix.
+        # Once compute finishes and confirms, HiRadix exposes the confirmed prefix.
         _drive_ack(scheduler, step, stop={"new"} if step.num_scheduled_tokens["new"] > 2 * scheduler.block_size else ())
         if "new" in scheduler.requests:
             step2 = scheduler.schedule()
@@ -475,7 +538,7 @@ def test_mamba_move_block_hashes_and_publish_on_confirm():
 def test_gemma_block_aligned_prompt_restores_after_finish_release_and_pressure(stamp_first_output):
     scheduler = _make_scheduler("gemma", gpu_blocks=600, cpu_blocks=1024, swa_window_blocks=64)
     try:
-        tree = scheduler.hybrid_tree
+        tree = scheduler.tree_cache
         cache = scheduler.kv_cache_manager
         size = scheduler.block_size
         req = _managed_req("turn", "probe", 79 * size, range(1, 82))
@@ -484,7 +547,7 @@ def test_gemma_block_aligned_prompt_restores_after_finish_release_and_pressure(s
         _seed_tree_tier(tree, req.block_hashes, dict.fromkeys(range(tree.num_groups), range(81)), program=ref)
 
         if stamp_first_output:
-            cache.confirm_hiradix(req, req.num_prompt_tokens, stamp=True)
+            cache.confirm_hiradix(req, req.num_prompt_tokens, refresh_existing=True)
             assert cache._turn_prompt_pages[req.request_id] == 78
         req.append_output_token_ids([5] * (2 * size))
         req.num_computed_tokens = req.num_tokens
@@ -522,7 +585,7 @@ def test_gemma_block_aligned_prompt_restores_after_finish_release_and_pressure(s
 def test_checkpoint_priority_counts_live_owners_and_atomic_marks_validate_first():
     scheduler = _make_scheduler("qwen")
     try:
-        tree = scheduler.hybrid_tree
+        tree = scheduler.tree_cache
         cache = scheduler.program_admission.cache
         first = _admit_ref(scheduler, "first")
         second = _admit_ref(scheduler, "second")
@@ -567,11 +630,11 @@ def test_checkpoint_priority_counts_live_owners_and_atomic_marks_validate_first(
 @pytest.mark.parametrize("lost_group", [1, 2], ids=["required-full", "interior-swa"])
 def test_checkpoint_invalidation_waits_for_last_replica_on_either_tier(lost_group):
     size = 16
-    gpu = HybridMoriBlockPool(20, enable_caching=True, hash_block_size=size)
-    cpu = HybridMoriBlockPool(20, enable_caching=True, hash_block_size=size)
+    gpu = MoriBlockPool(20, enable_caching=True, hash_block_size=size)
+    cpu = MoriBlockPool(20, enable_caching=True, hash_block_size=size)
     full = FullAttentionSpec(block_size=size, num_kv_heads=1, head_size=8, dtype=torch.float16)
     swa = SlidingWindowSpec(block_size=size, num_kv_heads=1, head_size=8, dtype=torch.float16, sliding_window=3 * size)
-    tree = HybridHiRadix(gpu, cpu, [full, full, swa], size)
+    tree = HiRadix(gpu, cpu, size, specs=[full, full, swa])
     gpu.bind_hiradix_index(tree.device)
     cpu.bind_hiradix_index(tree.host)
     hashes = [BlockHash(key(i)) for i in (1, 2, 3)]
@@ -589,29 +652,21 @@ def test_checkpoint_invalidation_waits_for_last_replica_on_either_tier(lost_grou
     assert tree.pages[hashes[1]].device_groups[0]
 
 
-def test_host_spill_respects_priority_across_full_edge_and_falls_back_for_inactive():
+def test_inactive_gpu_victim_spills_over_idle_host_leaves():
     scheduler = _make_scheduler("qwen", gpu_blocks=32, cpu_blocks=3)
     try:
-        tree = scheduler.hybrid_tree
+        tree = scheduler.tree_cache
         idle = _admit_ref(scheduler, "host-idle")
         tree.placement.mark(idle, ProgramPlacement.ASYNC.value)
         hashes = [BlockHash(key(i)) for i in (1, 2)]
         host = _seed_tree_tier(tree, hashes, {0: (0, 1)}, host=True, program=idle)
-        tree.pages[hashes[1]].program = None
-        assert tree._reserve_host_pages(2, frozenset(), max_priority=0.0) == []
-        assert all(block.block_hash is not None for block in host.values())
-        reserved = tree._reserve_host_pages(1, frozenset(), max_priority=0.0)
-        assert reserved[0] is host[0, 1]
-        assert host[0, 0].block_hash is not None
-
         gpu_key = BlockHash(key(10))
-        device = _seed_tree_tier(tree, [gpu_key], {0: (0,)}, program=idle)[0, 0]
-        # Both host slots are occupied or too important for a priority-zero victim.
-        tree.pages[gpu_key].program = None
-        assert tree._demote_device_victims([device.block_id], frozenset()) == ([], set())
-        assert device.block_hash is None
+        device = _seed_tree_tier(tree, [gpu_key], {0: (0,)}, program=None)[0, 0]
+        assert tree._demote_group_victims([device.block_id], frozenset()) == ([device.block_id], set())
         assert host[0, 0].block_hash is not None
-        tree.host.pool.free_blocks(reserved)
+        assert host[0, 1].block_hash is None
+        _drive_ack(scheduler, scheduler.schedule())
+        assert tree.pages[gpu_key].host_groups[0]
     finally:
         scheduler.shutdown()
 
@@ -619,7 +674,7 @@ def test_host_spill_respects_priority_across_full_edge_and_falls_back_for_inacti
 def test_gpu_demotion_deduplicates_writeback_and_keeps_the_inflight_source():
     scheduler = _make_scheduler("qwen", gpu_blocks=32, cpu_blocks=32)
     try:
-        tree = scheduler.hybrid_tree
+        tree = scheduler.tree_cache
         cache = scheduler.kv_cache_manager
         pool = tree.device.pool
         ref = _admit_ref(scheduler, "source")
@@ -628,13 +683,13 @@ def test_gpu_demotion_deduplicates_writeback_and_keeps_the_inflight_source():
         duplicate = pool.get_new_blocks(1)[0]
         pool.free_blocks([duplicate])
         pool._insert_block_hash(original.block_hash, duplicate, num_tokens=tree.page_size)
-        tree.device.bind(tree.pages[block_key], 0, duplicate)
+        tree.device.bind(tree.pages[block_key], duplicate)
 
-        staged, skipped = tree._demote_device_victims([original.block_id, duplicate.block_id], frozenset())
+        staged, skipped = tree._demote_group_victims([original.block_id, duplicate.block_id], frozenset())
         assert staged == [original.block_id]
         assert not skipped
         assert duplicate.block_hash is None
-        assert tree._demote_device_victims([original.block_id], frozenset()) == ([], {original.block_id})
+        assert tree._demote_group_victims([original.block_id], frozenset()) == ([], {original.block_id})
         assert tree.stage_evictions(tree.device.free_reclaimable() + 1) is None
 
         cache._eviction_stores["waiting"] = tuple(staged)
@@ -648,7 +703,7 @@ def test_gpu_demotion_deduplicates_writeback_and_keeps_the_inflight_source():
 def test_demotion_batches_host_spill_and_copies_available_inactive_victims(monkeypatch):
     scheduler = _make_scheduler("qwen", gpu_blocks=32, cpu_blocks=6)
     try:
-        tree = scheduler.hybrid_tree
+        tree = scheduler.tree_cache
         pool = tree.device.pool
         idle = _admit_ref(scheduler, "idle")
         tree.placement.mark(idle, ProgramPlacement.ASYNC.value)
@@ -665,15 +720,15 @@ def test_demotion_batches_host_spill_and_copies_available_inactive_victims(monke
         native_plan = tree.host.plan
 
         def plan(need, protected, **options):
-            calls.append((need, options["max_priority"]))
+            calls.append(need)
             return native_plan(need, protected, **options)
 
         monkeypatch.setattr(tree.host, "plan", plan)
         staged = tree.stage_evictions(4)
-        assert calls == [(4, 0.0)]
-        assert len(staged) == 3
-        assert sum(block.block_hash is None for block in gpu_blocks) == 1
-        assert all(block.block_hash is not None for block in idle_blocks)
+        assert calls == [4]
+        assert len(staged) == 4
+        assert all(block.block_hash is not None for block in gpu_blocks)
+        assert sum(block.block_hash is None for block in idle_blocks) == 1
         _drive_ack(scheduler, scheduler.schedule())
         pool.free_blocks(pressure)
     finally:
@@ -683,7 +738,7 @@ def test_demotion_batches_host_spill_and_copies_available_inactive_victims(monke
 def test_full_parent_promoted_by_plan_can_supply_the_same_allocation():
     scheduler = _make_scheduler("qwen", gpu_blocks=3, cpu_blocks=8)
     try:
-        tree = scheduler.hybrid_tree
+        tree = scheduler.tree_cache
         hashes = [BlockHash(key(i)) for i in (1, 2)]
         blocks = _seed_tree_tier(tree, hashes, {0: (0, 1)})
         parent = tree.pages[hashes[0]]
@@ -698,13 +753,13 @@ def test_full_parent_promoted_by_plan_can_supply_the_same_allocation():
 def test_running_allocation_defers_when_free_full_ancestors_are_blocked():
     scheduler = _make_scheduler("gemma", gpu_blocks=8, cpu_blocks=32)
     try:
-        tree = scheduler.hybrid_tree
+        tree = scheduler.tree_cache
         pool = tree.device.pool
         hashes = [BlockHash(key(i)) for i in range(1, 8)]
         blocks = _seed_tree_tier(tree, hashes, {0: range(7)})
         pool.touch([blocks[0, 6]])
         assert pool.get_num_free_blocks() == 6
-        assert not tree.evictions_pending() and not scheduler.hybrid_offload.has_pending_prefetches()
+        assert not tree.evictions_pending() and not scheduler.connector.scheduler_manager.has_pending_push_work()
         assert tree.stage_evictions(1) is None
         request = _request("decode-under-pressure", (), 1)
         request.status = RequestStatus.RUNNING
@@ -717,7 +772,7 @@ def test_running_allocation_defers_when_free_full_ancestors_are_blocked():
 def test_preserve_evictions_excludes_reclaimable_hits_from_new_slot_budget():
     scheduler = _make_scheduler("qwen", gpu_blocks=12, cpu_blocks=32)
     try:
-        tree = scheduler.hybrid_tree
+        tree = scheduler.tree_cache
         cache = scheduler.kv_cache_manager
         pool = tree.device.pool
         block_key = BlockHash(key(1))
@@ -740,7 +795,7 @@ def test_preserve_evictions_excludes_reclaimable_hits_from_new_slot_budget():
 def test_released_first_full_replica_is_evicted_while_duplicate_is_referenced(unpin):
     scheduler = _make_scheduler("qwen")
     try:
-        tree = scheduler.hybrid_tree
+        tree = scheduler.tree_cache
         pool = tree.device.pool
         block_key = BlockHash(key(1))
         page = tree.extend_path([block_key])[0]
@@ -748,7 +803,7 @@ def test_released_first_full_replica_is_evicted_while_duplicate_is_referenced(un
         packed = make_block_hash_with_group_id(block_key, 0)
         for block in (first, second):
             pool._insert_block_hash(packed, block, num_tokens=tree.page_size)
-            tree.device.bind(page, 0, block)
+            tree.device.bind(page, block)
         if unpin:
             pool.unpin_blocks([first], lambda _: None)
         else:
@@ -764,7 +819,7 @@ def test_released_first_full_replica_is_evicted_while_duplicate_is_referenced(un
 def test_planner_reclaims_duplicate_full_ancestor_while_its_child_stays_pinned():
     scheduler = _make_scheduler("qwen", gpu_blocks=4)
     try:
-        tree = scheduler.hybrid_tree
+        tree = scheduler.tree_cache
         pool = tree.device.pool
         hashes = [BlockHash(key(i)) for i in (1, 2)]
         resident = _seed_tree_tier(tree, hashes, {0: (0, 1)})
@@ -773,7 +828,7 @@ def test_planner_reclaims_duplicate_full_ancestor_while_its_child_stays_pinned()
         # Publishing to an already-free slot exercises duplicate planning before the next release.
         assert duplicate.block_hash is None
         pool._insert_block_hash(resident[0, 0].block_hash, duplicate, num_tokens=tree.page_size)
-        tree.device.bind(tree.pages[hashes[0]], 0, duplicate)
+        tree.device.bind(tree.pages[hashes[0]], duplicate)
 
         assert tree.stage_evictions(1) == ()
         assert duplicate.block_hash is None
@@ -784,67 +839,10 @@ def test_planner_reclaims_duplicate_full_ancestor_while_its_child_stays_pinned()
         scheduler.shutdown()
 
 
-@pytest.mark.parametrize("placement", [ProgramPlacement.ASYNC, ProgramPlacement.INTERACTIVE])
-def test_host_exhaustion_reclaims_unbacked_full_suffix_deepest_first(placement, monkeypatch):
-    scheduler = _make_scheduler("qwen", gpu_blocks=12, cpu_blocks=3)
-    try:
-        tree = scheduler.hybrid_tree
-        pool = tree.device.pool
-        ref = _admit_ref(scheduler, "live")
-        tree.placement.mark(ref, placement.value)
-        hashes = [BlockHash(key(i)) for i in (1, 2, 3)]
-        device = _seed_tree_tier(tree, hashes, {0: range(3)}, program=ref)
-        host = tree.host.pool.get_new_blocks(tree.host.pool.get_num_free_blocks())
-        native_evict = pool.evict_blocks
-        removed = []
-
-        def evict(ids):
-            removed.extend(ids)
-            native_evict(ids)
-
-        monkeypatch.setattr(pool, "evict_blocks", evict)
-        victims = [block.block_id for block in device.values()]
-        assert tree._demote_device_victims(victims, frozenset()) == ([], set())
-        assert removed == victims[::-1]
-        assert tree.root.device_full_children == 0
-        tree.host.pool.free_blocks(host)
-    finally:
-        scheduler.shutdown()
-
-
-def test_partial_writeback_keeps_backed_parent_until_child_ack():
-    scheduler = _make_scheduler("qwen", gpu_blocks=12, cpu_blocks=3)
-    try:
-        tree = scheduler.hybrid_tree
-        hashes = [BlockHash(key(i)) for i in (1, 2, 3, 4)]
-        device = _seed_tree_tier(tree, hashes, {0: range(4)})
-        host = _seed_tree_tier(tree, hashes, {0: (0,)}, host=True)
-        tree.host.pool.touch(list(host.values()))
-        root, first, second, tip = device.values()
-        staged, skipped = tree._demote_device_victims(
-            [tip.block_id, second.block_id, first.block_id, root.block_id], frozenset()
-        )
-        assert staged == [first.block_id]
-        assert skipped == {root.block_id}
-        assert root.block_hash is not None and first.block_hash is not None
-        assert second.block_hash is None and tip.block_hash is None
-        # A reuse listener does not prevent safe demotion once this node becomes a leaf.
-        pool = tree.device.pool
-        pool.touch([root])
-        pool.unpin_blocks([root], lambda _: None)
-        _drive_ack(scheduler, scheduler.schedule())
-        assert root.block_hash is not None and first.block_hash is None
-        assert tree.pages[hashes[1]].host_groups[0]
-        assert tree._demote_device_victims([root.block_id], frozenset()) == ([], set())
-        assert root.block_hash is None
-    finally:
-        scheduler.shutdown()
-
-
-def test_full_overflow_preserves_host_descendant_and_sparse_overflow_is_reclaimed():
+def test_full_host_preserves_unbacked_full_and_sparse_checkpoint():
     scheduler = _make_scheduler("qwen", gpu_blocks=12, cpu_blocks=2)
     try:
-        tree = scheduler.hybrid_tree
+        tree = scheduler.tree_cache
         ref = _admit_ref(scheduler, "live")
         tree.placement.mark(ref, ProgramPlacement.INTERACTIVE.value)
         hashes = [BlockHash(key(i)) for i in (1, 2)]
@@ -854,11 +852,9 @@ def test_full_overflow_preserves_host_descendant_and_sparse_overflow_is_reclaime
         tree.host.pool.touch(list(host.values()))
         root, child, sparse = device.values()
 
-        staged, skipped = tree._demote_device_victims([root.block_id, child.block_id, sparse.block_id], frozenset())
-        assert not staged and skipped == {root.block_id}
-        assert root.block_hash is not None and child.block_hash is None and sparse.block_hash is None
-        assert tree.pages[hashes[0]].device_full_children == 0
-        assert tree.pages[hashes[0]].host_full_children == 1
+        staged, skipped = tree._demote_group_victims([root.block_id, child.block_id, sparse.block_id], frozenset())
+        assert not staged and skipped == {root.block_id, sparse.block_id}
+        assert root.block_hash is not None and child.block_hash is None and sparse.block_hash is not None
     finally:
         scheduler.shutdown()
 
@@ -866,17 +862,17 @@ def test_full_overflow_preserves_host_descendant_and_sparse_overflow_is_reclaime
 def test_writeback_ack_preserves_parent_if_a_full_child_is_still_on_gpu():
     scheduler = _make_scheduler("qwen", gpu_blocks=8, cpu_blocks=8)
     try:
-        tree = scheduler.hybrid_tree
+        tree = scheduler.tree_cache
         hashes = [BlockHash(key(i)) for i in (1, 2)]
         root, child = _seed_tree_tier(tree, hashes, {0: (0, 1)}).values()
         destination = tree.host.pool.get_new_blocks(1)
-        scheduler.hybrid_offload.queue_writeback([root.block_id], destination)
+        scheduler.connector.scheduler_manager.queue_writeback([root.block_id], destination)
         _drive_ack(scheduler, scheduler.schedule())
         assert root.block_hash is not None and child.block_hash is not None
         assert tree.pages[hashes[0]].host_groups[0]
 
         destination = tree.host.pool.get_new_blocks(1)
-        scheduler.hybrid_offload.queue_writeback([child.block_id], destination)
+        scheduler.connector.scheduler_manager.queue_writeback([child.block_id], destination)
         _drive_ack(scheduler, scheduler.schedule())
         tree.retire_writeback_sources({root.block_id})
         assert root.block_hash is None and child.block_hash is None
@@ -884,42 +880,20 @@ def test_writeback_ack_preserves_parent_if_a_full_child_is_still_on_gpu():
         scheduler.shutdown()
 
 
-def test_d2h_for_small_shortfall_batches_at_real_pool_scale():
-    scheduler = _make_scheduler("qwen", gpu_blocks=512, cpu_blocks=40)
-    try:
-        tree = scheduler.hybrid_tree
-        for i in range(1, 21):
-            _seed_tree_tier(tree, [BlockHash(key(i))], {0: (0,)})
-        pool = tree.device.pool
-        occupied = pool.get_new_blocks(len(tree.device.unused))
-        assert len(tree.stage_evictions(1)) == 16
-        _drive_ack(scheduler, scheduler.schedule())
-        assert tree.device.free_reclaimable() == 16
-        pool.free_blocks(occupied)
-    finally:
-        scheduler.shutdown()
-
-
-def test_idle_checkpoint_writeback_is_proportional_to_gpu_capacity():
+def test_idle_checkpoint_has_no_writeback_until_eviction():
     scheduler = _make_scheduler("qwen", gpu_blocks=1484, cpu_blocks=128)
     try:
-        tree = scheduler.hybrid_tree
+        tree = scheduler.tree_cache
         idle = _admit_ref(scheduler, "idle")
         tree.placement.mark(idle, ProgramPlacement.ASYNC.value)
         hashes = [BlockHash(key(i)) for i in range(1, 65)]
         _seed_tree_tier(tree, hashes, {0: range(64), **dict.fromkeys(tree.mamba, (63,))}, program=idle)
         tree.stamp_checkpoint(idle, hashes, 64 * tree.page_size)
-        offload = scheduler.hybrid_offload
-        offload._queue_idle_checkpoint_stores(limit=256)
-        assert len(offload._pending_finished_stores[0].gpu_block_ids) == 46
-        assert not offload.has_pending_evictions()
-        assert not scheduler.connector.has_pending_block_frees()
-        step = scheduler.schedule()
-        assert len(step.kv_connector_metadata.store_gpu_blocks) == 46
-        _drive_ack(scheduler, step)
-        root = tree.pages[hashes[0]]
-        assert root.host_groups[0] and root.device_groups[0]
-        assert tree.pages[hashes[-1]].device_groups[0]
+        for _ in range(2):
+            step = scheduler.schedule()
+            assert not step.kv_connector_metadata.store_gpu_blocks
+        assert not scheduler.connector.has_pending_push_work()
+        assert tree.device.protected_sparse
     finally:
         scheduler.shutdown()
 
@@ -928,8 +902,8 @@ def test_abort_mid_prefetch_and_quiescent_wakeup_and_host_spill():
     """Aborted mid-prefetch keeps DMA fences until worker ACK with has_pending_push_work live; Host spill never hangs."""
     scheduler = _make_scheduler("qwen", gpu_blocks=32, cpu_blocks=10)
     try:
-        tree = scheduler.hybrid_tree
-        offload = scheduler.hybrid_offload
+        tree = scheduler.tree_cache
+        offload = scheduler.connector.scheduler_manager
         gpu = scheduler.kv_cache_manager.block_pool
         size = scheduler.block_size
 
@@ -949,7 +923,7 @@ def test_abort_mid_prefetch_and_quiescent_wakeup_and_host_spill():
         scheduler.add_request(req)
         step = scheduler.schedule()
         assert req.status is RequestStatus.WAITING_FOR_REMOTE_KVS
-        assert req.request_id in scheduler.program_admission._native_attempts
+        assert req.request_id in scheduler.requests
         meta = step.kv_connector_metadata
         assert len(meta.load_gpu_blocks) == 3
 
@@ -961,12 +935,11 @@ def test_abort_mid_prefetch_and_quiescent_wakeup_and_host_spill():
         # Loaded GPU destination blocks keep ref_cnt + DMA pins until worker ACK arrives!
         assert gpu.get_num_free_blocks() <= 31 - len(meta.load_gpu_blocks)
         assert all(gpu.dma_pins[bid] > 0 for bid in meta.load_gpu_blocks)
-        assert req.request_id in scheduler.program_admission._native_attempts
+        assert req.request_id in scheduler.requests
 
         _drive_ack(scheduler, step)
         assert req.request_id not in scheduler.requests
-        assert req.request_id not in scheduler.program_admission._native_attempts
-        assert not offload.has_pending_prefetches()
+        assert not offload._active_restore_pairs
         assert all(gpu.dma_pins[bid] == 0 for bid in meta.load_gpu_blocks)
         assert gpu.get_num_free_blocks() == 31
     finally:
@@ -977,9 +950,9 @@ def test_abort_mid_prefetch_and_quiescent_wakeup_and_host_spill():
 def test_reset_releases_restore_pins_and_restores_allocatable_capacity(issued):
     scheduler = _make_scheduler("qwen", gpu_blocks=32, cpu_blocks=32)
     try:
-        tree = scheduler.hybrid_tree
+        tree = scheduler.tree_cache
         cache = scheduler.kv_cache_manager
-        offload = scheduler.hybrid_offload
+        offload = scheduler.connector.scheduler_manager
         gpu, cpu = tree.device.pool, tree.host.pool
         size = scheduler.block_size
         req = _request("remote-reset", (1, 2, 3), 3 * size + 1)
@@ -1011,7 +984,7 @@ def test_reset_releases_restore_pins_and_restores_allocatable_capacity(issued):
         else:
             cache.free(req)
 
-        assert not offload.has_pending_prefetches()
+        assert not offload._active_restore_pairs
         assert not any(tree.has_loading_pair(node, g) for g in tree.mamba)
         assert not any(gpu.dma_pins)
         assert not any(cpu.dma_pins)
@@ -1045,7 +1018,7 @@ def test_restore_capacity_counts_only_unpinned_gpu_dependencies():
         assert shared.ref_cnt == 2
         assert pool.get_num_free_blocks() == 0
         cache.free(req)
-        scheduler.hybrid_offload.release_unused_hits()
+        scheduler.connector.scheduler_manager.release_unused_hits()
         pool.free_blocks([shared, *occupied])
         assert pool.get_num_free_blocks() == 31
     finally:
@@ -1133,8 +1106,8 @@ def test_gemma_4250_block_schedule_microbenchmark(record_property):
             replay.step()
 
         med = median(sched_times)
-        record_property("v4_schedule_median_ms", med)
+        record_property("schedule_median_ms", med)
         assert med < 1.5, f"schedule() median {med:.3f} ms exceeded 1.5 ms"
-        assert scheduler.hybrid_counters["preemptions"] == 0
+        assert all(req.num_preemptions == 0 for req in reqs)
     finally:
         scheduler.shutdown()
