@@ -786,8 +786,14 @@ class HiRadix:
     def forget(self, page: RadixNode) -> None:
         # A vLLM cache invalidation can make an orphaned suffix temporarily
         # unreachable. Keep its routes until its final backed page is gone.
-        while page.parent is not None and not (page.children or page.device_mask or page.host_mask):
+        while page.parent is not None and not (
+            page.children or page.device_mask or page.host_mask or page.sparse_owners
+        ):
             parent = page.parent
+            # Invalidating multiple checkpoints can reach the same dead tip
+            # or ancestor again after an earlier checkpoint detached it.
+            if parent.children.get(page.key) is not page:
+                return
             del parent.children[page.key]
             del self.pages[page.key]
             self.host.refresh(parent)

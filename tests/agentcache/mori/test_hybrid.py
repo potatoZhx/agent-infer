@@ -669,6 +669,30 @@ def test_checkpoint_invalidation_waits_for_last_replica_on_either_tier(lost_grou
     assert tree.pages[hashes[1]].device_groups[0]
 
 
+def test_host_spill_prunes_a_tip_shared_by_multiple_checkpoints():
+    scheduler = _make_scheduler("qwen", gpu_blocks=32, cpu_blocks=2)
+    try:
+        tree = scheduler.tree_cache
+        hashes = [BlockHash(key(1))]
+        host = _seed_tree_tier(tree, hashes, {0: (0,)}, host=True)[0, 0]
+        refs = [_admit_ref(scheduler, name) for name in ("first", "second")]
+        for ref in refs:
+            tree.stamp_checkpoint(ref, hashes, tree.page_size)
+        tip = tree.pages[hashes[0]]
+        assert len(tree._tips_by_node[tip]) == 2
+
+        reserved = tree._reserve_host_pages(1, frozenset())
+
+        assert reserved == [host]
+        assert not tree.root.children
+        assert not tree.pages
+        assert not tree.active_checkpoints
+        assert not tree._deps_by_node_group
+        tree.host.pool.free_blocks(reserved)
+    finally:
+        scheduler.shutdown()
+
+
 def test_inactive_gpu_victim_spills_over_idle_host_leaves():
     scheduler = _make_scheduler("qwen", gpu_blocks=32, cpu_blocks=3)
     try:
