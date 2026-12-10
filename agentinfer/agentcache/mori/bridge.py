@@ -9,6 +9,7 @@ from vllm.v1.request import RequestStatus
 from agentinfer.agentcache.core.scheduler import add_to_native_waiting, admission_settings
 from agentinfer.agentcache.core.vllm_logging import attach_agentinfer_to_vllm_logging
 from agentinfer.agentcache.mori.admission import PROGRAM_STRATEGIES, MoriProgramAdmissionController
+from agentinfer.agentcache.mori.connector import configured_slot_bytes
 from agentinfer.agentcache.mori.ipc import install_core_utility, native_finished_requests
 from agentinfer.agentcache.mori.program_cache import HiRadixProgramCache
 from agentinfer.agentcache.mori.scheduler import MoriAsyncScheduler, MoriScheduler
@@ -37,10 +38,10 @@ class _MoriProgramAdmissionMixin:
                 tree.policy_trace = trace
                 if tree.cache_controller is not None:
                     tree.cache_controller.policy_trace = trace
-                    payload = sum(tensor.size for tensor in kv_cache_config.kv_cache_tensors)
-                    blocks = kv_cache_config.num_blocks
-                    if payload and payload % blocks == 0:
-                        trace.page_bytes = payload // blocks
+                    trace.page_bytes = configured_slot_bytes(kv_cache_config) or None
+            if tree.hybrid is not None and tree.v8 is not None and tree.v8.v9 is not None:
+                tree.v8.v9.physical.page_bytes = configured_slot_bytes(kv_cache_config)
+            if trace is not None:
                 self.program_admission._observe_policy("initial")
             install_core_utility()
             install_mori_timer()

@@ -111,23 +111,30 @@ def require_mori_engine_abi() -> None:
         raise MoriVllmABIError("MORI vLLM ABI: the scheduler or coordinator constructor binding has already changed")
 
 
-def _require_dense_kv_layout(vllm_config, kv_cache_config) -> None:
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+def _require_kv_layout(vllm_config, kv_cache_config) -> None:
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, SlidingWindowSpec
 
     groups = kv_cache_config.kv_cache_groups
-    spec = groups[0].kv_cache_spec if len(groups) == 1 else None
+    full = [g.kv_cache_spec for g in groups if type(g.kv_cache_spec) is FullAttentionSpec]
+    sparse = [g.kv_cache_spec for g in groups if type(g.kv_cache_spec) is not FullAttentionSpec]
+    valid_sparse = all(
+        type(spec) is SlidingWindowSpec or type(spec) is MambaSpec and spec.mamba_cache_mode == "align"
+        for spec in sparse
+    )
     if (
-        spec is None
-        or type(spec) is not FullAttentionSpec
-        or spec.sliding_window is not None
-        or spec.attention_chunk_size is not None
-        or spec.block_size != vllm_config.cache_config.block_size
+        len(full) != 1
+        or full[0].sliding_window is not None
+        or full[0].attention_chunk_size is not None
+        or (not sparse and full[0].block_size != vllm_config.cache_config.block_size)
+        or not valid_sparse
         or not vllm_config.cache_config.enable_prefix_caching
         or vllm_config.speculative_config is not None
     ):
-        raise ValueError(
-            "MORI requires one dense full-attention group using native block-size prefix caching without speculation"
-        )
+        if not sparse:
+            raise ValueError(
+                "MORI requires one dense full-attention group using native block-size prefix caching without speculation"
+            )
+        raise ValueError("MORI requires prefix-cached Full attention with optional SWA or align-mode Mamba groups")
 
 
 def install_mori_request_preprocessing() -> None:
@@ -188,7 +195,11 @@ def install_mori_inline_eviction_writeback() -> None:
         if tree is None:
             return
         controller = tree.cache_controller
-        if controller is None or connector.scheduler_manager is not controller:
+        if (
+            controller is None
+            or getattr(tree, "hybrid", None) is not None
+            or connector.scheduler_manager is not controller
+        ):
             return
         runner = executor.driver_worker.worker.model_runner
         worker_connector = getattr(runner.kv_connector, "kv_connector", None)
@@ -237,7 +248,7 @@ def install_mori_inline_eviction_writeback() -> None:
                         and isinstance(getattr(worker, "_load_hwm", None), int)
                         and isinstance(getattr(worker, "_load_events", None), list)
                         and getattr(worker_connector.get_transfer_results, "__func__", None)
-                        is KVConnectorBase_V1.get_transfer_results
+                        is MoriCPUOffloadConnector.get_transfer_results
                         and getattr(worker_connector.get_block_ids_with_load_errors, "__func__", None)
                         is KVConnectorBase_V1.get_block_ids_with_load_errors
                     ):
@@ -388,7 +399,7 @@ def mori_gpu_constructors(vllm_config, kv_cache_config) -> Iterator[None]:
 
     with _CONSTRUCTION_LOCK:
         require_mori_engine_abi()
-        _require_dense_kv_layout(vllm_config, kv_cache_config)
+        _require_kv_layout(vllm_config, kv_cache_config)
         native = scheduler.KVCacheManager
 
         def make_manager(*args, **kwargs):

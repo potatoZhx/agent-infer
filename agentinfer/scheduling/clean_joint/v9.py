@@ -48,6 +48,9 @@ class PhysicalSeconds:
     context_pages: int = 0
     new_pages: int = 0
 
+    def admission_gain(self, remaining, first, decode_width):
+        return min(remaining, first) * self.t0 / max(1, decode_width)
+
     def prefill(self, tokens):
         return self.s_pf * quadratic_prefill_cost(tokens)
 
@@ -90,8 +93,7 @@ class PhysicalSeconds:
 
 class Latency:
     def __init__(self):
-        self.buckets = Counter()
-        self.maximum = 0
+        self.buckets, self.maximum = Counter(), 0
 
     def observe(self, ns):
         self.buckets[int(log2(max(1, ns)) * 16)] += 1
@@ -100,8 +102,7 @@ class Latency:
     def summary(self):
         buckets = sorted(self.buckets)
         counts = list(accumulate(self.buckets[b] for b in buckets))
-        total = counts[-1] if counts else 0
-        values = {"count": total, "max": self.maximum}
+        values = {"count": (total := counts[-1] if counts else 0), "max": self.maximum}
         for name, rank in (("p50", total * 0.5), ("p95", total * 0.95), ("p99", total * 0.99)):
             upper = 2 ** ((buckets[bisect_left(counts, rank)] + 1) / 16) if total else 0
             values[name] = min(self.maximum, round(upper))

@@ -5,18 +5,19 @@
 
 from __future__ import annotations
 
-from bisect import insort
+from bisect import bisect_left, insort
 from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field, replace
 from heapq import heapify, heappop, heappush
 from itertools import chain, count, islice
+from math import expm1
 from operator import itemgetter, length_hint
 from time import perf_counter_ns, thread_time_ns
 from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
 
-from agentinfer.agentcache.mori.programs import CacheClass, MoriProgramRegistry
+from agentinfer.agentcache.mori.programs import CacheClass, MoriProgramRegistry, request_program
 from agentinfer.scheduling.clean_joint.v8 import acting_densities
 from agentinfer.scheduling.domain import ProgramRef
 
@@ -199,7 +200,8 @@ class _V8Index:
                 self.native_acting.add(ref)
             spell = self.spells[ref] = next(self.sequence)
             for scale in range(2):
-                deadline = program.acting_since + program.hold_s * (scale + 1) / 2
+                hold = program.hold_s if self.v9 is None else min(program.hold_s, self.v9.h_hbm / 2)
+                deadline = program.acting_since + hold * (scale + 1) / 2
                 heappush(self.expiry[scale], (deadline, spell, ref))
                 self._heat(ref, scale, True)
 
@@ -316,7 +318,7 @@ class _V8Index:
             for bucket in buckets:
                 if bucket.released or (not bucket.dev_backed and not bucket.dev_unbacked and not bucket.host_only):
                     continue
-                tier, density, cb, _, _ = policy.tier_costs(bucket)
+                tier, density, cb, _, _, _ = policy.quoted_costs(bucket)
                 if 0 < tier < 3:
                     device.append((tier, density, cb, bucket))
             device.sort(key=_DEV_QUOTE_KEY)
@@ -333,7 +335,7 @@ class _V8Index:
                 or (not bucket.dev_backed and not bucket.dev_unbacked and not bucket.host_only)
             ):
                 continue
-            tier, density, cb, ch, _ = policy.tier_costs(bucket)
+            tier, density, cb, ch, _, _ = policy.quoted_costs(bucket)
             if 0 < tier < 3:
                 row = (tier, density, cb, bucket)
                 device.append(row) if sort else insort(device, row, key=_DEV_QUOTE_KEY)
@@ -352,7 +354,7 @@ class _V8Index:
         for bucket in self.reclaimable or self.buckets.values():
             if bucket.released or (not bucket.dev_backed and not bucket.dev_unbacked and not bucket.host_only):
                 continue
-            tier, _, _, ch, _ = self.v9.tier_costs(bucket)
+            tier, _, _, ch, _, _ = self.v9.quoted_costs(bucket)
             if tier < 3:
                 host.append((tier, ch, bucket))
         host.sort(key=_HOST_QUOTE_KEY)
@@ -443,7 +445,8 @@ class _V8Index:
 
     def _retention(self, bucket, host, backed=False):
         if self.v9 is not None:
-            return self.v9.retention(bucket, host, backed)
+            tier, density, _, ch, _, _ = self.v9.quoted_costs(bucket)
+            return tier, ch if host else density
         retention = 1
         density = 0.0
         live = 0
@@ -486,6 +489,493 @@ class _V8Index:
         )
 
 
+@dataclass(slots=True, eq=False)
+class CompressedHybridNode:
+    parent: CompressedHybridNode | None
+    start: int
+    keys: tuple[bytes, ...]
+    length: int
+    children: dict[bytes, CompressedHybridNode] = field(default_factory=dict)
+    full_device: dict[int, list[KVCacheBlock | None]] = field(default_factory=dict)
+    full_host: dict[int, list[KVCacheBlock | None]] = field(default_factory=dict)
+    sparse_checkpoints: dict[int, HybridCheckpoint] = field(default_factory=dict)
+    device_mask: int = 0
+    mixed_mask: int = 0
+    full_device_mask: int = 0
+    full_mixed_mask: int = 0
+    checkpoint_count: int = 0
+    checkpoint_mask: int = 0
+
+    @property
+    def end(self):
+        return self.start + self.length
+
+
+@dataclass(slots=True, eq=False)
+class HybridCheckpoint:
+    edge: CompressedHybridNode
+    units: int
+    sparse_deps: dict[tuple[int, int], list[KVCacheBlock | None]]
+    program: ProgramRef | None
+    device_missing: int
+    mixed_missing: int = 0
+    storing: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class HybridPrefix:
+    L: int
+    T: int
+    full_boundary: int
+    path: tuple[CompressedHybridNode, ...] = ()
+    local: HybridCheckpoint | None = None
+    mixed: HybridCheckpoint | None = None
+
+
+class HybridRadix:
+    """Compressed topology over a single native physical pool in each tier."""
+
+    def __init__(self, tree, managers, hash_size):
+        from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+
+        self.tree = tree
+        self.hash_size = hash_size
+        self.managers = managers
+        self.full_groups = tuple(i for i, m in enumerate(managers) if isinstance(m.kv_cache_spec, FullAttentionSpec))
+        self.sparse_groups = tuple(i for i in range(len(managers)) if i not in self.full_groups)
+        (self.full_group,) = self.full_groups
+        self.stride = managers[self.full_group].block_size // hash_size
+        self.mamba = any(isinstance(managers[g].kv_cache_spec, MambaSpec) for g in self.sparse_groups)
+        self.root = CompressedHybridNode(None, 0, (), 0)
+        self.slots = ({}, {})
+        self.ready = (set(), set())
+        self.cache = OrderedDict()
+        self.pin_epoch = 0
+        self.confirmed = {}
+        self.admission_miss = None
+        self.checkpoints = set()
+        self.restore_disabled = set()
+        self.restore_mismatches = {}
+        self._hot_cache = None
+
+    @property
+    def revision(self):
+        return self.tree.device.prefix_epoch, self.tree.host.prefix_epoch, self.pin_epoch
+
+    @staticmethod
+    def _match(keys, node, limit):
+        end = min(limit, node.end)
+        start = node.start
+        if keys[end - 1] == node.keys[end - start - 1]:
+            return end
+        return start + bisect_left(range(end - start), True, key=lambda i: keys[start + i] != node.keys[i])
+
+    def _node(self, parent, keys, start, end):
+        node = CompressedHybridNode(parent, start, tuple(keys[start:end]), end - start)
+        node.full_device[self.full_group] = [None] * (end // self.stride - start // self.stride)
+        node.full_host[self.full_group] = node.full_device[self.full_group].copy()
+        parent.children[node.keys[0]] = node
+        return node
+
+    def _split(self, edge, at):
+        parent = self._node(edge.parent, edge.keys, 0, at - edge.start)
+        parent.start = edge.start
+        parent.checkpoint_count = edge.checkpoint_count
+        parent.children[edge.keys[at - edge.start]] = edge
+        self._move(edge, parent, at)
+        edge.keys = edge.keys[at - edge.start : edge.length]
+        edge.length = edge.end - at
+        edge.start = at
+        edge.parent = parent
+        return parent
+
+    def _move(self, source, target, end):
+        n = end // self.stride - source.start // self.stride
+        shift = source.start - target.start
+        for tier, attr in enumerate(("full_device", "full_host")):
+            from_slots = getattr(source, attr)[self.full_group]
+            to_slots = getattr(target, attr)[self.full_group]
+            offset = source.start // self.stride - target.start // self.stride
+            to_slots[offset:] = from_slots[:n]
+            for i, block in enumerate(from_slots[:n], offset):
+                if block is not None:
+                    self.slots[tier][block.block_id][0] = (target, i + target.start // self.stride)
+            del from_slots[:n]
+        for attr in ("full_device_mask", "full_mixed_mask"):
+            mask = getattr(source, attr)
+            offset = source.start // self.stride - target.start // self.stride
+            setattr(target, attr, getattr(target, attr) | ((mask & ((1 << n) - 1)) << offset))
+            setattr(source, attr, mask >> n)
+        for attr in ("device_mask", "mixed_mask", "checkpoint_mask"):
+            mask = getattr(source, attr)
+            width = end - source.start
+            setattr(target, attr, getattr(target, attr) | ((mask & ((1 << width) - 1)) << shift))
+            setattr(source, attr, mask >> width)
+        for units, cp in tuple(source.sparse_checkpoints.items()):
+            if units <= end:
+                cp.edge = target
+                target.sparse_checkpoints[units] = source.sparse_checkpoints.pop(units)
+                source.checkpoint_count -= 1
+
+    def insert(self, keys, end):
+        parent, path, start = self.root, [], 0
+        while start < end:
+            edge = parent.children.get(keys[start])
+            if edge is None:
+                if parent is self.root or parent.children:
+                    edge = self._node(parent, keys, start, end)
+                else:
+                    parent.keys = (*parent.keys[: parent.length], *keys[start:end])
+                    parent.length = end - parent.start
+                    slots = end // self.stride - start // self.stride
+                    parent.full_device[self.full_group].extend([None] * slots)
+                    parent.full_host[self.full_group].extend([None] * slots)
+                    break
+            match = self._match(keys, edge, end)
+            if match < min(end, edge.end):
+                edge = self._split(edge, match)
+            path.append(edge)
+            start, parent = min(match, end), edge
+        return path
+
+    def _full(self, edge, index, block, tier):
+        offset = index - edge.start // self.stride
+        device, host = edge.full_device[self.full_group], edge.full_host[self.full_group]
+        slots = host if tier else device
+        if slots[offset] is block:
+            return
+        mapping = self.slots[tier]
+        if (old := slots[offset]) is not None:
+            mapping.pop(old.block_id, None)
+            self.ready[tier].discard(old.block_id)
+        slots[offset] = block
+        if block is not None:
+            mapping[block.block_id] = [(edge, index)]
+            if not block.ref_cnt:
+                self.ready[tier].add(block.block_id)
+        bit = 1 << offset
+        edge.full_device_mask = (edge.full_device_mask & ~bit) | (bit if device[offset] else 0)
+        edge.full_mixed_mask = (edge.full_mixed_mask & ~bit) | (bit if device[offset] or host[offset] else 0)
+        self._changed(tier)
+
+    def _changed(self, tier):
+        index = self.tree.host if tier else self.tree.device
+        index.prefix_epoch += 1
+
+    def _flags(self, cp):
+        edge = cp.edge
+        bit = 1 << (cp.units - edge.start - 1)
+        edge.device_mask = (edge.device_mask & ~bit) | (bit if not cp.device_missing else 0)
+        edge.mixed_mask = (edge.mixed_mask & ~bit) | (bit if not cp.mixed_missing else 0)
+
+    def _sparse(self, cp, pos, block, tier):
+        pair = cp.sparse_deps[pos]
+        if pair[tier] is block:
+            return
+        mapping = self.slots[tier]
+        if (old := pair[tier]) is not None:
+            refs = mapping[old.block_id]
+            refs.remove((cp, pos))
+            if not refs:
+                del mapping[old.block_id]
+                self.ready[tier].discard(old.block_id)
+        cp.mixed_missing -= not any(pair)
+        cp.device_missing -= pair[0] is None
+        pair[tier] = block
+        cp.device_missing += pair[0] is None
+        cp.mixed_missing += not any(pair)
+        if block is not None:
+            mapping.setdefault(block.block_id, []).append((cp, pos))
+            if not block.ref_cnt:
+                self.ready[tier].add(block.block_id)
+        self._flags(cp)
+        self._changed(tier)
+
+    def publish(self, request, endpoint, tables, *, tier=0, cp=None):
+        units = endpoint // self.hash_size
+        path = self.insert(request.block_hashes, units)
+        edge = path[-1]
+        device_null = self.tree.device.pool.null_block
+        sparse = {
+            (g, i): block
+            for g in self.sparse_groups
+            for i, block in enumerate(tables[g])
+            if block is not None and block is not device_null and not block.is_null
+        }
+        if cp is None:
+            cp = edge.sparse_checkpoints.get(units)
+        if cp is None:
+            deps = dict.fromkeys(sparse)
+            cp = HybridCheckpoint(
+                edge, units, {pos: [None, None] for pos in deps}, request_program(request), len(deps), len(deps)
+            )
+            edge.sparse_checkpoints[units] = cp
+            edge.checkpoint_mask |= 1 << (units - edge.start - 1)
+            self.checkpoints.add(cp)
+            for node in path:
+                node.checkpoint_count += 1
+        for node in path:
+            for i in range(node.start // self.stride, min(node.end, units) // self.stride):
+                block = tables[self.full_group][i]
+                slots = (node.full_host if tier else node.full_device)[self.full_group]
+                if block is not None and not block.is_null and slots[i - node.start // self.stride] is None:
+                    self._full(node, i, block, tier)
+        for pos, block in sparse.items():
+            if pos in cp.sparse_deps and cp.sparse_deps[pos][tier] is None:
+                self._sparse(cp, pos, block, tier)
+        return cp
+
+    def _reachable(self, edge, stop, mask):
+        start = edge.start // self.stride
+        n = stop // self.stride - start
+        missing = ~mask & ((1 << n) - 1)
+        if not missing:
+            return stop
+        return (start + (missing & -missing).bit_length() - 1) * self.stride
+
+    def probe(self, keys, max_tokens):
+        limit = min(len(keys), max_tokens // self.hash_size)
+        node, at, path = self.root, 0, []
+        local_units = mixed_units = full = 0
+        local = mixed = None
+        device_open = mixed_open = True
+        while at < limit and mixed_open and (edge := node.children.get(keys[at])) is not None:
+            stop = self._match(keys, edge, limit)
+            path.append(edge)
+            if device_open:
+                full = self._reachable(edge, stop, edge.full_device_mask)
+                hits = (edge.device_mask & ((1 << max(0, full - at)) - 1)).bit_length()
+                if hits:
+                    local_units, local = at + hits, edge.sparse_checkpoints[at + hits]
+                device_open = full == stop
+            reached = self._reachable(edge, stop, edge.full_mixed_mask)
+            hits = (edge.mixed_mask & ((1 << max(0, reached - at)) - 1)).bit_length()
+            if hits:
+                mixed_units, mixed = at + hits, edge.sparse_checkpoints[at + hits]
+            mixed_open = reached == stop
+            if stop < edge.end:
+                break
+            at, node = stop, edge
+        size = self.hash_size
+        return HybridPrefix(
+            local_units * size, mixed_units * size, full // self.stride * self.stride * size, tuple(path), local, mixed
+        )
+
+    def lookup(self, request):
+        key = request.request_id
+        cached = self.cache.get(key)
+        revision = self.revision
+        ceiling = request.num_tokens - 1
+        if cached is not None and cached[:2] == (revision, ceiling):
+            return cached[2]
+        prefix = (
+            HybridPrefix(0, 0, 0) if request.skip_reading_prefix_cache else self.probe(request.block_hashes, ceiling)
+        )
+        self.cache[key] = revision, ceiling, prefix
+        self.cache.move_to_end(key)
+        if len(self.cache) > 2048:
+            self.cache.popitem(last=False)
+        return prefix
+
+    def tables(self, prefix, *, mixed=False):
+        cp = prefix.mixed if mixed else prefix.local
+        pool = self.tree.device.pool
+        groups = tuple([] for _ in self.managers)
+        if cp is None:
+            return groups
+        units = cp.units
+        for edge in prefix.path:
+            n = min(units, edge.end) // self.stride - edge.start // self.stride
+            for d, h in zip(edge.full_device[self.full_group][:n], edge.full_host[self.full_group][:n], strict=True):
+                groups[self.full_group].append(d if d is not None else h)
+            if edge.end >= units:
+                break
+        for g in self.sparse_groups:
+            size = self.managers[g].block_size
+            groups[g].extend([pool.null_block] * ((units * self.hash_size + size - 1) // size))
+        for (g, i), (d, h) in cp.sparse_deps.items():
+            groups[g][i] = d if d is not None else h
+        return groups
+
+    def pin_changed(self, tier, block, *, ready):
+        if block.block_id in self.slots[tier]:
+            action = self.ready[tier].add if ready else self.ready[tier].discard
+            action(block.block_id)
+            self.pin_epoch += 1
+
+    def free_uncached(self, tier):
+        pool = self.tree.host.pool if tier else self.tree.device.pool
+        return pool.get_num_free_blocks() - len(self.ready[tier])
+
+    def hot_slots(self, index):
+        if index is None or not index.scale or not index.hot[index.scale - 1]:
+            self._hot_cache = None
+            return frozenset()
+        refs = frozenset(index.hot[index.scale - 1])
+        key = (self.revision, index.scale, refs, len(self.checkpoints))
+        if self._hot_cache is not None and self._hot_cache[0] == key:
+            return self._hot_cache[1]
+        protected = set()
+        for cp in self.checkpoints:
+            if cp.program not in refs or cp.device_missing:
+                continue
+            protected.update(pair[0].block_id for pair in cp.sparse_deps.values())
+            edge = cp.edge
+            while edge.parent is not None:
+                stop = min(cp.units, edge.end) // self.stride - edge.start // self.stride
+                protected.update(b.block_id for b in edge.full_device[self.full_group][:stop] if b is not None)
+                edge = edge.parent
+        result = frozenset(protected)
+        self._hot_cache = (key, result, len(result & self.ready[0]))
+        return result
+
+    def hot_ready_count(self, index, hot):
+        if not hot:
+            return 0
+        if self._hot_cache is not None and self._hot_cache[1] is hot:
+            return self._hot_cache[2]
+        return len(hot & self.ready[0])
+
+    def eviction_quote(self, needed, hot, policy):
+        price, covered = 0.0, 0
+        pool = self.tree.device.pool
+        full_live_cache: dict[HybridCheckpoint, bool] = {}
+        unit_cost_cache: dict[tuple[HybridCheckpoint, bool, bool], float] = {}
+        cursor = pool.free_block_queue.fake_free_list_head.next_free_block
+        while cursor is not None and cursor.next_free_block is not None and covered < needed:
+            if cursor.block_id in self.ready[0] and cursor.block_id not in hot:
+                owner, at = self.slots[0][cursor.block_id][0]
+                is_sparse = not isinstance(owner, CompressedHybridNode)
+                if not is_sparse:
+                    cp = next((cp for u, cp in owner.sparse_checkpoints.items() if u >= (at + 1) * self.stride), None)
+                    backed = owner.full_host[self.full_group][at - owner.start // self.stride] is not None
+                else:
+                    cp = owner
+                    backed = cp.sparse_deps[at][1] is not None
+                if cp is not None:
+                    cost_key = (cp, backed, is_sparse)
+                    unit_cost = unit_cost_cache.get(cost_key)
+                    if unit_cost is None:
+                        unit_cost = 0.0
+                        if (
+                            self.tree.placement.has_program(cp.program)
+                            and (prog := policy.index.factors.for_program(cp.program)) is not None
+                        ):
+                            age = (
+                                max(0.0, policy.index.now - prog.acting_since) if prog.acting_since is not None else 0.0
+                            )
+                            hazard = prog.hazard if prog.turns_observed >= 2 else policy.state.hazard
+                            hit = 1.0 if prog.acting_since is None else -expm1(-hazard.rate(age) * policy.h_hbm)
+                            tokens = cp.units * self.hash_size
+                            cost = policy.physical.transfer(1, self.tree.page_size, "h2d")
+                            if not backed:
+                                previous = max(
+                                    (u for u in cp.edge.sparse_checkpoints if u < cp.units), default=cp.edge.start
+                                )
+                                full_live = full_live_cache.get(cp)
+                                if full_live is None:
+                                    full_live = self.full_is_live(cp)
+                                    full_live_cache[cp] = full_live
+                                previous_tokens = (
+                                    previous * self.hash_size if is_sparse else tokens - self.tree.page_size
+                                )
+                                cost = self.cliff_delta(
+                                    cp, full_live, previous_tokens, policy.physical.prefill, is_sparse
+                                )
+                            unit_cost = hit * cost
+                        unit_cost_cache[cost_key] = unit_cost
+                    price += unit_cost
+                covered += 1
+            cursor = cursor.next_free_block
+        return price if covered >= needed else float("inf")
+
+    def full_is_live(self, cp):
+        edge = cp.edge
+        while edge.parent is not None:
+            stop = min(cp.units, edge.end)
+            if self._reachable(edge, stop, edge.full_mixed_mask) != stop:
+                return False
+            edge = edge.parent
+        return True
+
+    def cliff_delta(self, cp, full_live, previous_tokens, prefill, sparse=True):
+        if not full_live:
+            return 0.0
+        loss = prefill(cp.units * self.hash_size) - prefill(previous_tokens)
+        return loss / (len(cp.sparse_deps) if sparse else 1)
+
+    def _trim(self, edge):
+        if edge.children:
+            return
+        last = edge.full_mixed_mask.bit_length()
+        end = max((edge.start // self.stride + last) * self.stride, edge.start + edge.checkpoint_mask.bit_length())
+        if end > edge.start:
+            edge.length = end - edge.start
+            for slots in (edge.full_device, edge.full_host):
+                del slots[self.full_group][end // self.stride - edge.start // self.stride :]
+            return
+        parent = edge.parent
+        del parent.children[edge.keys[0]]
+        if parent is not self.root and len(parent.children) == 1:
+            (child,) = parent.children.values()
+            old_length = parent.length
+            parent.keys = (*parent.keys[:old_length], *child.keys[: child.length])
+            parent.length += child.length
+            self._move(child, parent, child.end)
+            parent.children = child.children
+            for grandchild in parent.children.values():
+                grandchild.parent = parent
+        elif parent is not self.root and not parent.children:
+            self._trim(parent)
+
+    def _drop_checkpoint(self, cp):
+        edge = cp.edge
+        del edge.sparse_checkpoints[cp.units]
+        bit = 1 << (cp.units - edge.start - 1)
+        edge.checkpoint_mask &= ~bit
+        self.checkpoints.remove(cp)
+        ancestor = edge
+        while ancestor is not self.root:
+            ancestor.checkpoint_count -= 1
+            ancestor = ancestor.parent
+        # A later checkpoint or a fork still needs the Full span.
+        reap_full = not edge.children and edge.checkpoint_mask < bit
+        previous = edge.start + (edge.checkpoint_mask & (bit - 1)).bit_length()
+        blocks = []
+        for pos, pair in cp.sparse_deps.items():
+            for tier, block in enumerate(pair):
+                if block is not None:
+                    self._sparse(cp, pos, None, tier)
+                    if block.block_id not in self.slots[tier]:
+                        blocks.append((tier, block))
+        if reap_full:
+            for tier, groups in enumerate((edge.full_device, edge.full_host)):
+                for i in range(previous // self.stride, cp.units // self.stride):
+                    if (block := groups[self.full_group][i - edge.start // self.stride]) is not None:
+                        self._full(edge, i, None, tier)
+                        blocks.append((tier, block))
+        self._trim(edge)
+        for tier, block in blocks:
+            pool = self.tree.host.pool if tier else self.tree.device.pool
+            pool.discard_hybrid_hash(block)
+
+    def remove(self, tier, block):
+        for owner, index in tuple(self.slots[tier].get(block.block_id, ())):
+            if isinstance(owner, CompressedHybridNode):
+                self._full(owner, index, None, tier)
+                self._trim(owner)
+            elif owner in self.checkpoints:
+                self._sparse(owner, index, None, tier)
+                if owner.mixed_missing and not owner.storing:
+                    self._drop_checkpoint(owner)
+
+    def reset_tier(self, tier):
+        pool = self.tree.host.pool if tier else self.tree.device.pool
+        for slot in tuple(self.slots[tier]):
+            self.remove(tier, pool.blocks[slot])
+        self._changed(tier)
+
+
 class HiRadix:
     """Maintain cached prefix topology independently of the two block pools.
 
@@ -495,6 +985,7 @@ class HiRadix:
     """
 
     v8: _V8Index | None = None
+    hybrid: HybridRadix | None = None
 
     def __init__(self, gpu: MoriBlockPool, cpu: MoriBlockPool, page_size: int):
         self.placement = MoriProgramRegistry()
@@ -672,6 +1163,7 @@ class HiRadix:
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
         cpu_capacity_per_rank: int,
+        hash_size: int | None = None,
     ) -> HiRadix:
         """Create the CPU controller and share its single physical pool."""
         from agentinfer.agentcache.mori.offload import MoriHiCacheController
@@ -683,7 +1175,7 @@ class HiRadix:
                 kv_cache_config,
                 cpu_capacity_per_rank,
                 scheduler_block_size=page_size,
-                hash_block_size=page_size,
+                hash_block_size=hash_size or page_size,
             )
         controller.bind_gpu_block_pool(gpu)
         tree = cls(gpu, controller.cpu_block_pool, page_size)
@@ -715,7 +1207,7 @@ class HiRadix:
 
     def has_inflight_stores(self) -> bool:
         controller = self.cache_controller
-        return bool(controller and controller._in_flight_store_gpu_blocks)
+        return bool(controller and (controller._in_flight_store_gpu_blocks or controller.hybrid_pending()))
 
     def eviction_blocks_pending(self, blocks: tuple[int, ...]) -> bool:
         return self.cache_controller is not None and self.cache_controller.eviction_blocks_pending(blocks)
@@ -956,11 +1448,7 @@ class HiRadix:
             key = owner if policy is None else (owner, backed is not None)
             rank = owner_priorities.get(key)
             if rank is None:
-                rank = owner_priorities[key] = (
-                    index._retention(owner, False, backed is not None)
-                    if policy is None
-                    else policy.retention(owner, False, backed is not None)
-                )
+                rank = owner_priorities[key] = index._retention(owner, False, backed is not None)
             retention, density = rank
             if protect_live and retention >= 3:
                 return None
@@ -1001,7 +1489,7 @@ class HiRadix:
                 else:
                     for bucket in index.reclaimable:
                         if bucket.host_leaves:
-                            retention, price = policy.retention(bucket, True, False)
+                            retention, price = index._retention(bucket, True)
                             hot = index.scale and (bucket.full if index.scale == 2 else bucket.half)
                             if context.hbm_return and retention >= 3 or cold_only and hot:
                                 continue
@@ -1074,7 +1562,7 @@ class HiRadix:
                     continue
                 for backed, leaves in enumerate(bucket.dev_leaves):
                     if leaves:
-                        retention, price = policy.retention(bucket, False, bool(backed))
+                        retention, price = index._retention(bucket, False, bool(backed))
                         if protect_live and retention >= 3:
                             continue
                         owner_priorities[bucket, bool(backed)] = retention, price
@@ -1138,7 +1626,7 @@ class HiRadix:
                 if length_hint(stream):
                     heappush(heap, (key, None, sequence, stream, None, None))
             if policy is not None and len(ids) == len(page.device) == 1 and shortage > 0 and not extra_batch:
-                retention, _, cb, _, cold = policy.tier_costs(owner)
+                retention, _, cb, _, cold, _ = policy.quoted_costs(owner)
                 store_cost = write_cost + cb
                 direct_cold = (
                     retention < 2 and backed is None and (controller is None or cold < store_cost) and cold_safe(page)
@@ -1273,7 +1761,7 @@ class HiRadix:
                         )
                         discard_cold = False
                         if policy is not None and retention < 2:
-                            _, _, cb, _, c_cold = policy.tier_costs(owner)
+                            _, _, cb, _, c_cold, _ = policy.quoted_costs(owner)
                             c_store = float("inf")
                             if controller and (host_free or victim is not None):
                                 c_store = write_cost + cb
@@ -2020,6 +2508,7 @@ class _TierIndex:
     def __init__(self, tree: HiRadix, pool: MoriBlockPool, *, host: bool):
         self.tree = tree
         self.pool = pool
+        self.prefix_epoch = 0
         self.host = host
         self.by_id: dict[int, RadixNode] = {}
         self.unused: OrderedDict[int, None] = OrderedDict()
@@ -2298,6 +2787,8 @@ class _TierIndex:
                         observe_leaf(promote)
 
     def free_uncached(self) -> int:
+        if self.tree.hybrid is not None:
+            return self.tree.hybrid.free_uncached(int(self.host))
         return len(self.unused)
 
     def allocation_ids(self, count: int) -> list[int]:

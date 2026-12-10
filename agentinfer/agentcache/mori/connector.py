@@ -4,13 +4,21 @@
 
 from __future__ import annotations
 
+from collections import deque
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
+from queue import SimpleQueue
+from threading import Thread
 from typing import NamedTuple
 
 import numpy as np
 import torch
 from vllm.config import CUDAGraphMode
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorBase_V1,
+    KVConnectorRole,
+    KVConnectorTransferResults,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (
     DEFAULT_CPU_CAPACITY_BYTES,
     SimpleCPUOffloadConnector,
@@ -20,7 +28,7 @@ from vllm.platforms import current_platform
 from vllm.v1.kv_offload.cpu.swap_blocks_triton import MIN_N, swap_blocks_batch
 from vllm.v1.simple_kv_offload.copy_backend import DmaCopyBackend
 from vllm.v1.simple_kv_offload.cuda_mem_ops import BatchMemcpyParams, copy_blocks
-from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadMetadata
+from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadMetadata, SimpleCPUOffloadWorkerMetadata
 from vllm.v1.simple_kv_offload.worker import SimpleCPUOffloadWorker
 
 # vLLM installs the worker's INFO handler on its logger namespace.
@@ -93,10 +101,121 @@ class _DenseLayerLoad(NamedTuple):
     strides: np.ndarray
 
 
+def configured_slot_bytes(kv_cache_config) -> int:
+    """Count the distinct block-strided regions in vLLM's packed allocation."""
+    seen = {}
+    n = kv_cache_config.num_blocks
+    for tensor in kv_cache_config.kv_cache_tensors:
+        if tensor.host_resident:
+            continue
+        stride = tensor.block_stride
+        span = n * stride
+        if tensor.layer_stride >= span:
+            for offset in range(tensor.offset, tensor.offset + len(tensor.layers) * tensor.layer_stride, span):
+                if seen.setdefault(offset, stride) != stride:
+                    raise ValueError("MORI aliased DMA regions disagree on their slot stride")
+        elif seen.setdefault(0, stride) != stride:
+            raise ValueError("MORI packed DMA regions disagree on their slot stride")
+    return sum(seen.values())
+
+
+def validate_dma_layout(load, store, load_stream, store_stream):
+    if (
+        load.num_layers != store.num_layers
+        or not np.array_equal(load.bpb, store.bpb)
+        or not np.array_equal(load.src_bases, store.dst_bases)
+        or not np.array_equal(load.dst_bases, store.src_bases)
+        or load.stream_handle != load_stream.cuda_stream
+        or store.stream_handle != store_stream.cuda_stream
+    ):
+        raise ValueError("MORI H2D/D2H DMA layouts disagree")
+    return int(load.bpb.sum())
+
+
+@dataclass
+class HybridWorkerMetadata(SimpleCPUOffloadWorkerMetadata):
+    failed_store_events: set[int] = field(default_factory=set)
+    workers_by_store: dict[int, set[int]] = field(default_factory=dict)
+    dma_samples: dict[tuple[str, int], tuple[int, float]] = field(default_factory=dict)
+
+    def aggregate(self, other):
+        result = super().aggregate(other)
+        workers = {ticket: ranks.copy() for ticket, ranks in self.workers_by_store.items()}
+        for ticket, ranks in getattr(other, "workers_by_store", {}).items():
+            workers.setdefault(ticket, set()).update(ranks)
+        samples = self.dma_samples.copy()
+        for ticket, sample in getattr(other, "dma_samples", {}).items():
+            if ticket not in samples or sample[1] > samples[ticket][1]:
+                samples[ticket] = sample
+        return HybridWorkerMetadata(
+            result.completed_store_events,
+            self.failed_store_events | getattr(other, "failed_store_events", set()),
+            workers,
+            samples,
+        )
+
+
+class TimedDmaEvent(NamedTuple):
+    start: torch.Event
+    end: torch.Event
+    slots: int
+
+    def query(self):
+        return self.end.query()
+
+
+class SplitDmaCopyBackend(DmaCopyBackend):
+    def __init__(self, native, device):
+        super().__init__()
+        self._store_params, self._load_params = native._store_params, native._load_params
+        self._store_stream, self._load_stream = native._store_stream, native._load_stream
+        self._load_queue, self._store_queue = SimpleQueue(), SimpleQueue()
+        self._load_thread = Thread(target=self._run, args=(self._load_queue, device, self._load_stream), daemon=True)
+        self._store_thread = Thread(target=self._run, args=(self._store_queue, device, self._store_stream), daemon=True)
+        self._load_thread.start()
+        self._store_thread.start()
+
+    def launch_copy(self, src_blocks, dst_blocks, is_store, event_idx, events_list, wait_event=None):
+        queue, params = (self._store_queue, self._store_params) if is_store else (self._load_queue, self._load_params)
+        queue.put((src_blocks, dst_blocks, params, event_idx, events_list, wait_event))
+
+    @staticmethod
+    def _run(queue, device, stream):
+        current_platform.set_device(device)
+        while (job := queue.get()) is not None:
+            source, target, params, ticket, completions, fence = job
+            try:
+                if fence is not None:
+                    stream.wait_event(fence)
+                start = torch.Event(enable_timing=True)
+                start.record(stream)
+                copy_blocks(source, target, params)
+                end = torch.Event(enable_timing=True)
+                end.record(stream)
+                done = TimedDmaEvent(start, end, len(source))
+            except Exception:
+                logger.exception("MORI hybrid DMA submission failed for ticket %s", ticket)
+                # Earlier descriptors in a failed submission may still be in flight.
+                stream.synchronize()
+                done = None
+            completions.append((ticket, done))
+
+    def shutdown(self):
+        if not self._shutdown:
+            self._shutdown = True
+            self._load_queue.put(None)
+            self._store_queue.put(None)
+            self._load_thread.join()
+            self._store_thread.join()
+            self._load_stream.synchronize()
+            self._store_stream.synchronize()
+
+
 class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
     """Connect the tree's scheduler-side controller to the native DMA worker."""
 
     mori_batch_loads = True
+    hybrid = False
     _layerwise_loads = False
     _triton_writeback = False
     _fence_previous_forward = True
@@ -129,12 +248,25 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
         if self.cpu_capacity_per_rank <= 0:
             raise ValueError("MORI CPU offloading requires a positive per-rank CPU capacity")
 
-        self._layerwise_loads = options.get("mori_layerwise_loads", False)
+        self.hybrid = kv_cache_config is not None and len(kv_cache_config.kv_cache_groups) > 1
+        self.slot_bytes = configured_slot_bytes(kv_cache_config) if kv_cache_config is not None else 0
+        self.writeback_bytes = options.get("mori_writeback_bytes", 128 << 20)
+        if self.hybrid and (type(self.writeback_bytes) is not int or not 0 < self.writeback_bytes <= 256 << 20):
+            raise ValueError("MORI hybrid D2H byte allowance must be in (0, 256 MiB]")
+        self.mori_batch_loads = not self.hybrid
+        self._layerwise_loads = not self.hybrid and options.get("mori_layerwise_loads", False)
         self._triton_writeback = options.get("mori_triton_writeback", False) and current_platform.is_cuda()
         # Native vLLM defers reuse of in-flight destinations for consumers.
         self._fence_previous_forward = not transfer.is_kv_consumer
         if role is KVConnectorRole.WORKER:
             self.worker_handler = SimpleCPUOffloadWorker(vllm_config, kv_cache_config, self.cpu_capacity_per_rank)
+            if self.hybrid:
+                self._load_results, self._store_results = deque(), deque()
+                self._hybrid_load_requests = {}
+                self._hybrid_store_submitted = set()
+                self._hybrid_store_done = {}
+                self._hybrid_store_failed = set()
+                self._hybrid_dma_samples = {}
             settings = vllm_config.additional_config.get("agentcache", {})
             if settings.get("mori_joint_flashinfer_sampling"):
                 from agentinfer.agentcache.mori.sampling import mori_joint_flashinfer_sampling
@@ -144,6 +276,9 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
 
     def shutdown(self) -> None:
         try:
+            worker = self.worker_handler
+            if worker is not None and isinstance(getattr(worker, "_backend", None), SplitDmaCopyBackend):
+                worker._backend.shutdown()
             super().shutdown()
         finally:
             if self._worker_settings is not None:
@@ -165,6 +300,15 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
         self._layer_load_params = None
         self._dense_layer_load = None
         worker = self.worker_handler
+        if self.hybrid and worker is not None:
+            native = worker._backend
+            load, store = native._load_params, native._store_params
+            actual = validate_dma_layout(load, store, worker.load_stream, worker.store_stream)
+            if actual != self.slot_bytes:
+                raise ValueError(f"MORI expected {self.slot_bytes} bytes per DMA slot, worker has {actual}")
+            native.shutdown()
+            worker._backend = SplitDmaCopyBackend(native, worker.device)
+            self._hybrid_worker_rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
         if not self._layerwise_loads or worker is None:
             return
         backend = worker._backend
@@ -210,14 +354,17 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
 
     def has_pending_block_frees(self) -> bool:
         manager = self.scheduler_manager
-        if manager is not None and (manager._eviction_store_gpu_ids or manager._prefetch_pins):
+        if manager is not None and (
+            manager._eviction_store_gpu_ids or manager._prefetch_pins or manager.hybrid_pending()
+        ):
             return True
         return super().has_pending_block_frees()
 
     def has_pending_push_work(self) -> bool:
         # Standalone H2D restores are tracked by job ID and can outlive the
         # last request. Keep sending empty steps until the worker returns ACK.
-        return bool(getattr(self.scheduler_manager, "_prefetch_pins", None)) or super().has_pending_push_work()
+        manager = self.scheduler_manager
+        return bool(manager and (manager._prefetch_pins or manager.hybrid_pending())) or super().has_pending_push_work()
 
     def enable_policy_copy_timing(self):
         self._dma_copy_samples = {}
@@ -350,6 +497,16 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
             return
 
         backend = worker._backend
+        if self.hybrid:
+            if meta.load_event not in self._hybrid_load_requests:
+                self._hybrid_load_requests[meta.load_event] = set(meta.load_event_to_reqs[meta.load_event])
+                fence = torch.Event() if self._fence_previous_forward else None
+                if fence is not None:
+                    fence.record(torch.cuda.current_stream())
+                backend.launch_copy(
+                    meta.load_cpu_blocks, meta.load_gpu_blocks, False, meta.load_event, self._load_results, fence
+                )
+            return
         if not isinstance(backend, DmaCopyBackend) or backend._load_params is None:
             raise RuntimeError("MORI batch loads require the vLLM CPU DMA backend")
 
@@ -432,8 +589,71 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
         meta = worker._connector_metadata
         if not meta.store_gpu_blocks:
             return
+        if self.hybrid:
+            if meta.store_event not in self._hybrid_store_submitted:
+                self._hybrid_store_submitted.add(meta.store_event)
+                fence = torch.Event()
+                fence.record(torch.cuda.current_stream())
+                worker._backend.launch_copy(
+                    meta.store_gpu_blocks, meta.store_cpu_blocks, True, meta.store_event, self._store_results, fence
+                )
+            return
         done = self.writeback_inline(meta.store_gpu_blocks, meta.store_cpu_blocks)
         worker._store_events.append((meta.store_event, done))
+
+    @staticmethod
+    def _ready_transfers(results):
+        while results:
+            ticket, event = results[0]
+            try:
+                if event is not None and not event.query():
+                    return
+            except RuntimeError:
+                logger.exception("MORI hybrid DMA completion failed for ticket %s", ticket)
+                event = None
+            results.popleft()
+            yield ticket, event
+
+    def get_transfer_results(self, finished_req_ids):
+        if not self.hybrid:
+            return super().get_transfer_results(finished_req_ids)
+        result = KVConnectorTransferResults()
+        worker = self.worker_handler
+        for ticket, event in self._ready_transfers(self._load_results):
+            requests = self._hybrid_load_requests.pop(ticket, set())
+            worker._pending_load_event_indices.discard(ticket)
+            result.finished_recving.update(requests)
+            if event is None:
+                result.failed_recving.update(requests)
+            elif isinstance(event, TimedDmaEvent):
+                self._hybrid_dma_samples["h2d", ticket] = (
+                    event.slots * self.slot_bytes,
+                    event.start.elapsed_time(event.end),
+                )
+        for ticket, event in self._ready_transfers(self._store_results):
+            self._hybrid_store_submitted.discard(ticket)
+            worker._pending_store_event_indices.discard(ticket)
+            self._hybrid_store_done[ticket] = 1
+            if event is None:
+                self._hybrid_store_failed.add(ticket)
+            elif isinstance(event, TimedDmaEvent):
+                self._hybrid_dma_samples["d2h", ticket] = (
+                    event.slots * self.slot_bytes,
+                    event.start.elapsed_time(event.end),
+                )
+        return result
+
+    def build_connector_worker_meta(self):
+        if not self.hybrid:
+            return super().build_connector_worker_meta()
+        if not self._hybrid_store_done and not self._hybrid_dma_samples:
+            return None
+        workers = dict.fromkeys(self._hybrid_store_done, {self._hybrid_worker_rank})
+        result = HybridWorkerMetadata(
+            self._hybrid_store_done, self._hybrid_store_failed, workers, self._hybrid_dma_samples
+        )
+        self._hybrid_store_done, self._hybrid_store_failed, self._hybrid_dma_samples = {}, set(), {}
+        return result
 
     def writeback_retired(self, gpu_blocks: list[int], cpu_blocks: list[int]) -> torch.Event:
         """Copy after native scheduler and transfer refs have retired."""

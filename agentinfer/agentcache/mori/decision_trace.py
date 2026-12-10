@@ -36,15 +36,20 @@ class DecisionTrace:
         tree = scheduler.tree_cache
 
         def state(request):
-            device, host = tree.request_match(request, include_loading=True, touch=False)
+            if tree.hybrid is None:
+                device, host = tree.request_match(request, include_loading=True, touch=False)
+                local, mixed = len(device) * tree.page_size, (len(device) + len(host)) * tree.page_size
+            else:
+                prefix = tree.hybrid.lookup(request)
+                local, mixed = prefix.L, prefix.T
             return {
                 "request": self.key(request),
                 "computed": request.num_computed_tokens,
                 "generated": request.num_output_tokens,
                 "output_sha256": sha256(array("i", request.output_token_ids)).hexdigest(),
                 "max_output": request.max_tokens,
-                "hbm_hit": len(device) * tree.page_size,
-                "dram_hit": len(host) * tree.page_size,
+                "hbm_hit": local,
+                "dram_hit": mixed - local,
             }
 
         return {
@@ -52,7 +57,10 @@ class DecisionTrace:
             "holding": [state(request) for request in scheduler.kv_holding_waiting],
             "running": [state(request) for request in scheduler.running],
             "hbm_free": tree.device.free_uncached() * tree.page_size,
-            "hbm_reclaimable": len(tree.device.ready) * tree.page_size,
+            "hbm_reclaimable": (
+                len(tree.device.ready) if tree.hybrid is None else tree.device.pool.get_num_free_blocks()
+            )
+            * tree.page_size,
             "dram_free": tree.host.free_uncached() * tree.page_size,
             "h2d_pages": len(tree._loading),
             "decode_ratio": round(scheduler.new_token_ratio, 9),

@@ -5,13 +5,15 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.logger import init_logger
-from vllm.v1.core.kv_cache_utils import BlockHashWithGroupId
+from vllm.v1.core.kv_cache_utils import BlockHashWithGroupId, make_block_hash_with_group_id
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
@@ -21,6 +23,8 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.request import Request
+
+    from agentinfer.agentcache.mori.hiradix import HybridCheckpoint, HybridRadix
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.simple_kv_offload.manager import (
@@ -66,6 +70,20 @@ class _TransferTree(Protocol):
     def reset_loads(self) -> None: ...
 
 
+@dataclass(slots=True)
+class HybridWriteback:
+    request: Request
+    checkpoint: HybridCheckpoint
+    tables: tuple[list[KVCacheBlock | None], ...]
+    source: list[KVCacheBlock]
+    destination: list[KVCacheBlock]
+    retained: list[KVCacheBlock]
+    keys: list[tuple[BlockHashWithGroupId, int]]
+    cursor: int = 0
+    pending: int = 0
+    failed: bool = False
+
+
 class MoriHiCacheController(SimpleCPUOffloadScheduler):
     """Manage CPU slots and native transfers for one HiRadix cache."""
 
@@ -74,6 +92,7 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
     local_load_completed: Callable[[int], bool] | None = None
     _tree: _TransferTree | None = None
     mori_batch_loads = False
+    hybrid = None
     policy_trace = None
     calibrate_copy = None
     inflight_h2d_pages = 0
@@ -84,6 +103,122 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         self._mori_cpu_backend = self.kv_event_medium == MEDIUM_CPU
         self._eviction_store_gpu_ids: set[int] = set()
         self._prefetch_pins: dict[str, list[KVCacheBlock]] = {}
+
+    def bind_hybrid(self, index: HybridRadix, slot_bytes: int, allowance: int) -> None:
+        if slot_bytes <= 0:
+            raise ValueError("MORI hybrid offload requires a nonempty worker slot layout")
+        self.hybrid = index
+        self.slot_bytes = slot_bytes
+        self.writeback_bytes = allowance
+        self._hybrid_writes = deque()
+        self._hybrid_tickets = {}
+        self._hybrid_jobs = set()
+        self._failed_hybrid_tickets = set()
+        self._hybrid_worker_acks = {}
+
+    def register_finished_partial_tail(self, *args, **kwargs) -> bool:
+        # #61281: the finished running state is not a replayable partial tail.
+        return False
+
+    def bind_hybrid_load(self, request, pairs):
+        gpu, cpu = map(list, zip(*pairs, strict=True))
+        self._gpu_block_pool.touch(gpu)
+        self.cpu_block_pool.touch(cpu)
+        transfer = TransferMeta([b.block_id for b in gpu], [b.block_id for b in cpu])
+        self._reqs_to_load[request.request_id] = LoadRequestState(request=request, transfer_meta=transfer)
+
+    def hybrid_load_ids(self, request_id):
+        state = self._reqs_to_load.get(request_id)
+        return () if state is None else state.transfer_meta.gpu_block_ids
+
+    def queue_hybrid_checkpoint(self, request, checkpoint, tables):
+        hybrid = self.hybrid
+        if checkpoint.storing or checkpoint.program in hybrid.tree.forced_cold_programs:
+            return
+        pool, gpu = self.cpu_block_pool, self._gpu_block_pool
+        keys, locate, source, retained = [], [], [], []
+        host_tables = tuple([None] * len(group) for group in tables)
+        for g in (*hybrid.sparse_groups, *hybrid.full_groups):
+            size = hybrid.managers[g].block_size
+            for i, block in enumerate(tables[g]):
+                if block.is_null:
+                    continue
+                tokens = (i + 1) * size
+                key = make_block_hash_with_group_id(request.block_hashes[tokens // hybrid.hash_size - 1], g)
+                if (copy := pool.get_indexed_copy(key)) is not None:
+                    host_tables[g][i] = copy
+                    retained.append(copy)
+                else:
+                    keys.append((key, tokens))
+                    locate.append((g, i))
+                    source.append(block)
+        if not source:
+            hybrid.publish(request, checkpoint.units * hybrid.hash_size, host_tables, tier=1, cp=checkpoint)
+            return
+        pool.touch(retained)
+        if len(source) > pool.get_num_free_blocks() or self.slot_bytes > self.writeback_bytes:
+            pool.free_blocks(retained)
+            return
+        checkpoint.storing = True
+        gpu.touch(source)
+        destination = pool.get_new_blocks(len(source))
+        for (g, i), block in zip(locate, destination, strict=True):
+            host_tables[g][i] = block
+        job = HybridWriteback(request, checkpoint, host_tables, source, destination, retained, keys)
+        self._hybrid_writes.append(job)
+        self._hybrid_jobs.add(checkpoint)
+
+    def _submit_hybrid_writeback(self, metadata):
+        allowance = self.writeback_bytes // self.slot_bytes
+        batch = []
+        while self._hybrid_writes and allowance:
+            job = self._hybrid_writes[0]
+            start = job.cursor
+            stop = min(start + allowance, len(job.source))
+            count = stop - start
+            job.cursor = stop
+            job.pending += 1
+            allowance -= count
+            metadata.store_gpu_blocks.extend(block.block_id for block in job.source[start:stop])
+            metadata.store_cpu_blocks.extend(block.block_id for block in job.destination[start:stop])
+            batch.append(job)
+            if stop == len(job.source):
+                self._hybrid_writes.popleft()
+        if batch:
+            metadata.store_event = self._store_event_counter
+            self._store_event_counter += 1
+            self._hybrid_tickets[metadata.store_event] = batch, list(metadata.store_gpu_blocks)
+
+    def _ack_hybrid_writeback(self, ticket, *, failed=False):
+        batch, gpu_ids = self._hybrid_tickets.pop(ticket, ((), ()))
+        if gpu_ids and self.policy_trace is not None:
+            self.policy_trace.ack_store(gpu_ids)
+        for job in batch:
+            job.pending -= 1
+            if failed and not job.failed:
+                job.failed = True
+                if job.cursor < len(job.source):
+                    self._hybrid_writes.remove(job)
+                    job.cursor = len(job.source)
+            if not job.pending and job.cursor == len(job.source):
+                self._finish_hybrid_writeback(job)
+
+    def _finish_hybrid_writeback(self, job):
+        checkpoint, pool = job.checkpoint, self.cpu_block_pool
+        if not job.failed:
+            for block, (key, tokens) in zip(job.destination, job.keys, strict=True):
+                pool._insert_block_hash(key, block, tokens)
+            self.hybrid.publish(
+                job.request, checkpoint.units * self.hybrid.hash_size, job.tables, tier=1, cp=checkpoint
+            )
+        checkpoint.storing = False
+        self._hybrid_jobs.remove(checkpoint)
+        self._gpu_block_pool.free_blocks(reversed(job.source))
+        pool.free_blocks(reversed(job.destination))
+        pool.free_blocks(reversed(job.retained))
+
+    def hybrid_pending(self):
+        return self.hybrid is not None and bool(self._hybrid_jobs)
 
     def bind_dma_calibration(self, callback) -> None:
         self.calibrate_copy = callback
@@ -146,7 +281,18 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
             )
         )
 
-    def flush_inline_writeback(self, first_store: int, gpu_ids: list[int], *, retired: bool) -> bool:
+    def flush_inline_writeback(
+        self,
+        first_store: int = 0,
+        gpu_ids: list[int] | None = None,
+        *,
+        retired: bool = False,
+        metadata: SimpleCPUOffloadMetadata | None = None,
+    ) -> bool:
+        if metadata is not None:
+            self._submit_hybrid_writeback(metadata)
+            return metadata.store_event >= 0
+        assert gpu_ids is not None
         writeback = self.inline_eviction_writeback
         if writeback is None:
             return False
@@ -194,6 +340,16 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         return super()._cleanup_load_request(req_id)
 
     def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int | None, bool]:
+        if self.hybrid is not None:
+            prefix = self.hybrid.lookup(request)
+            if (
+                prefix.L != num_computed_tokens
+                or request.request_id in self.hybrid.restore_disabled
+                or self.hybrid.restore_mismatches.get(request.request_id) == self.hybrid.revision
+            ):
+                return 0, False
+            external = prefix.T - prefix.L
+            return external, bool(external)
         tree = self._tree
         if tree is None:
             return super().get_num_new_matched_tokens(request, num_computed_tokens)
@@ -211,6 +367,8 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         return matched, not self.mori_batch_loads
 
     def update_state_after_alloc(self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int) -> None:
+        if self.hybrid is not None:
+            return
         super().update_state_after_alloc(request, blocks, num_external_tokens)
         if self._tree is not None and num_external_tokens:
             state = self._reqs_to_load.get(request.request_id)
@@ -228,6 +386,8 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         if tree is not None:
             tree.drain_exclusive_loads()
         metadata = super().build_connector_meta(scheduler_output)
+        if self.hybrid is not None:
+            self.flush_inline_writeback(metadata=metadata)
         if self.calibrate_copy is not None and metadata.load_gpu_blocks:
             self._issued_h2d[metadata.load_event] = len(metadata.load_gpu_blocks)
             self.inflight_h2d_pages += len(metadata.load_gpu_blocks)
@@ -264,6 +424,41 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         tree = self._tree
+        if self.hybrid is not None:
+            finished = connector_output.finished_recving or set()
+            failed = connector_output.failed_recving or set()
+            for rid in finished & failed:
+                self.hybrid.restore_disabled.add(rid)
+            connector_output.finished_recving = {rid for rid in finished if rid in self._reqs_to_load}
+            meta = connector_output.kv_connector_worker_meta
+            self._failed_hybrid_tickets.update(
+                set(getattr(meta, "failed_store_events", ())) & self._hybrid_tickets.keys()
+            )
+            if (index := tree.v8) is not None and index.v9 is not None:
+                for (direction, _), (size, elapsed) in getattr(meta, "dma_samples", {}).items():
+                    index.v9.physical.observe_dma(direction, size, elapsed)
+            if (trace := self.policy_trace) is not None:
+                trace.counters["failed_receives"] += len(failed)
+                for rid in connector_output.finished_recving:
+                    state = self._reqs_to_load[rid]
+                    trace.ack_load(state.load_event, rid)
+            if getattr(meta, "workers_by_store", None):
+                for ticket, workers in meta.workers_by_store.items():
+                    if ticket not in self._hybrid_tickets:
+                        continue
+                    registered = self._hybrid_worker_acks.setdefault(ticket, set())
+                    registered.update(workers)
+                    if len(registered) >= self._expected_worker_count:
+                        self._process_store_event(ticket)
+                        del self._hybrid_worker_acks[ticket]
+                connector_output.kv_connector_worker_meta = None
+                try:
+                    super().update_connector_output(connector_output)
+                finally:
+                    connector_output.kv_connector_worker_meta = meta
+            else:
+                super().update_connector_output(connector_output)
+            return
         if self.calibrate_copy is not None:
             invalid = connector_output.invalid_block_ids or ()
             for ref in connector_output.finished_recving or ():
@@ -310,6 +505,10 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         tree.release_restored_host(loaded, published=publish is not None)
 
     def _process_store_event(self, event_idx: int) -> None:
+        if self.hybrid is not None:
+            self._ack_hybrid_writeback(event_idx, failed=event_idx in self._failed_hybrid_tickets)
+            self._failed_hybrid_tickets.discard(event_idx)
+            return
         trace = self.policy_trace
         if trace is None:
             super()._process_store_event(event_idx)
@@ -354,6 +553,8 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         return result
 
     def reset(self) -> bool:
+        if self.hybrid_pending():
+            return False
         if self._tree is not None:
             self._tree.reset_loads()
         return super().reset()

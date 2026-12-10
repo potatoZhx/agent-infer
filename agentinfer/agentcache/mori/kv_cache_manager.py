@@ -9,13 +9,14 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, make_block_hash_with_group_id
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.request import Request, RequestStatus
 
 from agentinfer.agentcache.mori.block_pool import MoriBlockPool
-from agentinfer.agentcache.mori.hiradix import HiRadix
+from agentinfer.agentcache.mori.hiradix import HiRadix, HybridRadix
 from agentinfer.agentcache.mori.programs import request_program
 
 if TYPE_CHECKING:
@@ -61,21 +62,30 @@ class MoriKVCacheManager(KVCacheManager):
         gpu = self.block_pool
         if not isinstance(gpu, MoriBlockPool):
             raise RuntimeError("MORI HiRadix requires its own GPU block pool")
-        tree = HiRadix.with_controller(gpu, page_size, vllm_config, kv_cache_config, connector.cpu_capacity_per_rank)
+        tree = HiRadix.with_controller(
+            gpu, page_size, vllm_config, kv_cache_config, connector.cpu_capacity_per_rank, gpu.hash_block_size
+        )
         self.hiradix = tree
         controller = tree.cache_controller
         assert controller is not None
         try:
             if controller._lazy_mode or not controller._mori_cpu_backend:
                 raise ValueError("MORI HiRadix requires non-lazy CPU copies")
-            gpu.bind_hiradix_index(tree.device, authoritative=dense)
-            tree.host.pool.bind_hiradix_index(tree.host, authoritative=dense)
+            if dense:
+                gpu.bind_hiradix_index(tree.device, authoritative=True)
+                tree.host.pool.bind_hiradix_index(tree.host, authoritative=True)
+                self._install_hiradix_capacity_check()
+            else:
+                tree.hybrid = HybridRadix(tree, self.coordinator.single_type_managers, gpu.hash_block_size)
+                gpu.hybrid_index = tree.host.pool.hybrid_index = tree.hybrid
+                tree.host.pool.hybrid_tier = 1
+                controller.bind_hybrid(tree.hybrid, connector.slot_bytes, connector.writeback_bytes)
+                self._install_hiradix_capacity_check()
             # MRV2 consumes native block-table updates before attention.
             self.skip_native_cascade_prefix = use_v2_model_runner
             if dense and use_v2_model_runner and not gpu.enable_kv_cache_events:
                 self.release_replaced_hiradix_blocks = release_replaced
-            self._install_hiradix_capacity_check()
-            if connector.mori_batch_loads:
+            if dense and connector.mori_batch_loads:
                 controller.mori_batch_loads = self.mori_batch_loads = True
                 if not gpu.enable_kv_cache_events and not controller.enable_kv_cache_events:
                     tree.share_batch_loads = True
@@ -94,6 +104,7 @@ class MoriKVCacheManager(KVCacheManager):
         try:
             tree.close_transfers()
         finally:
+            tree.device.pool.hybrid_index = tree.host.pool.hybrid_index = None
             tree.device.pool.unbind_hiradix_index(tree.device)
             tree.host.pool.unbind_hiradix_index(tree.host)
             if self._native_capacity_check is not None:
@@ -121,7 +132,15 @@ class MoriKVCacheManager(KVCacheManager):
             allocation = self._observed_allocation
             if allocation is not None and not kwargs.get("apply_admission_cap"):
                 request_id, reserved = allocation
-                if self._preserve_evictions(request_id, count, kwargs["new_computed_blocks"], reserved):
+                hybrid = self.hiradix.hybrid
+                if hybrid is not None:
+                    hot = self.block_pool.hybrid_protected
+                    if hot:
+                        hits = {b.block_id for group in kwargs["new_computed_blocks"] for b in group if not b.ref_cnt}
+                        protected = len((hot & hybrid.ready[0]) - hits)
+                        if count + reserved + protected > self.block_pool.get_num_free_blocks():
+                            return self.block_pool.get_num_free_blocks() + 1
+                elif self._preserve_evictions(request_id, count, kwargs["new_computed_blocks"], reserved):
                     return self.block_pool.get_num_free_blocks() + 1
             return count
 
@@ -134,6 +153,19 @@ class MoriKVCacheManager(KVCacheManager):
             return super().get_computed_blocks(request)
         if not self.prefix_cache_lookup_enabled(request):
             return self.empty_kv_cache_blocks, 0, 0
+        if tree.hybrid is not None:
+            prefix = tree.hybrid.lookup(request)
+            local = tree.hybrid.tables(prefix)
+            native, tokens, boundary = super().get_computed_blocks(request)
+            if tokens != prefix.L or any(
+                [b.block_id for b in found] != [b.block_id for b in expected]
+                for found, expected in zip(local, native.blocks, strict=True)
+            ):
+                tree.hybrid.cache.pop(request.request_id, None)
+                tree.hybrid.lookup(request)
+                tree.hybrid.restore_mismatches[request.request_id] = tree.hybrid.revision
+                return native, tokens, boundary
+            return KVCacheBlocks(local), tokens, boundary
         device, _ = tree.match_for_native_admission(request)
         matched = len(device) * tree.page_size
         return KVCacheBlocks((device,)), matched, 0
@@ -143,7 +175,120 @@ class MoriKVCacheManager(KVCacheManager):
             return [0] * len(self.coordinator.single_type_managers)
         return super().get_num_common_prefix_blocks(running_request_id)
 
+    def _allocate_hybrid_restore(self, request, prefix, kwargs):
+        tree = self.hiradix
+        hybrid = tree.hybrid
+        pool, host = self.block_pool, tree.host.pool
+        tables = hybrid.tables(prefix, mixed=True)
+        host_pages = [block for group in tables for block in group if block.pool is host]
+        local_pages = [block for group in tables for block in group if not block.is_null and block.pool is not host]
+        watermark = self.watermark_blocks if kwargs.get("has_scheduled_reqs") else 0
+        reserved = kwargs.get("reserved_blocks", 0)
+        preserved = (pool.hybrid_protected & hybrid.ready[0]) - {b.block_id for b in local_pages}
+        issue = len(host_pages) + sum(b.ref_cnt == 0 for b in local_pages) + reserved + watermark + len(preserved)
+        if issue > pool.get_num_free_blocks():
+            return None
+        host.touch(host_pages)
+        pool.touch(local_pages)
+        destinations = pool.get_new_blocks(len(host_pages))
+        replacements = iter(destinations)
+        computed = KVCacheBlocks(
+            tuple([next(replacements) if block.pool is host else block for block in group] for group in tables)
+        )
+        self._observed_allocation = (request.request_id, reserved + watermark)
+        try:
+            result = super().allocate_slots(
+                request,
+                0,
+                num_new_computed_tokens=prefix.T,
+                new_computed_blocks=computed,
+                delay_cache_blocks=True,
+                full_sequence_must_fit=kwargs.get("full_sequence_must_fit", False),
+                reserved_blocks=reserved,
+                has_scheduled_reqs=kwargs.get("has_scheduled_reqs", True),
+            )
+            if result is not None:
+                grouped = self.get_blocks(request.request_id).blocks
+                pairs = [
+                    (target, source)
+                    for effective, planned in zip(grouped, tables, strict=True)
+                    for target, source in zip(effective, planned, strict=False)
+                    if source.pool is host and not target.is_null
+                ]
+                if len(pairs) != len(host_pages):
+                    super().free(request)
+                    raise RuntimeError("MORI hybrid restore did not bind every leased destination")
+                tree.cache_controller.bind_hybrid_load(request, pairs)
+            return result
+        finally:
+            self._observed_allocation = None
+            pool.free_blocks(reversed(destinations))
+            pool.free_blocks(reversed(local_pages))
+            host.free_blocks(reversed(host_pages))
+
+    def _confirm_hybrid(self, request, processed, *, restored=False):
+        tree = self.hiradix
+        hybrid = tree.hybrid
+        stride = tree.page_size
+        prompt_endpoint = (request.num_prompt_tokens - 1) // stride * stride
+        if restored:
+            endpoint = processed
+        elif hybrid.mamba:
+            prompt_endpoint = request.num_prompt_tokens // stride * stride
+            endpoint = min(processed // stride * stride, prompt_endpoint)
+        else:
+            endpoint = prompt_endpoint if processed >= prompt_endpoint else 0
+        if endpoint <= hybrid.confirmed.get(request.request_id, 0):
+            return
+        super().cache_blocks(request, endpoint)
+        tables = self.get_blocks(request.request_id).blocks
+        for g, manager in enumerate(hybrid.managers):
+            n = endpoint // manager.block_size
+            if len(tables[g]) < n:
+                return
+        required = []
+        for g, manager in enumerate(hybrid.managers):
+            n = endpoint // manager.block_size
+            if g in hybrid.full_groups:
+                start = 0
+            elif hybrid.mamba:
+                start = n - 1
+            else:
+                start = max(0, n - cdiv(manager.sliding_window - 1, manager.block_size))
+            group = tables[g][start:n]
+            if not group or any(block.is_null for block in group):
+                return
+            required.append([self.block_pool.null_block] * start + group)
+        if restored:
+            for g, group in enumerate(required):
+                size = hybrid.managers[g].block_size
+                manager = hybrid.managers[g]
+                for i, block in enumerate(group):
+                    if not block.is_null and block.block_hash is None:
+                        key = request.block_hashes[(i + 1) * size // hybrid.hash_size - 1]
+                        self.block_pool._insert_block_hash(make_block_hash_with_group_id(key, g), block, (i + 1) * size)
+                manager.num_cached_block[request.request_id] = len(group)
+        cp = hybrid.publish(request, endpoint, required)
+        hybrid.confirmed[request.request_id] = endpoint
+        if endpoint == prompt_endpoint and not restored:
+            tree.cache_controller.queue_hybrid_checkpoint(request, cp, required)
+
     def allocate_slots(self, request: Request, num_new_tokens: int, *args, **kwargs) -> KVCacheBlocks | None:
+        if (tree := self.hiradix) is not None and getattr(tree, "hybrid", None) is not None:
+            if kwargs.get("num_external_computed_tokens"):
+                return self._allocate_hybrid_restore(request, tree.hybrid.lookup(request), kwargs)
+            # Only a processed forward can create an executable checkpoint.
+            kwargs["delay_cache_blocks"] = True
+            reserved = kwargs.get("reserved_blocks", 0)
+            if request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED) and kwargs.get(
+                "has_scheduled_reqs", True
+            ):
+                reserved += self.watermark_blocks
+            self._observed_allocation = (request.request_id, reserved)
+            try:
+                return super().allocate_slots(request, num_new_tokens, *args, **kwargs)
+            finally:
+                self._observed_allocation = None
         if (
             self.mori_batch_loads
             and request.status == RequestStatus.RUNNING
@@ -309,7 +454,7 @@ class MoriKVCacheManager(KVCacheManager):
     ) -> bool:
         tree = self.hiradix
         assert tree is not None
-        if tree.v8 is not None:
+        if getattr(tree, "v8", None) is not None:
             return self._preserve_v8_evictions(count, hits, reserved)
         if request_id in self._eviction_stores:
             if tree.eviction_blocks_pending(self._eviction_stores[request_id]):
@@ -346,6 +491,11 @@ class MoriKVCacheManager(KVCacheManager):
         # AsyncScheduler invokes this after each decode result, including the
         # terminal result before the scheduler retires the request.
         tree = self.hiradix
+        if tree is not None and getattr(tree, "hybrid", None) is not None:
+            restored = request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            processed = min(num_computed_tokens, request.num_computed_tokens - request.num_in_flight_tokens)
+            self._confirm_hybrid(request, processed, restored=restored)
+            return
         if tree is not None:
             num_computed_tokens = min(num_computed_tokens, self._prefill_token_limit(request))
             # Native AsyncScheduler calls this on every decode result. Once both
@@ -362,6 +512,9 @@ class MoriKVCacheManager(KVCacheManager):
         self._cache_and_publish(request, num_computed_tokens, refresh_existing=refresh_existing)
 
     def confirm_hiradix(self, request: Request, confirmed_tokens: int, *, refresh_existing: bool = False) -> None:
+        if self.hiradix is not None and getattr(self.hiradix, "hybrid", None) is not None:
+            self._confirm_hybrid(request, confirmed_tokens)
+            return
         confirmed_tokens = min(confirmed_tokens, self._prefill_token_limit(request))
         if self.mori_batch_loads and request.request_id in self._unpublished_batch_loads:
             self._cache_and_publish(request, confirmed_tokens, refresh_existing=refresh_existing)
@@ -374,6 +527,8 @@ class MoriKVCacheManager(KVCacheManager):
         # The local V2 runner has dispatched the writer on its compute stream.
         # Native block references retain the pages and subsequent forwards
         # run on the same stream. Mixed chunks require a completed DMA event.
+        if self.hiradix is not None and getattr(self.hiradix, "hybrid", None) is not None:
+            return
         request_id = request.request_id
         tokens = min(self._prefill_token_limit(request), request.num_computed_tokens)
         if request_id in self._unpublished_batch_loads:
@@ -506,7 +661,17 @@ class MoriKVCacheManager(KVCacheManager):
         return {request_id: self.get_block_ids(request_id) for request_id in ready}
 
     def _retire_hiradix(self, request: Request) -> None:
-        if self.hiradix is not None and self.hiradix.v8 is not None and request.is_finished():
+        if self.hiradix is not None and (hybrid := getattr(self.hiradix, "hybrid", None)) is not None:
+            if request.status in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED):
+                self._confirm_hybrid(request, request.num_computed_tokens - request.num_in_flight_tokens)
+            hybrid.confirmed.pop(request.request_id, None)
+            hybrid.cache.pop(request.request_id, None)
+            hybrid.restore_mismatches.pop(request.request_id, None)
+            if request.is_finished():
+                hybrid.restore_disabled.discard(request.request_id)
+                self.hiradix.forget_v8_child(request.request_id)
+            return
+        if self.hiradix is not None and getattr(self.hiradix, "v8", None) is not None and request.is_finished():
             self.hiradix.forget_v8_child(request.request_id)
         if self.hiradix is not None and request.status in (
             RequestStatus.FINISHED_STOPPED,

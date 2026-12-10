@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AgentInfer project
 
-"""Commit one MORI batch using vLLM's dense text request and worker contracts."""
+"""Commit one MORI batch using vLLM's text request and worker contracts."""
 
 from collections.abc import Iterable
 from time import monotonic
@@ -74,6 +74,8 @@ class ScheduleBatch:
                 if not used:
                     continue
                 new_tokens = min(new_tokens, owner.block_size - used)
+            if getattr(owner, "need_mamba_block_aligned_split", False) and request.is_prefill_chunk:
+                new_tokens = owner._mamba_block_aligned_split(request, new_tokens)
             if new_tokens <= 0:
                 continue
             blocks = owner.kv_cache_manager.allocate_slots(
@@ -103,24 +105,26 @@ class ScheduleBatch:
                 continue
             accepted = self._admit(queue, request, min(limit, token_caps[request.request_id]))
             if accepted is None:
-                break
+                if owner.dense_kv:
+                    break
+                continue
             limit -= accepted
         return limit
 
-    def _admit(self, queue, request: Request, limit: int) -> int | None:
+    def _admit(self, queue, request: Request, limit: int, *, hybrid_expected: int = 0) -> int | None:
         owner = self.scheduler
         manager = owner.kv_cache_manager
         connector = owner.connector
         request_id = request.request_id
         tree = getattr(manager, "hiradix", None)
-        index = tree.v8 if tree is not None else None
+        index = tree.v8 if tree is not None and tree.hybrid is None else None
         local = external = 0
         asynchronously = False
         local_blocks = manager.empty_kv_cache_blocks
         cache_lookup = request.num_computed_tokens == 0
         if cache_lookup:
             local_blocks, local, request.shared_prefix_boundary, divergent = owner._get_local_prefix_cache_hit(request)
-            assert not divergent and local % owner.block_size == 0
+            assert not divergent and local % getattr(owner, "hash_block_size", owner.block_size) == 0
             if not request.skip_reading_prefix_cache:
                 external, asynchronously = connector.get_num_new_matched_tokens(request, local)
                 if external is None:
@@ -134,6 +138,8 @@ class ScheduleBatch:
             if local != len(device) * owner.block_size or external != len(host) * owner.block_size:
                 return None
         computed = local + external if cache_lookup else request.num_computed_tokens
+        if computed < hybrid_expected:
+            return None
         if asynchronously:
             assert external > 0
             scheduled = 0
@@ -144,6 +150,10 @@ class ScheduleBatch:
                     trace.blocked(request, "scheduler_budget")
                 return None
             scheduled = min(remaining, limit)
+            if getattr(owner, "need_mamba_block_aligned_split", False):
+                scheduled = owner._mamba_block_aligned_split(request, scheduled, local, external)
+                if scheduled <= 0:
+                    return None
 
         reserved = owner._inflight_prefill_reserved_blocks() if asynchronously else 0
         blocks = manager.allocate_slots(
@@ -198,6 +208,8 @@ class ScheduleBatch:
         if trace is not None and cache_lookup:
             request._mori_trace_hits = (local, external)
         if asynchronously:
+            if tree is not None and tree.hybrid is not None and owner.needs_kv_cache_zeroing:
+                owner._skip_zero_block_ids.update(tree.cache_controller.hybrid_load_ids(request_id))
             if trace is not None:
                 trace.blocked(request, "inflight_copy")
             request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
@@ -223,8 +235,10 @@ class ScheduleBatch:
         if computed + scheduled < request.num_tokens:
             owner._inflight_prefills.add(request)
         if scheduled:
-            if index is not None:
-                index.factors.global_factors.dequeue(request_id)
+            if tree is not None and tree.v8 is not None:
+                tree.v8.factors.global_factors.dequeue(request_id)
+                if external and tree.v8.v9 is not None:
+                    tree.v8.v9.state.restored[request_program(request)] = self.timestamp
             elif (admission := getattr(owner, "program_admission", None)) is not None:
                 admission.native_first_step(request)
             if trace is not None:

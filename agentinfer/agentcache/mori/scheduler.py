@@ -196,6 +196,7 @@ class MoriScheduler(Scheduler):
     max_prefill_tokens = _MAX_PREFILL_TOKENS
     _full_prefill_running: set[Request] | None = None
     _overlap = True
+    dense_kv = True
     _previous_step_had_forward = False
     _rebind_confirmed_pages = False
     decision_trace = None
@@ -205,8 +206,8 @@ class MoriScheduler(Scheduler):
         async_enabled = isinstance(self, AsyncScheduler)
         if vllm_config.scheduler_config.async_scheduling is not async_enabled:
             raise ValueError("The MORI scheduler class must match vLLM's async scheduling mode")
-        if vllm_config.parallel_config.data_parallel_size != 1 or len(kv_cache_config.kv_cache_groups) != 1:
-            raise ValueError("MORI requires a single data-parallel rank and a single dense KV group")
+        if vllm_config.parallel_config.data_parallel_size != 1:
+            raise ValueError("MORI requires a single data-parallel rank")
 
         with mori_gpu_constructors(vllm_config, kv_cache_config):
             super().__init__(vllm_config, kv_cache_config, *args, **kwargs)
@@ -238,8 +239,10 @@ class MoriScheduler(Scheduler):
 
     def _initialize_hiradix(self) -> None:
         step_budget = self._prefill_step_budget()
+        if (layout := getattr(self, "kv_cache_config", None)) is not None:
+            self.dense_kv = len(layout.kv_cache_groups) == 1
         if self.scheduler_config.enable_chunked_prefill:
-            if step_budget <= 0 or step_budget % self.block_size:
+            if step_budget <= 0 or self.dense_kv and step_budget % self.block_size:
                 raise ValueError(
                     f"MORI chunked prefill requires a positive step budget divisible by block_size "
                     f"(step budget={step_budget}, block_size={self.block_size})"
@@ -255,16 +258,14 @@ class MoriScheduler(Scheduler):
         self.max_prefill_tokens = settings.get("mori_max_prefill_tokens", _MAX_PREFILL_TOKENS)
         if type(self.max_prefill_tokens) is not int or self.max_prefill_tokens <= 0:
             raise ValueError("mori_max_prefill_tokens must be a positive integer")
-        # The batch-level boundary arithmetic is for a single dense KV group.
-        self.dense_kv = not (self.prefix_replay_tokens or self.need_mamba_block_aligned_split)
-        if not isinstance(self.waiting, FCFSRequestQueue) or self.hash_block_size != self.block_size:
+        if not isinstance(self.waiting, FCFSRequestQueue) or self.dense_kv and self.hash_block_size != self.block_size:
             raise ValueError("MORI HiRadix requires FCFS queues and one hash per allocation page")
         if self.vllm_config.speculative_config is not None:
             raise ValueError("MORI HiRadix currently supports non-speculative generation")
         connector = self.connector
         if not isinstance(connector, MoriCPUOffloadConnector):
             raise ValueError("MORI HiRadix requires MoriCPUOffloadConnector")
-        if connector.mori_batch_loads and (not self.dense_kv or self.needs_kv_cache_zeroing):
+        if self.dense_kv and connector.mori_batch_loads and self.needs_kv_cache_zeroing:
             raise ValueError("MORI batch loads require dense KV without block zeroing")
         # EngineCore dispatches each forward before scheduling the next. Only
         # this local dense V2 path can borrow pages before the first H2D ACK.
@@ -292,8 +293,11 @@ class MoriScheduler(Scheduler):
     def _reset_idle_ratio(self) -> None:
         self.new_token_ratio = _INITIAL_NEW_TOKEN_RATIO
         self._previous_step_had_forward = False
-        if self.tree_cache.v8 is not None and self.tree_cache.v8.v9 is not None:
-            self.tree_cache.v8.v9.previous_forward = False
+        manager = getattr(self, "kv_cache_manager", None)
+        tree = getattr(manager, "hiradix", None)
+        v8 = getattr(tree, "v8", None)
+        if v8 is not None and getattr(v8, "v9", None) is not None:
+            v8.v9.previous_forward = False
 
     def _order_waiting(self, requests):
         """SGLang LPM ranks the device prefix, then defers duplicate cold prefixes."""
@@ -621,6 +625,16 @@ class MoriScheduler(Scheduler):
         if (index := self.tree_cache.v8) is not None:
             index.factors.global_factors.enqueue(request.request_id, timestamp, request_program(request))
 
+    def _connector_finished(self, request):
+        if self.tree_cache.hybrid is not None and request.status in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+        ):
+            # Native cleanup can retire the oldest SWA dependency at E + 15.
+            processed = request.num_computed_tokens - request.num_in_flight_tokens
+            self.kv_cache_manager.confirm_hiradix(request, processed)
+        return super()._connector_finished(request)
+
     def _finish_failed_decodes(self, outputs) -> None:
         if not self.failed_decodes:
             return
@@ -820,6 +834,15 @@ class MoriScheduler(Scheduler):
                 return "reclaim_unavailable", deficit, overlap
         return None, deficit, overlap
 
+    def _v9_breakout_credit(self, offer, gain, slack, unused, age):
+        tree = self.tree_cache
+        hits = len(offer.protection.match[0]) + offer.host_pages
+        restored = hits * tree.page_size if offer.host_pages else 0
+        needed = max(0, offer.issue - offer.repins - unused)
+        return tree.v8.v9.breakout_credit(
+            gain, slack, tree.host.free_uncached(), needed, restored, offer.request.num_prompt_tokens, age
+        )
+
     def _v9_commitment_breach(self, request, ledger, free, resident, hot):
         """Check the dense commitment before fetching the native match."""
         tree = self.tree_cache
@@ -829,7 +852,7 @@ class MoriScheduler(Scheduler):
         horizon, _ = ledger.horizon(request, 0, 0, solo=not ledger.requests)
         demand = max(0, horizon - local - ledger.manager.v8_attached(request.request_id))
         watermark = ledger.manager.watermark_blocks if self.running else 0
-        if hot and not (local > 0 and 2 * local * tree.page_size >= request.num_tokens):
+        if hot:
             free -= max(0, hot - local)
         return horizon if resident + demand + watermark > free else None
 
@@ -1398,6 +1421,209 @@ class MoriScheduler(Scheduler):
             if v9 is not None:
                 v9.finish_step()
 
+    def _hybrid_slots(self, request, frontier):
+        hybrid = self.tree_cache.hybrid
+        blocks = 0
+        for g, group in enumerate(hybrid.managers):
+            n = cdiv(frontier, group.block_size)
+            if g in hybrid.full_groups:
+                blocks += n
+            elif hybrid.mamba:
+                blocks += int(n > 0) * (3 if self._overlap else 1)
+            else:
+                blocks += min(n, cdiv(group.sliding_window - 1, group.block_size) + 1)
+        return blocks
+
+    def _hybrid_outstanding(self, request):
+        manager = self.kv_cache_manager
+        frontier = min(self.max_model_len, request.num_tokens + prefill_output_reserve(request))
+        hybrid = self.tree_cache.hybrid
+        tables = manager.get_blocks(request.request_id).blocks
+        attached = len(tables[hybrid.full_group])
+        for g in hybrid.sparse_groups:
+            group = hybrid.managers[g]
+            span = 3 if hybrid.mamba else cdiv(group.sliding_window - 1, group.block_size) + 2
+            attached += sum(not b.is_null for b in tables[g][-span:])
+        return max(0, self._hybrid_slots(request, frontier) - attached)
+
+    def _schedule_hybrid(self, chunked, decode, waiting, holding, throttle_prefills):
+        tree, selected, batch = self.tree_cache, ScheduleBatch(self, throttle_prefills), PrefillBatch()
+        hybrid, index = tree.hybrid, tree.v8
+        policy = index.v9 if index is not None else None
+        now = selected.timestamp
+        if policy is not None:
+            policy.start_step(thread_time_ns(), now)
+        if index is not None:
+            index.begin(now, self._v8_running_refs(index))
+        pool = tree.device.pool
+        hot = hybrid.hot_slots(index)
+        pool.hybrid_protected = hot
+        try:
+            if selected.budget and not self.failed_decodes:
+                selected.running(decode, selected.remaining(selected.budget))
+                if not selected.defer_prefills:
+                    self._hybrid_prefills(selected, batch, chunked, waiting, holding, policy, hot)
+            prefill = sum(selected.tokens.values()) - sum(selected.tokens.get(r.request_id, 0) for r in decode)
+            width = sum(r.request_id in selected.tokens for r in decode)
+            marginal = 0.0
+            if policy is not None and prefill:
+                for rid, count in selected.tokens.items():
+                    request = self.requests[rid]
+                    pos = request.num_computed_tokens
+                    if pos < request.num_prompt_tokens:
+                        marginal += quadratic_prefill_cost(pos + count) - quadratic_prefill_cost(pos)
+            output = selected.finish()
+            if policy is not None:
+                policy.scheduled_forward(output, prefill, width, marginal)
+            return output, batch
+        finally:
+            pool.hybrid_protected = frozenset()
+            if policy is not None:
+                policy.finish_step()
+
+    def _hybrid_prefills(self, selected, batch, chunked, waiting, holding, policy, hot):
+        tree, now = self.tree_cache, selected.timestamp
+        hybrid, manager = tree.hybrid, self.kv_cache_manager
+        limit = selected.remaining(min(self.max_prefill_tokens, self._prefill_step_budget()))
+        if chunked:
+            left = selected.running(chunked, limit)
+            batch.tokens += limit - left
+            limit = left
+        if self.pause_state != PauseState.UNPAUSED or limit <= 0 or not (waiting or holding):
+            return
+        pool = tree.device.pool
+        index = tree.v8
+        claims = {
+            r.request_id: self._hybrid_outstanding(r)
+            for r in (set(self.running) | self._inflight_prefills)
+            if not r.is_finished()
+        }
+        outstanding = sum(claims.values())
+        slots = len(claims) + self.num_waiting_for_streaming_input
+        hot_ready = hybrid.hot_ready_count(index, hot)
+        watermark = manager.watermark_blocks
+        free = pool.get_num_free_blocks()
+        revision = hybrid.revision, len(waiting), len(holding), slots, policy.state.revision if policy else 0
+        room = free - outstanding - hot_ready - watermark, hybrid.free_uncached(1), limit
+        if (miss := hybrid.admission_miss) is not None:
+            previous, old_room, wake = miss
+            if revision == previous and now < wake and all(a <= b for a, b in zip(room, old_room, strict=True)):
+                return
+        hybrid.admission_miss = None
+        wake_at = now + (policy.h_hbm / 2 if policy else 1)
+        admitted = False
+        cohort = {r.request_id for r in self.running}
+        if index is not None and index.drain is not None:
+            index.drain = index.drain.retire(cohort)
+        first = min((policy.remaining(r) for r in self.running), default=0) if policy is not None else 0
+        width = sum(not r.is_prefill_chunk for r in self.running)
+        gpu_idle = not cohort and not self._inflight_prefills
+        passes = (hot_ready, 0) if (gpu_idle and hot_ready > 0) else (hot_ready,)
+        for hot_reserve in passes:
+            for queue, requests in ((self.kv_holding_waiting, list(holding)), (self.waiting, list(waiting))):
+                # Prioritize executable hits without materializing their block tables.
+                tail = index.drain.child if index is not None and index.drain else None
+                requests.sort(key=lambda r: (r.request_id != tail, -max(r.num_computed_tokens, hybrid.lookup(r).L)))
+                for request in requests:
+                    if limit <= 0:
+                        return
+                    rid = request.request_id
+                    held = rid in claims
+                    if not held and slots >= self.max_num_active_reqs:
+                        continue
+                    if (
+                        not self._handle_blocked_waiting_request(request)
+                        or request.num_stale_output_tokens
+                        and not request.drop_stale_output
+                    ):
+                        continue
+                    if request.num_tokens + self.num_sampled_tokens_per_step > self.max_model_len:
+                        self.failed_decodes.add(request.request_id)
+                        continue
+                    prefix = hybrid.lookup(request)
+                    use_mixed = (
+                        rid not in hybrid.restore_disabled and hybrid.restore_mismatches.get(rid) != hybrid.revision
+                    )
+                    matched = max(prefix.T if use_mixed else 0, request.num_computed_tokens)
+                    full = min(self.max_model_len, request.num_tokens + prefill_output_reserve(request))
+                    demand = self._hybrid_slots(request, full)
+                    repins = overlap = 0
+                    if request.num_computed_tokens:
+                        demand = self._hybrid_outstanding(request)
+                    elif matched:
+                        tables = hybrid.tables(prefix, mixed=True)
+                        local = [b for group in tables for b in group if b.pool is pool and not b.is_null]
+                        repins = sum(b.ref_cnt == 0 for b in local)
+                        overlap = sum(b.block_id in hot and not b.ref_cnt for b in local) if hot_reserve else 0
+                        demand = max(0, demand - len(local))
+                    free = pool.get_num_free_blocks()
+                    resident = outstanding - claims.get(rid, 0)
+                    slack = free - (resident + demand + repins + hot_reserve - overlap + manager.watermark_blocks)
+                    if slack < 0:
+                        queued = policy.state.queued.get(request.request_id) if policy is not None else None
+                        if queued is not None and (deadline := queued.queued_since + index.config.swap_wait_s) > now:
+                            wake_at = min(wake_at, deadline)
+                        if (
+                            queued is not None
+                            and now - queued.queued_since >= index.config.swap_wait_s
+                            and index.drain is None
+                            and cohort
+                            and demand + repins <= pool.num_gpu_blocks - 1
+                        ):
+                            index.drain = DrainWitness(request.request_id, frozenset(cohort))
+                        continue
+                    if index is not None and index.drain is not None and index.drain.child != request.request_id:
+                        tail_request = self.requests.get(index.drain.child)
+                        if tail_request is not None:
+                            drain_need = self._hybrid_slots(
+                                tail_request,
+                                min(self.max_model_len, tail_request.num_tokens + prefill_output_reserve(tail_request)),
+                            )
+                            if slack < drain_need:
+                                continue
+                    needed = max(0, demand + repins - hybrid.free_uncached(0))
+                    if policy is not None and first and needed:
+                        queued = policy.state.queued.get(request.request_id)
+                        age = now - queued.queued_since if queued is not None else 0.0
+                        gain = policy.physical.admission_gain(policy.remaining(request), first, width)
+                        restored = prefix.T if use_mixed and prefix.T > prefix.L else 0
+                        host_free = hybrid.free_uncached(1)
+                        credit = policy.breakout_credit(
+                            gain, slack, host_free, needed, restored, request.num_prompt_tokens, age
+                        )
+                        if queued is not None and host_free >= needed and 2 * restored >= request.num_prompt_tokens:
+                            dma = sum(policy.physical.transfer(needed, tree.page_size, d) for d in ("h2d", "d2h"))
+                            deadline = queued.queued_since + max(policy.h_hbm / 2, dma)
+                            if deadline > now:
+                                wake_at = min(wake_at, deadline)
+                        loss = hybrid.eviction_quote(needed, hot if hot_reserve else frozenset(), policy)
+                        if credit <= loss:
+                            continue
+                    else:
+                        credit = gain = 0
+                    if policy is not None and credit > gain:
+                        policy.breakout_used = True
+                    accepted = selected._admit(queue, request, limit, hybrid_expected=matched)
+                    if accepted is None or not accepted and request.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
+                        continue
+                    admitted = True
+                    if index is not None and index.drain is not None and index.drain.child == request.request_id:
+                        index.drain = None
+                    slots += not held
+                    claims[rid] = self._hybrid_outstanding(request)
+                    outstanding = resident + claims[rid]
+                    limit -= accepted
+                    batch.tokens += accepted
+                    (batch.holding if queue is self.kv_holding_waiting else batch.waiting).append(request)
+                    if hot_reserve == 0 and hot_ready > 0:
+                        return
+            if admitted:
+                break
+
+        if not admitted:
+            expiry = tree.v8.next_heat_expiry() if tree.v8 is not None else float("inf")
+            hybrid.admission_miss = revision, room, min(expiry, wake_at)
+
     def _schedule_batch(self, chunked, decode, waiting, holding, throttle_prefills):
         tree = self.tree_cache
         selected = ScheduleBatch(self, throttle_prefills)
@@ -1465,7 +1691,8 @@ class MoriScheduler(Scheduler):
                     self.kv_cache_manager.stash_hiradix_chunk(
                         request, latest_forward=request.last_sched_seq == self.sched_step_seq
                     )
-        v9 = tree.v8 is not None and tree.v8.v9 is not None
+        v8 = getattr(tree, "v8", None)
+        v9 = v8 is not None and v8.v9 is not None
         if v9 and not self.finished_recving_kv_req_ids:
             waiting, holding = self.waiting, self.kv_holding_waiting
         else:
@@ -1476,9 +1703,11 @@ class MoriScheduler(Scheduler):
                 if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                     self._handle_blocked_waiting_request(request)
             tree.drain_exclusive_loads()
-            if tree.v8 is not None:
+            if v8 is not None:
                 waiting, holding = list(self.waiting), list(self.kv_holding_waiting)
-        if tree.v8 is not None:
+        if getattr(tree, "hybrid", None) is not None:
+            output, batch = self._schedule_hybrid(chunked, decode, waiting, holding, throttle_prefills)
+        elif v8 is not None:
             output, batch = self._schedule_v8(chunked, decode, waiting, holding, throttle_prefills)
         else:
             output, batch = self._schedule_batch(chunked, decode, waiting, holding, throttle_prefills)
@@ -1501,7 +1730,7 @@ class MoriScheduler(Scheduler):
         )
         if output.preempted_req_ids or prefill_refreshes_running:
             self._full_prefill_running = None
-        elif tree.v8 is None and batch.full and self.running and not tree.evictions_pending():
+        elif v8 is None and batch.full and self.running and not tree.evictions_pending():
             self._full_prefill_running = set(self.running)
         has_forward = bool(output.num_scheduled_tokens)
         if self.failed_decodes:

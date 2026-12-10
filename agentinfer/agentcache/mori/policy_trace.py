@@ -52,6 +52,17 @@ def program_key(ref):
     return [ref.program_id, ref.generation] if ref is not None else None
 
 
+def native_v9_report(policy):
+    stat = ("plan_ns", "sched_cpu_ns", "inline_dma_ns", "pressured_sched_cpu_ns")
+    res = {k: getattr(policy, k) for k in ("loser_plans", "max_winner_plans", "pos")}
+    res.update({k: getattr(policy, k).summary() for k in stat}, quote_ns=policy.native_quote_ns.summary())
+    res.update(future_oracle_reads=policy.state.future_oracle_reads, plan_rejections=policy.rejected)
+    res["winner_plans"], res["winner_plans_total"] = policy.max_winner_plans, policy.total_winner_plans
+    res["turnover_horizon_s"] = {"hbm": policy.h_hbm, "dram": policy.h_as}
+    res["calibration"] = {k: getattr(policy.physical, k) for k in ("t0", "cb", "s_pf", "bw_h2d", "bw_d2h")}
+    return res
+
+
 class PolicyTrace:
     """One append-only writer on the EngineCore owner. No file when disabled."""
 
@@ -162,7 +173,7 @@ class PolicyTrace:
             result[name] = {
                 "total_pages": total,
                 "free_pages": pool.get_num_free_blocks(),
-                "indexed_ready_pages": len(tier.ready),
+                "indexed_ready_pages": len(tier.ready) if tree.hybrid is None else pool.get_num_free_blocks(),
                 "uncached_pages": tier.free_uncached(),
             }
         result["page_tokens"] = tree.page_size
@@ -176,7 +187,7 @@ class PolicyTrace:
         for name, tier in (("hbm", tree.device), ("dram", tree.host)):
             counts = (
                 tier.free_uncached(),
-                len(tier.ready),
+                len(tier.ready) if tree.hybrid is None else tier.pool.get_num_free_blocks(),
                 tier.pool.get_num_free_blocks(),
                 tier.pool.num_gpu_blocks - 1,
             )
@@ -191,6 +202,9 @@ class PolicyTrace:
         if request is None or pools is None:
             return {"state": "unverified", "reason": "no_native_request"}
         tree = owner.tree_cache
+        if tree.hybrid is not None:
+            hit = tree.hybrid.lookup(request)
+            return {"state": "unverified", "hbm_prefix_tokens": hit.L, "mixed_prefix_tokens": hit.T}
         device, host = tree.request_match(request, touch=False)
         page = tree.page_size
         repins = sum(block.ref_cnt == 0 for block in device)
@@ -324,7 +338,12 @@ class PolicyTrace:
             pool = tree.device.pool
             free = pool.get_num_free_blocks()
             unused = tree.device.free_uncached()
-            fields = {"F": free, "U": unused, "H": tree.v8.hot_count(free, unused, pool.num_gpu_blocks - 1)}
+            hot = (
+                tree.v8.hot_count(free, unused, pool.num_gpu_blocks - 1)
+                if tree.hybrid is None
+                else len(tree.hybrid.hot_slots(tree.v8) & tree.hybrid.ready[0])
+            )
+            fields = {"F": free, "U": unused, "H": hot}
         self.emit(
             "snapshot",
             boundary=boundary,

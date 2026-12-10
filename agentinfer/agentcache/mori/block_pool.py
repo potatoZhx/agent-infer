@@ -26,6 +26,9 @@ class MoriBlockPool(BlockPool):
         super().__init__(*args, **kwargs)
         self._tier_index: _TierIndex | None = None
         self._hiradix_owns_prefix_index = False
+        self.hybrid_index = None
+        self.hybrid_tier = 0
+        self.hybrid_protected = frozenset()
 
     @property
     def hiradix_index(self) -> _TierIndex | None:
@@ -87,10 +90,36 @@ class MoriBlockPool(BlockPool):
         # HiCache reports capacity less both unused and evictable KV.
         return (capacity - len(index.ready)) / capacity
 
+    def discard_hybrid_hash(self, block: KVCacheBlock) -> None:
+        super()._maybe_evict_cached_block(block)
+
+    def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
+        if self.hybrid_index is not None:
+            self.hybrid_index.remove(self.hybrid_tier, block)
+        return super()._maybe_evict_cached_block(block)
+
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         index = self._tier_index
         if index is None:
-            return super().get_new_blocks(num_blocks)
+            if not self.hybrid_protected or not num_blocks:
+                return super().get_new_blocks(num_blocks)
+            selected = []
+            cursor = self.free_block_queue.fake_free_list_head.next_free_block
+            while len(selected) < num_blocks and cursor is not None and cursor.next_free_block is not None:
+                if cursor.block_id not in self.hybrid_protected:
+                    selected.append(cursor)
+                cursor = cursor.next_free_block
+            if len(selected) != num_blocks:
+                raise ValueError("MORI hybrid allocation exceeds unprotected free slots")
+            for block in selected:
+                self.free_block_queue.remove(block)
+            self._notify_reuse(selected)
+            for block in selected:
+                self._maybe_evict_cached_block(block)
+                block.ref_cnt += 1
+                if self.metrics_collector:
+                    self.metrics_collector.on_block_allocated(block)
+            return selected
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
@@ -161,6 +190,10 @@ class MoriBlockPool(BlockPool):
         """
         index = self._tier_index
         if index is None:
+            if self.hybrid_index is not None:
+                for block in blocks:
+                    if not block.is_null and not block.ref_cnt:
+                        self.hybrid_index.pin_changed(self.hybrid_tier, block, ready=False)
             super().touch(blocks)
             return
         for block in blocks:
@@ -184,6 +217,11 @@ class MoriBlockPool(BlockPool):
         """
         index = self._tier_index
         if index is None:
+            if self.hybrid_index is not None:
+                ordered_blocks = list(ordered_blocks)
+                for block in ordered_blocks:
+                    if not block.is_null and block.ref_cnt == 1:
+                        self.hybrid_index.pin_changed(self.hybrid_tier, block, ready=True)
             super().free_blocks(ordered_blocks)
             return
         # Identify blocks with hash (LRU cache) and without it (never match APC)
@@ -226,6 +264,8 @@ class MoriBlockPool(BlockPool):
             return False
         if (index := self._tier_index) is not None:
             index.on_cache_reset()
+        if self.hybrid_index is not None:
+            self.hybrid_index.reset_tier(self.hybrid_tier)
         return True
 
     def bind_hiradix_index(self, index: _TierIndex, *, authoritative: bool = False) -> None:

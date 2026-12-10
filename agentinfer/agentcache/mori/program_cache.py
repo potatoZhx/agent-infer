@@ -61,6 +61,14 @@ class HiRadixProgramCache:
         """Inspect physical page ownership on demand, outside the scheduling hot path."""
         owners: dict[ProgramRef, dict[str, int]] = {}
         tree = self.tree
+        if tree.hybrid is not None:
+            for checkpoint in tree.hybrid.checkpoints:
+                ref = checkpoint.program
+                if not isinstance(ref, ProgramRef) or not tree.placement.has_program(ref):
+                    continue
+                row = owners.setdefault(ref, {"hbm_pages": 0, "dram_pages": 0, "shared_pages": 0})
+                row["hbm_pages"] += sum(pair[0] is not None for pair in checkpoint.sparse_deps.values())
+                row["dram_pages"] += sum(pair[1] is not None for pair in checkpoint.sparse_deps.values())
         for page in tree.pages.values():
             if tree.v8 is not None:
                 bucket = tree.v8.by_node.get(page)
