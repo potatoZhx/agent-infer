@@ -52,6 +52,7 @@ def _hybrid_config(
     step_blocks: int = 8,
     swa_window_blocks: int = 4,
     model_blocks: int = 256,
+    max_num_seqs: int = 16,
 ):
     size = 16 if kind == "gemma" else 784
     step = size * step_blocks
@@ -90,7 +91,7 @@ def _hybrid_config(
         additional_config={"agentcache": {"strategy": "mori", "mori_hybrid_p0": True, "mori": {"policy": "safe"}}},
         scheduler_config=SchedulerConfig.default_factory(
             max_num_batched_tokens=step,
-            max_num_seqs=min(16, step),
+            max_num_seqs=min(max_num_seqs, step),
             max_model_len=maximum,
             scheduler_reserve_full_isl=True,
             disable_hybrid_kv_cache_manager=False,
@@ -277,6 +278,22 @@ def test_program_admission_charges_acting_checkpoint_without_a_native_request():
         required = ledger.required(ref)
         assert list(ledger.release_prefixes((ref,), 0)) == [required]
         assert ledger.hbm_room == cache.observe_backend().hbm_capacity_tokens - required
+    finally:
+        scheduler.shutdown()
+
+
+def test_gemma_short_context_reserve_admits_restore_probe_prompt():
+    scheduler = _make_scheduler(
+        "gemma", gpu_blocks=600, step_blocks=32, swa_window_blocks=64, model_blocks=96, max_num_seqs=1
+    )
+    try:
+        layout = scheduler.kv_layout
+        assert layout.swa_steady_blocks == (66,) * 5
+        assert layout.swa_transient_blocks == 150
+        request = _managed_req("probe-cold", "probe", 1250, range(1, 79), max_tokens=32)
+        scheduler.add_request(request)
+        assert request.request_id in scheduler.requests
+        assert scheduler.schedule().num_scheduled_tokens == {request.request_id: 512}
     finally:
         scheduler.shutdown()
 

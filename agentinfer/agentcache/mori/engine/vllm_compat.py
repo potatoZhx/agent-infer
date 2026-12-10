@@ -174,13 +174,19 @@ def _validate_kv_layout(vllm_config, kv_cache_config) -> MoriHybridKVLayout | No
                 raise ValueError("MORI hybrid requires Mamba align mode without speculative blocks")
             bound = spec.max_memory_usage_bytes(vllm_config) // spec.page_size_bytes
             mamba.append(max(bound, 3) if vllm_config.scheduler_config.async_scheduling else bound)
+    context_pages = cdiv(vllm_config.model_config.max_model_len, size)
+    inflight_pages = cdiv(vllm_config.max_in_flight_tokens, size)
+    # No window can transiently retain more than the model's entire context.
+    # This matters for small forced-restore probes as well as short-context serving.
+    slots = vllm_config.scheduler_config.max_num_seqs
+    transient = sum(min(inflight_pages, slots * max(0, context_pages - steady)) for steady in swa_steady)
     return MoriHybridKVLayout(
         size,
         full,
         tuple(swa),
         tuple(mamba),
         buffer_blocks=max(1, cdiv(BUFFER_PER_PROGRAM, size)),
-        swa_transient_blocks=cdiv(vllm_config.max_in_flight_tokens, size) * len(swa),
+        swa_transient_blocks=transient,
         swa_steady_blocks=tuple(swa_steady),
         swa_hit_blocks=tuple(swa_hits),
     )
