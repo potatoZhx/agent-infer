@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 from agentinfer.scheduling.domain import ProgramRef
 from agentinfer.scheduling.factors import StrategyFactors
+from agentinfer.scheduling.mori.sections import EMPTY_SECTIONS, SectionSet
 
 
 @dataclass
@@ -26,6 +27,7 @@ class MoriProgramFactors:
     retained_tokens: int = 0
     prefill_pending: dict[str, int] = field(default_factory=dict)
     native_requests: set[str] = field(default_factory=set)
+    acting_slots_on_arrival: SectionSet = EMPTY_SECTIONS
 
     def idleness(self, now: float) -> float:
         """Port ThunderAgent Program.idleness and the Router's missing-history default."""
@@ -64,8 +66,8 @@ class MoriGlobalFactors:
     drain_holder: ProgramRef | None = None
     holder_dispatched: bool = False
     atomic_rejections: int = 0
-    full_attachments: Callable[[ProgramRef, set[str], bool, int], set[int]] | None = None
-    retained_sections: Callable[[ProgramRef], tuple[set[tuple[object, int]], int]] | None = None
+    full_attachments: Callable[[ProgramRef, set[str], bool], SectionSet] | None = None
+    retained_sections: Callable[[ProgramRef, bool], tuple[SectionSet, SectionSet]] | None = None
 
 
 MoriFactors = StrategyFactors[MoriGlobalFactors, MoriProgramFactors]

@@ -27,6 +27,7 @@ class ScheduleBatch:
         self.blocks: dict[str, KVCacheBlocks] = {}
         self.tokens: dict[str, int] = {}
         self.has_sync_kv_loads = False
+        self.decode_reserve = 0
         self.async_restores: set[str] = set()
         self.input_budget = scheduler.scheduler_config.max_num_batched_tokens
         self.budget = scheduler.max_num_scheduled_tokens
@@ -91,6 +92,7 @@ class ScheduleBatch:
                 request,
                 new_tokens,
                 num_lookahead_tokens=owner.num_lookahead_tokens,
+                reserved_blocks=self.decode_reserve,
             )
             if blocks is None:
                 # The MORI controller may have staged a writeback at the
@@ -175,7 +177,9 @@ class ScheduleBatch:
                         request.replay_start = previous_replay_start
                         return None
 
-        reserved = owner._inflight_prefill_reserved_blocks() if asynchronously else 0
+        reserved = self.decode_reserve
+        if asynchronously:
+            reserved += owner._inflight_prefill_reserved_blocks()
         blocks = manager.allocate_slots(
             request,
             max(0, scheduled - replay),
@@ -189,6 +193,8 @@ class ScheduleBatch:
             has_scheduled_reqs=bool(owner.running),
         )
         if blocks is None:
+            if asynchronously and owner.kv_layout is not None:
+                owner.tree_cache.cache_controller._free_pending_restore(request_id)
             request.replay_start = previous_replay_start
             return None
         full_blocks = manager.get_blocks(request_id)

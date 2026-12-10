@@ -10,6 +10,7 @@ from agentinfer.scheduling.mori.factors import MoriFactors, MoriGlobalFactors, M
 from agentinfer.scheduling.mori.ledger import MoriLedger
 from agentinfer.scheduling.mori.safe.relief import apply_placement_plan, displacement_plan, pressure_relief_plan
 from agentinfer.scheduling.mori.safe.reservations import age_holder
+from agentinfer.scheduling.mori.sections import EMPTY_SECTIONS
 from agentinfer.scheduling.snapshot import SchedulingSnapshot
 from agentinfer.scheduling.strategy import SchedulingStrategy
 from agentinfer.scheduling.transitions import ProgramPlacement, TransitionController, TransitionKind, TransitionRequest
@@ -39,6 +40,12 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
         context_chars = event.field("context_chars")
         program.context_chars = int(context_chars or 0)
         if self.config.kv_layout is not None:
+            state = factors.global_factors
+            program.acting_slots_on_arrival = EMPTY_SECTIONS
+            if ref in state.active and event.previous_status is ProgramStatus.ACTING and state.full_attachments:
+                full = state.full_attachments(ref, program.native_requests, True)
+                _, sparse = state.retained_sections(ref, True)
+                program.acting_slots_on_arrival = full.union(sparse)
             prompt = int(event.field("prompt_tokens"))
             horizon = prompt + int(event.field("mori_max_output_tokens") or 0)
             if event.previous_status is ProgramStatus.REASONING:
@@ -198,7 +205,10 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
         else:
             outcome = self._admit_arrival(ledger, transitions, candidate)
             if outcome.disposition is AdmissionDisposition.QUEUED:
-                self._emergency(ledger, transitions)
+                if ledger.kv_layout is not None and (holder := age_holder(ledger, None)):
+                    self._drain(ledger, transitions, holder)
+                else:
+                    self._emergency(ledger, transitions)
         if candidate in state.active and outcome.disposition is AdmissionDisposition.QUEUED:
             return AdmissionOutcome(
                 AdmissionDisposition.ADMITTED, "mori_safe_pressure_resume", ledger.required(candidate)
@@ -215,7 +225,15 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
         required = ledger.required(candidate)
         need = required if ledger.kv_layout is None else ledger.admission_blocks(candidate)
         if candidate in state.active:
-            if ledger.kv_layout is not None and ledger.hbm_room < need - required:
+            pause = False
+            if ledger.kv_layout is not None:
+                room = ledger.hbm_room
+                pause = room < need - required
+                holder = age_holder(ledger, None)
+                if holder is not None and holder != candidate and not state.holder_dispatched:
+                    growth = ledger.reentry_growth(candidate, program.acting_slots_on_arrival)
+                    pause |= growth > 0 and growth >= ledger.backfill_room(holder, room=room + growth)
+            if pause:
                 placement = (
                     ProgramPlacement.ASYNC
                     if ledger.dram_room >= ledger.program_dram_blocks(candidate)
@@ -225,7 +243,10 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
                     TransitionRequest(TransitionKind.PAUSE, candidate, "mori_reentry_capacity", placement=placement)
                 )
                 if result.applied:
-                    return self._queue(ledger, transitions, candidate)
+                    outcome = self._queue(ledger, transitions, candidate)
+                    if holder is not None:
+                        self._drain(ledger, transitions, holder)
+                    return outcome
             if program.reasoning_since is None:
                 program.reasoning_since = snapshot.observed_at_monotonic_s
             return AdmissionOutcome(AdmissionDisposition.ADMITTED, "mori_active", required)
@@ -278,7 +299,10 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
         holder = age_holder(ledger, self.config.aging_threshold_s)
         program = strategy_factors.for_program(completed)
         if holder and program.future_credit is not None and ledger.is_idle(completed):
-            if not apply_placement_plan(ledger, transitions, displacement_plan(ledger, (completed,), holder)):
+            if ledger.kv_layout is not None and ledger.admission_blocks(holder) <= ledger.hbm_room:
+                self._apply(transitions, TransitionKind.CLEAR_PAUSE_MARK, completed, "mori_complete_mark")
+                program.future_credit = None
+            elif not apply_placement_plan(ledger, transitions, displacement_plan(ledger, (completed,), holder)):
                 return
         else:
             self._complete_marked(ledger, transitions, completed)
@@ -352,6 +376,9 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
         demand = self._parked_demand(ledger)
         if not demand:
             return
+        if ledger.kv_layout is not None:
+            self._emergency(ledger, transitions)
+            return
         need = max(demand)
         candidates = []
         for ref in ledger.factors.global_factors.active:
@@ -391,7 +418,8 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
                 (new if ledger.factors.for_program(ref).steps <= 1 else returning).append(ref)
         returning.sort(key=lambda ref: ledger.factors.for_program(ref).idleness(now))
         returners = [(ref, "mori_admit_warm") for ref in warm] + [(ref, "mori_admit_waiting") for ref in returning]
-        new.sort(key=ledger.required if ledger.kv_layout is None else ledger.admission_blocks)
+        if ledger.kv_layout is None:
+            new.sort(key=ledger.required)
         return returners + [(ref, "mori_admit_waiting") for ref in new]
 
     def _repair_hbm(self, ledger: MoriLedger, transitions: TransitionController, now: float) -> None:
@@ -460,11 +488,12 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
             # The allocator owns the reservation until its first compute
             # commit. Other Programs can still use headroom charged after it.
             for ref, reason in ordered:
-                if ledger.safety_required(ref) < ledger.hbm_room:
+                need = ledger.safety_required(ref) if ledger.kv_layout is None else ledger.admission_blocks(ref)
+                if need < ledger.hbm_room:
                     self._resume(ledger, transitions, ref, reason)
             return
 
-        need = ledger.safety_required(holder)
+        need = ledger.admission_blocks(holder)
         if need <= ledger.hbm_room:
             self._resume(ledger, transitions, holder, "mori_safe_drain_holder")
             return
@@ -481,7 +510,8 @@ class MoriStrategy(SchedulingStrategy[MoriGlobalFactors, MoriProgramFactors]):
                 if result.applied:
                     program.future_credit = ledger.required(ref)
         for ref, _ in ordered:
-            if ref != holder and ledger.safety_required(ref) < ledger.backfill_room(holder):
+            need_backfill = ledger.admission_blocks(ref)
+            if ref != holder and need_backfill < ledger.backfill_room(holder):
                 self._resume(ledger, transitions, ref, "mori_safe_protected_backfill")
         # Preserve the holder's release boundary when filling unpledged space.
         remaining = [(ref, reason) for ref, reason in ordered if ref not in state.active]

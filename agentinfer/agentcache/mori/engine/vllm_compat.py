@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from functools import wraps
+from functools import partial, wraps
 from inspect import Parameter, signature
 from threading import RLock, get_ident
 
@@ -14,6 +14,7 @@ from vllm.logger import init_logger
 
 from agentinfer.scheduling.mori.config import BUFFER_PER_PROGRAM, MoriHybridKVLayout
 
+DEFAULT_MAX_PREFILL_TOKENS = 16_384
 _CONSTRUCTION_LOCK = RLock()
 logger = init_logger("vllm.agentinfer.mori.compat")
 
@@ -174,6 +175,11 @@ def _validate_kv_layout(vllm_config, kv_cache_config) -> MoriHybridKVLayout | No
                 raise ValueError("MORI hybrid requires Mamba align mode without speculative blocks")
             bound = spec.max_memory_usage_bytes(vllm_config) // spec.page_size_bytes
             mamba.append(max(bound, 3) if vllm_config.scheduler_config.async_scheduling else bound)
+    settings = vllm_config.additional_config.get("agentcache", {})
+    max_prefill_tokens = settings.get("mori_max_prefill_tokens", DEFAULT_MAX_PREFILL_TOKENS)
+    if type(max_prefill_tokens) is not int or max_prefill_tokens <= 0:
+        raise ValueError("mori_max_prefill_tokens must be a positive integer")
+    step_tokens = min(max_prefill_tokens, vllm_config.scheduler_config.max_num_batched_tokens)
     context_pages = cdiv(vllm_config.model_config.max_model_len, size)
     inflight_pages = cdiv(vllm_config.max_in_flight_tokens, size)
     # No window can transiently retain more than the model's entire context.
@@ -188,6 +194,7 @@ def _validate_kv_layout(vllm_config, kv_cache_config) -> MoriHybridKVLayout | No
         buffer_blocks=max(1, cdiv(BUFFER_PER_PROGRAM, size)),
         swa_transient_blocks=transient,
         swa_inflight_pages=inflight_pages,
+        swa_prefill_step_pages=cdiv(step_tokens, size),
         max_model_len=vllm_config.model_config.max_model_len,
         swa_steady_blocks=tuple(swa_steady),
         swa_hit_blocks=tuple(swa_hits),
@@ -260,9 +267,13 @@ def install_mori_inline_eviction_writeback() -> None:
             worker = worker_connector.worker_handler
             if worker is not None and isinstance(worker._backend, DmaCopyBackend):
                 controller.inline_eviction_writeback = worker_connector.writeback_inline
-                if getattr(scheduler, "kv_layout", None) is not None:
+                hybrid = getattr(scheduler, "kv_layout", None) is not None
+                if hybrid:
+                    controller.inline_eviction_writeback = partial(worker_connector.writeback_inline, synchronize=False)
                     controller.inline_writeback_fence = worker.store_stream.synchronize
-                logger.info_once("MORI HiRadix uses local synchronous eviction writeback")
+                    logger.info_once("MORI Hybrid HiRadix polls local eviction writeback events")
+                else:
+                    logger.info_once("MORI HiRadix uses local synchronous eviction writeback")
                 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
                 if (
@@ -275,7 +286,11 @@ def install_mori_inline_eviction_writeback() -> None:
                 ):
                     # Freed pages have passed the native step fence.
                     # The controller checks readiness again before pinning each victim.
-                    controller.inline_retired_writeback = worker_connector.writeback_retired
+                    controller.inline_retired_writeback = (
+                        partial(worker_connector.writeback_retired, synchronize=False)
+                        if hybrid
+                        else worker_connector.writeback_retired
+                    )
                     worker_connector.early_layerwise_loads = bool(connector.mori_batch_loads)
                     if (
                         tree.share_issued_loads

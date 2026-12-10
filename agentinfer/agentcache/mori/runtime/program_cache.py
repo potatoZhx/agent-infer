@@ -8,6 +8,7 @@ from agentinfer.agentcache.mori.engine.kv.hiradix import HiRadix
 from agentinfer.agentcache.mori.runtime.controller import BackendObservation, ProgramOperation
 from agentinfer.scheduling.domain import ProgramRef
 from agentinfer.scheduling.mori.config import MoriHybridKVLayout
+from agentinfer.scheduling.mori.sections import EMPTY_SECTIONS, SectionSet
 
 
 class HiRadixProgramCache:
@@ -16,39 +17,19 @@ class HiRadixProgramCache:
         self.kv_layout = kv_layout
         self.manager = manager
 
-    def full_attachments(self, ref: ProgramRef, request_ids: set[str], acting: bool, pages: int) -> set[int]:
-        """Report physical Full slots, using native attachments for running requests."""
-        tree = self.tree
-        ids: set[int] = set()
+    def full_attachments(self, ref: ProgramRef, request_ids: set[str], acting: bool) -> SectionSet:
+        """Report physical Full slots from checkpoint or native block-table ownership."""
         if acting:
-            for node, group in tree.retained_full_sections(ref):
-                if node.depth <= pages and node.device_groups[group]:
-                    ids.add(next(iter(node.device_groups[group])))
-        elif self.manager is not None:
-            for group in tree.full:
-                native = self.manager.coordinator.single_type_managers[group]
-                for request_id in sorted(request_ids):
-                    row = native.req_to_blocks.get(request_id, ())
-                    ids.update(
-                        block.block_id
-                        for block in row[:pages]
-                        if not block.is_null and block.ref_cnt and not tree.device.pool.dma_pins[block.block_id]
-                    )
-        # A Program's commitment covers one sequence extent per Full group.
-        limit = pages * len(tree.full)
-        return ids if len(ids) <= limit else set(sorted(ids)[:limit])
+            return self.tree.retained_full_sections(ref)
+        if self.manager is None:
+            return EMPTY_SECTIONS
+        slots = EMPTY_SECTIONS
+        for request_id in request_ids:
+            slots = slots.union(self.manager.full_attachments(request_id))
+        return slots
 
-    def retained_sections(self, ref: ProgramRef) -> tuple[set[tuple[object, int]], int]:
-        tree = self.tree
-        full = tree.retained_full_sections(ref)
-        sparse = {pair for cp in tree.program_checkpoints(ref) for pair in cp.sparse_deps}
-        local_turn_sparse = {
-            (node, group)
-            for cp in tree.active_checkpoints.get(ref, {}).values()
-            for node, group in cp.sparse_deps
-            if node.device_groups[group]
-        }
-        return full | sparse, len(local_turn_sparse)
+    def retained_sections(self, ref: ProgramRef, acting: bool) -> tuple[SectionSet, SectionSet]:
+        return self.tree.retained_sections(ref, acting=acting)
 
     def first_step_tokens(self, request) -> int:
         tree = self.tree

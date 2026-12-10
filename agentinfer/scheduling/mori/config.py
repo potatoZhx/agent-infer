@@ -23,6 +23,7 @@ class MoriHybridKVLayout:
     swa_transient_blocks: int = 0
     swa_inflight_pages: int = 0
     max_model_len: int | None = None
+    swa_prefill_step_pages: int = 0
 
     def __post_init__(self) -> None:
         if self.buffer_blocks is None:

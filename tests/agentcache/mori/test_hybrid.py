@@ -36,8 +36,10 @@ from agentinfer.agentcache.mori.runtime.bridge import MoriAsyncSchedulerBridge
 from agentinfer.agentcache.mori.runtime.controller import ProgramOperation
 from agentinfer.agentcache.mori.serving.admission_api import _ChatAdd
 from agentinfer.agentcache.mori.serving.profile import configure_embedded
-from agentinfer.scheduling.domain import ProgramRef, ProgramStatus
-from agentinfer.scheduling.transitions import ProgramPlacement
+from agentinfer.scheduling.domain import ProgramRef, ProgramState, ProgramStatus
+from agentinfer.scheduling.mori.factors import MoriProgramFactors
+from agentinfer.scheduling.mori.safe.relief import displacement_plan, pressure_relief_plan
+from agentinfer.scheduling.transitions import ProgramPlacement, TransitionController, TransitionKind, TransitionResult
 from tests.agentcache.mori.helpers import _request, key
 from tests.helpers.marks import test_marks
 
@@ -1135,7 +1137,8 @@ def test_recompute_stops_at_shared_full_only_boundary_and_publishes_fork(kind):
         assert result.full_mixed_tokens == 4 * page
         assert result.mixed_tokens == 0
         step = scheduler.schedule()
-        assert step.num_scheduled_tokens == {req.request_id: 4 * page}
+        tokens = 4 * page if kind == "qwen" else req.num_prompt_tokens
+        assert step.num_scheduled_tokens == {req.request_id: tokens}
         _drive_ack(scheduler, step)
         tip = tree.pages[req.block_hashes[3]]
         assert tree._fork_checkpoints[tip].role == "fork"
@@ -1186,12 +1189,13 @@ def test_host_whole_tail_eviction_reclaims_sparse_and_leaves_adjacent_cut_and_si
         assert tree.stamp_checkpoint(ref, hashes, 2 * size)
         assert tree.stamp_checkpoint(ref, hashes, 5 * size)
         assert tree.stamp_checkpoint(ref, sibling, 3 * size)
-        gpu = _seed_tree_tier(tree, hashes, dict.fromkeys(tree.mamba, (4,)), program=ref)
+        gpu = _seed_tree_tier(tree, hashes, {0: (2, 3), **dict.fromkeys(tree.mamba, (4,))}, program=ref)
 
         reserved = tree._reserve_host_pages(1, frozenset(block.block_id for block in side.values()))
         assert len(reserved) == 1
         assert all(host[0, i].block_hash is None for i in (2, 3, 4))
         assert all(host[g, 4].block_hash is None and gpu[g, 4].block_hash is None for g in tree.mamba)
+        assert all(tree.device.binding(gpu[0, i].block_id) == (tree.pages[hashes[i]], 0) for i in (2, 3))
         assert all(host[g, 1].block_hash is not None for g in range(tree.num_groups))
         assert all(block.block_hash is not None for block in side.values())
         assert set(tree.active_checkpoints[ref]) == {hashes[1], sibling[2]}
@@ -1234,7 +1238,7 @@ def test_failed_inline_demotion_keeps_cut_and_can_retry():
 
 
 def test_gemma_4250_block_schedule_microbenchmark(record_property):
-    """Ensure read-only bitmask lookup + epoch caching keeps schedule() well under 1.5 ms on 4,250-block Gemma prefixes."""
+    """Ensure read-only bitmask lookup + epoch caching keeps schedule() well under 1.0 ms on 4,250-block Gemma prefixes."""
     scheduler = _make_scheduler(
         "gemma", gpu_blocks=49_152, cpu_blocks=18_000, step_blocks=512, swa_window_blocks=64, model_blocks=8192
     )
@@ -1315,7 +1319,293 @@ def test_gemma_4250_block_schedule_microbenchmark(record_property):
 
         med = median(sched_times)
         record_property("schedule_median_ms", med)
-        assert med < 1.5, f"schedule() median {med:.3f} ms exceeded 1.5 ms"
+        assert med < 1.0, f"schedule() median {med:.3f} ms exceeded 1.0 ms"
         assert all(req.num_preemptions == 0 for req in reqs)
+    finally:
+        scheduler.shutdown()
+
+
+def test_decode_reclaims_unbacked_internal_checkpoint_at_85_percent_usage(monkeypatch):
+    scheduler = _make_scheduler("gemma", gpu_blocks=128, cpu_blocks=128)
+    try:
+        tree = scheduler.tree_cache
+        pool = tree.device.pool
+        ref = _admit_ref(scheduler, "internal")
+        hashes = [BlockHash(key(i)) for i in range(1, 6)]
+        groups = {0: range(5), **dict.fromkeys(tree.swa, range(4))}
+        blocks = _seed_tree_tier(tree, hashes, groups, program=ref)
+        assert tree.stamp_checkpoint(ref, hashes, 4 * tree.page_size)
+        pool.touch([block for (group, index), block in blocks.items() if not group or (group, index) == (1, 0)])
+        pool.get_new_blocks(tree.device.free_reclaimable())
+        assert pool.get_usage() == pytest.approx(0.8504, abs=0.0001)
+        assert pool.get_num_free_blocks() == len(tree.device.protected_sparse) == 19
+        assert not tree.device.full_leaves and tree.device.free_reclaimable() == 0
+
+        class Event:
+            complete = False
+
+            def query(self):
+                return self.complete
+
+            def synchronize(self):
+                pytest.fail("An outstanding spill must remain pinned while the next decode can run")
+
+        event = Event()
+        controller = tree.cache_controller
+        controller.inline_eviction_writeback = lambda *_: event
+        request = _request("decode-growth", (), 5)
+        request.status = RequestStatus.RUNNING
+        scheduler.running.append(request)
+        monkeypatch.setattr(scheduler.kv_cache_manager, "resident_block_demand", lambda *_: 1)
+
+        assert not scheduler._prepare_group_decode([request])
+        assert len(controller._inline_store_events) == 1
+        _, stores = controller._inline_store_events[0]
+        store = stores[0]
+        gpu = store.gpu_block_ids[0]
+        cpu = store.cpu_block_ids[0]
+        node, group = tree.device.binding(gpu)
+        assert not node.host_groups[group]
+        assert pool.dma_pins[gpu] == tree.host.pool.dma_pins[cpu] == 1
+        controller.poll_inline_writebacks()
+        assert tree.device.binding(gpu) == (node, group)
+
+        event.complete = True
+        controller.poll_inline_writebacks()
+        assert tree.device.binding(gpu) is None and node.host_groups[group]
+        assert pool.dma_pins[gpu] == tree.host.pool.dma_pins[cpu] == 0
+        assert scheduler._prepare_group_decode([request]) == [request]
+        assert request.num_preemptions == 0
+        assert len(tree.program_checkpoints(ref)) == 1
+        lookup = _request("lookup-history", range(1, 6), tree.page_size * 4 + 1)
+        assert tree.lookup_executable(lookup).mixed_tokens == 4 * tree.page_size
+        scheduler.running.remove(request)
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("blocked_by", ["room", "loading"])
+def test_transient_host_hit_stays_waiting_until_restore_can_be_planned(blocked_by, monkeypatch):
+    scheduler = _make_scheduler("qwen", gpu_blocks=48)
+    try:
+        tree = scheduler.tree_cache
+        size = tree.page_size
+        req = _managed_req("wait-for-restore", "restore", 4 * size + 1, range(1, 5))
+        _seed_divergent_restore(scheduler, req)
+        scheduler.add_request(req)
+        plan = tree.lookup_executable(req).restore_plan
+        assert plan and len(plan.missing_copies) == 3
+        node, group = plan.missing_copies[0][2], plan.missing_copies[0][0]
+        if blocked_by == "room":
+            monkeypatch.setattr(scheduler, "_make_group_prefill_room", lambda *_: False)
+        else:
+            tree.reserve_load_pairs([(node, group, 1, plan.missing_copies[0][3].block_id)])
+
+        assert not scheduler.schedule().num_scheduled_tokens
+        assert req in scheduler.waiting and req.status is RequestStatus.WAITING
+        assert tree.lookup_executable(req).mixed_tokens == 4 * size
+
+        if blocked_by == "room":
+            monkeypatch.undo()
+        else:
+            tree.release_load_pairs([(node, group)])
+        assert not scheduler.schedule().num_scheduled_tokens
+        assert req.status is RequestStatus.WAITING_FOR_REMOTE_KVS
+    finally:
+        scheduler.shutdown()
+
+
+def test_prompt_lineage_rotates_last_two_when_generated_end_hashes_diverge():
+    scheduler = _make_scheduler("qwen")
+    try:
+        tree = scheduler.tree_cache
+        size = tree.page_size
+        ref = _admit_ref(scheduler, "prompt-lineage")
+        trunk = [BlockHash(key(i)) for i in range(1, 7)]
+        prompts = []
+        ends = []
+        for i, depth in enumerate((2, 4, 6)):
+            hashes = [*trunk[:depth], BlockHash(key(20 + i))]
+            _seed_tree_tier(
+                tree, hashes, dict.fromkeys(range(tree.num_groups), range(depth - 2, depth + 1)), program=ref
+            )
+            turn = f"turn-{i}"
+            assert tree.stamp_checkpoint(ref, hashes, depth * size, role="turn_prompt", turn_id=turn)
+            assert tree.stamp_checkpoint(ref, hashes, (depth + 1) * size, turn_id=turn)
+            tree.finish_checkpoint_turn(ref, hashes, (depth + 1) * size, turn)
+            prompts.append(hashes[-2])
+            ends.append(hashes[-1])
+        assert set(tree.active_checkpoints[ref]) == set(prompts[1:] + ends[1:])
+        assert len(tree._branch_turns[ref]) == 1
+        assert all(tree.pages[prompt] in tree._fork_checkpoints for prompt in prompts[:2])
+    finally:
+        scheduler.shutdown()
+
+
+def test_retained_forks_and_native_attachments_follow_real_gpu_residency():
+    scheduler = _make_scheduler("qwen", gpu_blocks=48)
+    try:
+        tree = scheduler.tree_cache
+        cache = scheduler.program_admission.cache
+        ref = _admit_ref(scheduler, "resident")
+        hashes = [BlockHash(key(i)) for i in range(1, 5)]
+        groups = {0: range(4), **dict.fromkeys(tree.mamba, (1, 3))}
+        blocks = _seed_tree_tier(tree, hashes, groups, program=ref)
+        assert tree.stamp_checkpoint(ref, hashes, 2 * tree.page_size, role="fork")
+        assert tree.stamp_checkpoint(ref, hashes, 4 * tree.page_size)
+        assert cache.full_attachments(ref, set(), True).size == 4
+        host_slots, state_slots = cache.retained_sections(ref, True)
+        assert host_slots.size == 10 and state_slots.size == 6
+
+        active = [blocks[g, 3] for g in tree.mamba]
+        tree.device.pool.touch(active)
+        assert cache.retained_sections(ref, False)[1].size == 3
+        _seed_tree_tier(tree, hashes, {0: range(4)}, host=True, program=ref)
+        tree.device.pool.evict_blocks({blocks[0, i].block_id for i in range(4)})
+        assert cache.full_attachments(ref, set(), True).size == 0
+        assert cache.retained_sections(ref, True) == (host_slots, state_slots)
+        tree.device.pool.free_blocks(active)
+    finally:
+        scheduler.shutdown()
+
+
+def test_hybrid_holder_protects_cold_arrival_and_allows_hot_reentry():
+    scheduler = _make_scheduler("qwen", gpu_blocks=96, model_blocks=128)
+    try:
+        controller = scheduler.program_admission
+        factors = controller.runtime.strategy_factors.global_factors
+        page = scheduler.block_size
+        dispatched = []
+
+        def submit(name, length, hashes=()):
+            req = _managed_req(name, name.split("/")[0], length, hashes)
+            controller.add_request(req, lambda item: dispatched.append(item.request_id))
+            return req, req.sampling_params.extra_args[ATTEMPT_ARG]
+
+        idle, idle_attempt = submit("hot/first", 2 * page + 1, range(1, 3))
+        tree = scheduler.tree_cache
+        _seed_tree_tier(tree, idle.block_hashes, {0: range(2), **dict.fromkeys(tree.mamba, (1,))})
+        assert tree.stamp_checkpoint(idle._mori_program_ref, idle.block_hashes, 2 * page)
+        controller.finish(idle_attempt, idle.num_prompt_tokens, idle.num_prompt_tokens, 0)
+        run, run_attempt = submit("running/first", 64 * page)
+        head, _ = submit("head/first", 25 * page)
+        assert controller.config.aging_threshold_s is None
+        assert factors.drain_holder == head._mori_program_ref
+        assert head.request_id not in dispatched
+
+        hot, _ = submit("hot/second", 2 * page + 1, range(1, 3))
+        assert hot.request_id in dispatched
+        assert tree.lookup_executable(hot, build_restore=False).hbm_tokens == 2 * page
+        for i in range(6):
+            submit(f"small-{i}/first", 1)
+        assert factors.drain_holder == head._mori_program_ref
+        assert head.request_id not in dispatched
+        assert factors.waiting
+
+        controller.finish(run_attempt, run.num_prompt_tokens, run.num_prompt_tokens, 0)
+        assert head.request_id in dispatched and factors.holder_dispatched
+        controller.native_first_step(head._mori_program_ref)
+        assert not factors.holder_dispatched and factors.drain_holder is None
+    finally:
+        scheduler.shutdown()
+
+
+def test_200k_node_admission_controller_microbenchmark(record_property, monkeypatch):
+    scheduler = _make_scheduler(
+        "gemma",
+        gpu_blocks=102_000,
+        cpu_blocks=103_000,
+        model_blocks=6_000,
+        swa_window_blocks=2,
+        step_blocks=512,
+        max_num_seqs=40,
+    )
+    try:
+        tree = scheduler.tree_cache
+        controller = scheduler.program_admission
+        runtime = controller.runtime
+        factors = runtime.strategy_factors
+        state = factors.global_factors
+        page = tree.page_size
+        victims, waiting = [], []
+        for i in range(40):
+            ref = _admit_ref(scheduler, f"long-program-{i:02d}")
+            program = runtime.registry.require(ref)
+            program.state = ProgramState.ACTIVE if i < 20 else ProgramState.PAUSED
+            program.status = ProgramStatus.REASONING if 10 <= i < 20 or i >= 36 else ProgramStatus.ACTING
+            hashes = [BlockHash(key(i * 5000 + n)) for n in range(1, 5001)]
+            cuts = (4970, 4980, 4990, 5000)
+            sparse = tuple(j for n in cuts for j in (n - 2, n - 1))
+            groups = {0: range(5000), **dict.fromkeys(tree.swa, sparse)}
+            blocks = _seed_tree_tier(tree, hashes, groups, host=i >= 20, program=ref)
+            for j, depth in enumerate(cuts):
+                role = "turn_prompt" if j % 2 == 0 else "turn_end"
+                assert tree.stamp_checkpoint(ref, hashes, depth * page, role=role, turn_id=f"{i}-{j // 2}")
+                if role == "turn_end":
+                    tree.finish_checkpoint_turn(ref, hashes, depth * page, f"{i}-{j // 2}")
+            estimates = MoriProgramFactors(steps=2, tokens=5000 * page, retained_tokens=5000 * page, acting_since=i)
+            factors.set_program_factors(ref, estimates)
+            if i < 20:
+                state.active[ref] = None
+                if i < 10:
+                    victims.append(ref)
+                else:
+                    rid = f"running-{i}"
+                    native = scheduler.kv_cache_manager.coordinator.single_type_managers[0]
+                    native.req_to_blocks[rid] = [blocks[0, j] for j in range(5000)]
+                    tree.device.pool.touch(native.req_to_blocks[rid])
+                    estimates.native_requests.add(rid)
+            elif i < 36:
+                state.warm[ref] = estimates.retained_tokens
+            else:
+                state.waiting[ref] = None
+                state.queued_since[ref] = i
+                state.first_step_tokens[ref] = 200_000 if i < 39 else 5000
+                waiting.append((ref, "benchmark"))
+        assert len(tree.pages) == 200_000 and len(tree._retained) == 40
+        assert all(len(tree.program_checkpoints(ref)) == 4 for ref in tree._retained)
+
+        def reject(request):
+            if request.kind is TransitionKind.QUEUE:
+                return runtime._apply_transition(request)
+            return TransitionResult(request.kind, request.program, False, "fixture_repeats_same_pressure")
+
+        # Replay the same pressure with identical state at the commit boundary.
+        transitions = TransitionController(reject)
+        monkeypatch.setattr(runtime, "transition_controller", lambda: transitions)
+
+        def ledger():
+            return runtime.strategy.ledger(runtime._snapshot(), factors)
+
+        target = waiting[-1][0]
+        assert len(displacement_plan(ledger(), tuple(victims), target)) > len(victims)
+        pressure = pressure_relief_plan(ledger(), waiting, force=False)
+        assert pressure and pressure[-1].program == target
+
+        def measure(operation):
+            t0 = perf_counter()
+            operation()
+            return 1000 * (perf_counter() - t0)
+
+        operations = {
+            "handle_admission": lambda: runtime.strategy.handle_admission(
+                runtime._snapshot(), factors, transitions, target
+            ),
+            "displacement_plan": lambda: displacement_plan(ledger(), tuple(victims), target),
+            "pressure_relief_plan": lambda: pressure_relief_plan(ledger(), waiting, force=False),
+            "tick": controller.tick,
+        }
+        samples = {name: [] for name in operations}
+        totals = []
+        for _ in range(31):
+            cycle = [measure(operation) for operation in operations.values()]
+            for bucket, elapsed in zip(samples.values(), cycle, strict=True):
+                bucket.append(elapsed)
+            totals.append(sum(cycle))
+        for name, times in samples.items():
+            record_property(f"{name}_median_ms", median(times))
+        med = median(totals)
+        record_property("full_admission_cycle_median_ms", med)
+        assert med < 2.0, f"200,000-node admission cycle median {med:.3f} ms exceeded 2.0 ms"
     finally:
         scheduler.shutdown()

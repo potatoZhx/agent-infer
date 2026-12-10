@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -50,6 +51,7 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         super().__init__(*args, **kwargs)
         self._mori_cpu_backend = self.kv_event_medium == MEDIUM_CPU
         self._eviction_store_gpu_ids: set[int] = set()
+        self._inline_store_events: deque[tuple[Any, list[TransferMeta]]] = deque()
         self._prefetch_pins: dict[str, list[KVCacheBlock]] = {}
         self._pending_restore: dict[str, tuple[HybridRestorePlan, tuple[KVCacheBlock, ...]]] = {}
         self._active_restore_pairs: dict[str, tuple[tuple[RadixNode, int, KVCacheBlock, KVCacheBlock], ...]] = {}
@@ -127,7 +129,7 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         stores = self._pending_finished_stores[first_store:]
         cpu_ids = [block_id for store in stores for block_id in store.cpu_block_ids]
         try:
-            writeback(gpu_ids, cpu_ids)
+            done = writeback(gpu_ids, cpu_ids)
         except Exception:
             if self.inline_writeback_fence is None:
                 raise
@@ -135,17 +137,43 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
             # teardown. A successful fence permits retry from unchanged HBM.
             self.inline_writeback_fence()
             del self._pending_finished_stores[first_store:]
-            for store in stores:
-                self._in_flight_store_gpu_blocks.difference_update(store.gpu_block_ids)
-                self._release_transfer_refs(store)
+            self._discard_inline_stores(stores)
             logger.warning("MORI hybrid inline writeback failed; retained device copies", exc_info=True)
             return True
         del self._pending_finished_stores[first_store:]
+        if self._tree is not None and not self._tree.dense_kv and hasattr(done, "query"):
+            self._inline_store_events.append((done, stores))
+            self.poll_inline_writebacks()
+        else:
+            self._finish_inline_stores(stores)
+        return True
+
+    def poll_inline_writebacks(self, *, wait: bool = False) -> None:
+        """Retire completed local stores in copy-stream order, keeping all DMA refs until the ACK."""
+        while self._inline_store_events:
+            done, stores = self._inline_store_events[0]
+            if not done.query():
+                if not wait:
+                    break
+                done.synchronize()
+            self._inline_store_events.popleft()
+            self._finish_inline_stores(stores)
+            if wait:
+                break
+
+    def drain_inline_writebacks(self) -> None:
+        while self._inline_store_events:
+            self.poll_inline_writebacks(wait=True)
+
+    def _discard_inline_stores(self, stores: list[TransferMeta]) -> None:
+        for store in stores:
+            self._in_flight_store_gpu_blocks.difference_update(store.gpu_block_ids)
+            self._release_transfer_refs(store)
+
+    def _finish_inline_stores(self, stores: list[TransferMeta]) -> None:
         for store in stores:
             self._in_flight_store_gpu_blocks.difference_update(store.gpu_block_ids)
             self._process_store_completion(store.gpu_block_ids, store.cpu_block_ids, store.block_meta)
-        logger.info_once("MORI eviction writeback completes before the local scheduler selects its forward")
-        return True
 
     def prefetch(self, request: Request, device: list[KVCacheBlock], host: list[KVCacheBlock]) -> None:
         """Use the native DMA queue for a restore even if the extend cannot run."""
@@ -321,6 +349,12 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         return result
 
     def reset(self) -> bool:
+        if self._tree is not None and not self._tree.dense_kv:
+            while self._inline_store_events:
+                done, stores = self._inline_store_events[0]
+                done.synchronize()
+                self._inline_store_events.popleft()
+                self._discard_inline_stores(stores)
         self.release_unused_hits()
         if self._tree is not None:
             self._tree.reset_loads()

@@ -367,7 +367,7 @@ class MoriProgramAdmissionController:
             ProgramOperation(
                 request.program,
                 request.placement,
-                force_cold=self.config.kv_layout is None and request.placement is ProgramPlacement.INACTIVE,
+                force_cold=request.placement is ProgramPlacement.INACTIVE,
             )
             for request in requests
         )

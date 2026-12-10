@@ -20,6 +20,7 @@ from agentinfer.agentcache.mori.engine.kv.block_pool import MoriBlockPool
 from agentinfer.agentcache.mori.engine.kv.hiradix import HiRadix, HybridLookupResult, HybridRestorePlan
 from agentinfer.agentcache.mori.engine.kv.programs import request_program
 from agentinfer.scheduling.domain import ProgramRef
+from agentinfer.scheduling.mori.sections import EMPTY_SECTIONS, SectionBitmap, SectionSet
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -46,6 +47,7 @@ class MoriKVCacheManager(KVCacheManager):
         self._eviction_stores: dict[str, tuple[int, ...]] = {}
         self._observed_allocation: tuple[str, int] | None = None
         self._native_capacity_check = None
+        self._native_full: dict[tuple[str, int], tuple[list[KVCacheBlock], int, SectionBitmap]] = {}
         self._group_depth: dict[tuple[str, int], int] = {}
         self._turn_prompt_pages: dict[str, int] = {}
         self._fork_boundaries: dict[str, int] = {}
@@ -572,7 +574,15 @@ class MoriKVCacheManager(KVCacheManager):
 
     def limit_to_fork_boundary(self, request: Request, computed: int, tokens: int) -> int:
         boundary = self._fork_boundaries.get(request.request_id, 0)
-        return min(tokens, boundary - computed) if boundary > computed else tokens
+        tree = self.hiradix
+        if computed < boundary < computed + tokens and (
+            tree.mamba
+            or any(
+                computed + tokens > boundary + tree.specs[group].sliding_window - tree.page_size for group in tree.swa
+            )
+        ):
+            return boundary - computed
+        return tokens
 
     def _extra_blocks_above_restore(self, plan, num_tokens: int, *, apply_cap: bool = False) -> int:
         tree = self.hiradix
@@ -664,7 +674,7 @@ class MoriKVCacheManager(KVCacheManager):
         device = tree.device
         protected_reclaimable = sum(bid in device.unused or bid in device.reclaimable_sparse for bid in protected)
         new_need = max(0, count - len(protected))
-        if new_need <= device.free_reclaimable() - protected_reclaimable:
+        if new_need + reserved <= device.free_reclaimable() - protected_reclaimable:
             self._eviction_stores.pop(request_id, None)
             return False
         if request_id in self._eviction_stores:
@@ -673,7 +683,7 @@ class MoriKVCacheManager(KVCacheManager):
             ):
                 return True
             del self._eviction_stores[request_id]
-        staged = tree.stage_evictions(new_need + protected_reclaimable, protected)
+        staged = tree.stage_evictions(new_need + protected_reclaimable, protected, reserved_hbm=reserved)
         if staged is None:
             return True
         if staged:
@@ -690,7 +700,7 @@ class MoriKVCacheManager(KVCacheManager):
         boundary = self._fork_boundaries.get(request.request_id, 0)
         if summary.hbm_tokens <= 0:
             return self.empty_kv_cache_blocks, 0, boundary
-        result = tree.lookup_executable(request, touch=True, include_blocks=True)
+        result = tree.lookup_executable(request, touch=True, include_blocks=True, build_restore=False)
         return KVCacheBlocks(result.hbm_blocks), result.hbm_tokens, boundary
 
     def get_computed_blocks_for_connector(self, request: Request) -> tuple[KVCacheBlocks, int, int, bool]:
@@ -820,10 +830,32 @@ class MoriKVCacheManager(KVCacheManager):
         ):
             self._turn_prompt_pages[request.request_id] = replay_pages
 
+    def full_attachments(self, request_id: str) -> SectionSet:
+        """Snapshot the append-only native Full block tables by their current extent."""
+        slots = EMPTY_SECTIONS
+        for group in self.hiradix.full:
+            key = (request_id, group)
+            row = self.coordinator.single_type_managers[group].req_to_blocks.get(request_id)
+            if not row:
+                self._native_full.pop(key, None)
+                continue
+            cached_row, extent, bitmap = self._native_full.get(key, (None, 0, None))
+            if cached_row is not row or len(row) < extent:
+                extent, bitmap = 0, SectionBitmap()
+            if extent != len(row):
+                for block in row[extent:]:
+                    if not block.is_null:
+                        bitmap.set(block.block_id, True)
+                self._native_full[key] = (row, len(row), bitmap)
+            slots = slots.union(bitmap.snapshot())
+        return slots
+
     def _retire_groups(self, request: Request) -> None:
         tree = self.hiradix
         req_id = request.request_id
         if tree is not None:
+            for group in tree.full:
+                self._native_full.pop((req_id, group), None)
             program_id = request_program(request)
             if request.status in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED):
                 confirmed = min(request.num_tokens, request.num_computed_tokens - request.num_in_flight_tokens)

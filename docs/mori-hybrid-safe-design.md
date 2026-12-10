@@ -1,9 +1,9 @@
-# MORI Hybrid Safe v5.1
+# MORI Hybrid Safe v5.2
 
 MORI Hybrid Safe uses the same Program admission controller, scheduler, HiRadix, and native allocation lifecycle as
 Dense MORI. Hybrid resolves Full and State groups over one physical block pool per tier. Gemma 3 uses sliding-window
 attention (SWA) for State. Qwen3.8 stores aligned Mamba snapshots. The Hybrid profile requires
-`aging_threshold_s=None` and uses the existing MORI Safe Program ordering and pressure relief.
+`aging_threshold_s=None` and uses MORI Safe's head-of-line reservation and protected backfill.
 
 ## Changelog
 
@@ -21,14 +21,15 @@ attention (SWA) for State. Qwen3.8 stores aligned Mamba snapshots. The Hybrid pr
 | v4.1 | `0f68137` | Used native asynchronous restore for exact `(node, group)` pairs. |
 | v4.2 | `eb499375` | Validated single-turn sparse checkpoint behavior in attempt 07. |
 | v5.0 | `994ea9d` → `f2b2318` | Unified Dense and Hybrid and validated Cell B attempt 08. |
-| v5.1 | This revision, based on `f2b2318` | Calibrated the ledger and added fork + Last-2 and Full + State eviction. |
+| v5.1 | `18810513` | Calibrated the ledger and added fork + Last-2 and Full + State eviction. |
+| v5.2 | Attempt 10 | Revised admission, verified physical eviction room, and pipelined local D2H writes. |
 
 ## Components and ownership
 
 ```text
 agentinfer/
   scheduling/mori/
-    config.py, factors.py, ledger.py, strategy.py
+    config.py, factors.py, ledger.py, sections.py, strategy.py
     safe/relief.py, safe/reservations.py
   agentcache/mori/
     ipc.py
@@ -56,6 +57,8 @@ classDiagram
     MoriKVCacheManager *-- HiRadix
     HiRadix *-- TierIndex
     HiRadix *-- HybridCheckpoint
+    HiRadix *-- RetainedSections
+    MoriLedger ..> RetainedSections
     HiRadix *-- MoriHiCacheController
     MoriCPUOffloadConnector --> MoriHiCacheController
     HiRadixProgramCache --> HiRadix
@@ -66,33 +69,43 @@ classDiagram
 Let `B` be the page size, `L` the model context cap, and `F` the number of Full groups. All formulas count
 physical slots. The capacity of each tier excludes its null slot.
 
-- **REASONING.** Set `H = min(turn_limit, observed_tokens + max(512, B))` and
-  `P = ceil(min(L, H + 1) / B)`. Charge
-  `F * P + sum(min(P, swa_steady_g)) + sum(min(P, mamba_active_g)) + ceil(100 / B)`.
-  The footprint grows as the native scheduler observes generated tokens, including for non-streaming requests.
-- **ACTING.** Use the current Full extent and count the HBM sparse union across retained turn cuts.
-  The buffer is zero. Two separate Gemma windows occupy up to 640 blocks, and two separate Qwen snapshots
-  occupy six. A turn can retain two distinct executable cuts. Count each real pinned section when the prompt
-  and end cuts differ. Tree-owned fork cuts participate in the Host union.
-- **Transient SWA.** For each SWA group `g`, take
-  `min(inflight_pages, sum(max(0, seq_pages_i - swa_steady_g)))` over pending prefills.
-  The layout also caps the total reserve by reachable model context. The first native output clears the
-  corresponding pending prefill, and the reserve is zero after the final prefill settles.
-- **Shared Full.** Compute `sum(len(attachments_p)) - len(union(attachments_p))` using verified device Full
-  slot IDs. Running Programs supply native block-table attachments, and ACTING Programs supply
-  retained HiRadix replicas. The `_empty_` hint has no bearing on physical evidence. Sparse pricing is
-  independent of Full sharing.
-- **Host.** Warm occupancy is the cardinality of the union of Full and State `(node, group)` pairs retained
-  by all warm Programs. Each shared path, overlapping SWA window, and identical checkpoint counts once.
-  Test warm admission and reclamation using projected unions.
+- **REASONING.** Set `H = max(observed_tokens, min(turn_limit, observed_tokens + max(512, B)))` and
+  `P = ceil(min(L, H + 1) / B)`. Forecast Full and steady SWA or Mamba working slots and include
+  `ceil(100 / B)` buffer slots. Charge native Full allocations above the forecast and the resident
+  Last-2 and fork State outside the referenced native working set.
+- **ACTING.** Charge GPU-resident Full and protected State across Last-2 and fork cuts. A Host-only section
+  adds zero to the HBM commitment. ACTING carries zero buffer and zero decode slots.
+- **Transient SWA.** For each group, sum the pending prefills' extent above the steady window, with each
+  contribution capped by one prefill forward quantum and the sum capped by native inflight pages. The
+  layout caps total reserve by reachable model context. First native output clears the pending prefill.
+- **Sharing.** Union exact GPU slot IDs across active Programs. Running Full attachments follow native
+  block tables. HiRadix indexes retained replicas by physical slot and checkpoint owner. Every logical
+  Host Full or State section reserved for a warm cut contributes once, even if Programs share its prefix or
+  SWA window. The logical union reserves room for eventual demotion from HBM.
+- **Incremental facts.** Checkpoint acquire and release propagate along just the new or retired part of a
+  Program's Full path. Replica mutations update the affected owners. Native Full facts extend with the block
+  table and retire with the request. The ledger reads cached membership bitmaps. Victim prefixes use suffix
+  unions of remaining members and incremental reserve changes. Candidate evaluations intersect that
+  membership once per boundary.
 
-For a candidate, use the first-step floor and the incremental change in reserve and verified sharing. For
-multiple victims, compute the change for the entire victim set. On an arrival, MORI Safe may displace an idle
-ACTING Program with idle ratio at least 0.5. Host placement uses the projected Host footprint.
+The oldest queued Hybrid Program that can fit becomes the MORI Safe drain holder. The holder keeps its
+reservation through the first native compute step. Other cold or returning Programs may enter through
+`protected_backfill_room`, which preserves the holder's capacity across possible release orders. When the
+holder cannot fit, pressure relief tries idle ACTING victims in longest-idle-first order. Atomic placement in
+INACTIVE drops checkpoint ownership. Ordinary PAUSE preserves the cuts.
 
 Evidence includes [the ledger](../agentinfer/scheduling/mori/ledger.py),
 [controller admission and output handling](../agentinfer/agentcache/mori/runtime/controller.py), and
 [pressure relief](../agentinfer/scheduling/mori/safe/relief.py).
+
+## L2 prefill and decode
+
+L2 reserves the eligible decodes' upcoming growth when planning a prefill and carries that reserve through
+native allocation. It counts unused and reclaimable slots, and stages validated eviction when a candidate
+needs more room. Unreferenced restore dependencies are excluded from victim selection and charged against
+reclaimable room where applicable. A Host hit waits for room or a conflicting H2D transfer. A restore whose
+missing destinations alone exceed pool capacity can use the local hit and recompute the remaining suffix.
+The local computed-block lookup skips restore-plan construction.
 
 ## L1 executable checkpoints
 
@@ -103,17 +116,18 @@ snapshot in every Mamba group at the tip. These conditions determine executabili
 Each branch keeps prompt and end cuts for its latest two successful turns. The prompt replay cut is
 `floor(min(confirmed, prompt_tokens - 1) / B)`. The end cut uses confirmed, hashed pages with the in-flight
 tail subtracted. Equal node cuts share one pin, overlapping SWA windows share dependencies, and branches
-retain their own turn history. The tree indexes fork checkpoints by node and tracks their owning Program
-generations. On rotation, acquire the new cuts before dropping old ones. Upgrade an old cut in place when
-multiple children or owners need it. Cancellation drops pending turn roles.
+retain their own turn history. Rotation matches confirmed prompt ancestry and also considers a previous end
+when the next prompt extends it. Forks are keyed by node and track their Program owners. Acquire the new
+turn before retiring the old cuts, and promote shared cuts in place. Cancellation drops pending turn roles.
 
 Lookup walks the hash path once. A Full hole closes the corresponding tier view. For each SWA window size,
 track the last depth missing any required group. A cut is executable when the trailing window follows the
 last gap, including a short prefix with a complete window from the root. Mamba checks its snapshot mask at
 the current node. Record the deepest GPU and mixed executable cuts, and the deepest mixed Full extent.
 With a fixed model layout the scan costs O(L) for L pages, including when the request matches an older or
-overlapping cut. If mixed Full extends beyond mixed executable State, schedule through the boundary and
-capture the exact State when that forward confirms, before the next native SWA trim.
+overlapping cut. If mixed Full extends beyond mixed executable State, capture the exact State at the shared
+boundary when the forward confirms. Mamba splits at the exact aligned boundary. Gemma splits when
+`computed + scheduled > boundary + sliding_window - page_size` would allow the needed State to be trimmed.
 
 ```mermaid
 sequenceDiagram
@@ -140,15 +154,19 @@ suffix until the preceding checkpoint, a branch, or a live or protected dependen
 owned exclusively by affected cuts within that segment. A duplicate replica can leave when an equivalent
 ready copy remains. Protected restore sources and live request blocks remain pinned.
 
-For GPU demotion, write back bounded Full chunks with the relevant tail State. Reserve Host destinations before
-retiring GPU sources and protect Host copies the transfer needs. Publish Host replicas after completion,
-then release GPU copies. GPU State with a Host copy moves to the front of the reclaimable sparse queue when
-all dependent tips have left HBM. A failed inline writeback retains its GPU sources and releases the unused
-destinations after the transfer stream is fenced.
+For GPU demotion, stage chunks of up to 2,048 requested slots with the relevant tail State. Keep DMA source
+and destination refs until polling the recorded CUDA event confirms completion, then publish Host replicas
+and retire the GPU sources. Decode can use available slots during the copy. Fence a pending local store if
+an immediate decode cannot proceed without its slots. A failed launch keeps GPU sources and releases the
+unused Host destinations after fencing the stream.
 
-For destructive Host or cold GPU eviction, select the whole checkpoint segment. Remove last-copy Full,
-exclusive State and remaining exclusive Full replicas in that suffix. Reconcile invalidations against the
-final tier masks once. An ancestor checkpoint, sibling branch, or shared State dependency bounds the loss.
+If Full victims cannot supply enough slots, reclaim idle protected State with Host copies first. Then spill
+idle unbacked State using placement class and checkpoint recency. A running child's Full ancestry can stay
+on GPU while its historical State becomes Host-only. Native refs and DMA pins protect active State.
+
+A destructive Host or cold GPU eviction invalidates a cut when it loses its last required replica. Evict
+exclusive tail State for invalidated cuts and preserve GPU Full peers during Host replacement. A surviving
+cut or shared State dependency bounds tail cleanup. Apply invalidation once against the final tier masks.
 
 ```mermaid
 stateDiagram-v2
@@ -166,36 +184,59 @@ See [HiRadix](../agentinfer/agentcache/mori/engine/kv/hiradix.py),
 [checkpoint publication](../agentinfer/agentcache/mori/engine/kv/kv_cache_manager.py), and
 [offload](../agentinfer/agentcache/mori/engine/kv/offload.py).
 
-## Cell B attempt 08
+## Cell B attempts 08 and 09
 
-The Stage 1 run at `f2b23184` completed 1,402 requests and passed the forced Host restore parity probe.
-The comparison used Gemma 3 12B IT, 40 replay tasks, client concurrency 20, and a 48 GiB GPU KV allocation.
+Both Gemma 3 12B IT replays completed 1,402 requests across 40 replay tasks at client concurrency 20.
+Both forced Host restore probes passed. Attempt 08 used `f2b23184` and attempt 09 used `18810513`.
 
-| Metric | Vanilla | PT | Stage 1 attempt 08 |
-| --- | ---: | ---: | ---: |
-| Makespan, s | 3,038.60 | 3,114.32 | 3,152.83 |
-| HBM hits | 11.51% | 25.73% | 50.87% |
-| External hits | 66.12% | 53.99% | 30.69% |
-| Total hits | 77.63% | 79.72% | 81.56% |
-| Recomputed prompt tokens | 23,152,754 | 20,987,778 | 19,085,490 |
-| H2D blocks | 4,607,136 | 3,734,411 | 878,005 |
-| TTFT P50 / P95 / max, s | 8.44 / 22.63 / 55.33 | 0.56 / 60.01 / 315.45 | 0.48 / 42.46 / 1,130.32 |
-| TPOT P50 / P95, ms | 32.41 / 89.96 | 23.82 / 73.06 | 24.58 / 64.55 |
-| Replay / decode-in-flight 0%-SM | 2.46% / 0.00% | 4.62% / 0.07% | 7.51% / 1.37% |
-| Native Run / Wait mean | 7.07 / 3.84 | 5.91 / 0.30 | 6.03 / 0.24 |
-| Preemptions | 15 | 1 | 0 |
+| Metric | Vanilla | PT | 08 | 09 |
+| --- | ---: | ---: | ---: | ---: |
+| Makespan, s | 3,038.60 | 3,114.32 | 3,152.83 | 3,409.21 |
+| Program JCT mean, s | 527.59 | 549.27 | 542.55 | 607.99 |
+| Replay JCT mean, s | 1,191.28 | 1,238.78 | 1,227.29 | 1,375.76 |
+| HBM hits | 11.51% | 25.73% | 50.87% | 55.31% |
+| External hits | 66.12% | 53.99% | 30.69% | 29.36% |
+| Total hits | 77.63% | 79.72% | 81.56% | 84.67% |
+| Recomputed prompt tokens | 23,152,754 | 20,987,778 | 19,085,490 | 15,870,114 |
+| H2D blocks | 4,607,136 | 3,734,411 | 878,005 | 970,006 |
+| TTFT P50 / max, s | 8.44 / 55.33 | 0.56 / 315.45 | 0.48 / 1,130.32 | 0.67 / 1,533.94 |
+| TPOT P50 / P95, ms | 32.41 / 89.96 | 23.82 / 73.06 | 24.58 / 64.55 | 31.83 / 81.39 |
+| Decode-in-flight 0%-SM | 0.00% | 0.07% | 1.37% | 9.82% |
+| Sampled KV mean | 70.99% | 59.98% | 60.02% | 60.08% |
+| Preemptions | 15 | 1 | 0 | 6 |
 
-Mean JCT in attempt 08 was 542.55 s and mean KV usage while running was 62.09%. The earlier ledger
-reserved 5,120 GPU slots whenever a Program was REASONING, including confirmed decode-only periods.
-The audit counted 221 T2+ zero-hit requests totaling 13,760,515 input tokens. Four matched the nominal
-preceding cut. Under the audit's observable-fork and Last-2 counterfactual, 130 requests had an eligible
-cut totaling 9,369,888 tokens. Real recovery depends on State publication, retention, and restore.
-See the attempt 08 artifact indexes `codex_attempt08_cellB_report.md:16-53`,
-`codex_attempt08_metrics.json:532-557`, and audit `steps/3187/output.txt:9114-9179`.
+Attempt 09 recovered 80 of attempt 08's T2+ zero hits and lost 29 hits that attempt 08 had served.
+The audit found repeated L3 Full-path scans and set unions, synchronous writeback, blocked internal State slots,
+and transient Host restores that fell back to recompute. `replay-000038` determined makespan in both attempts.
+Evidence `codex_attempt09_cellB_report.md:3-41` and `codex_attempt09_cellB_report.md:58-89`.
+
+## Qwen3.8 attempt 08
+
+The 64-task, concurrency-32 replay at `f2b23184` completed 2,151 responses with zero errors and zero
+preemptions. Both forced-restore branches preserved all 16 greedy continuation tokens.
+
+| Metric | Vanilla | PT | 04 | 08 |
+| --- | ---: | ---: | ---: | ---: |
+| Makespan, s | 12,535.68 | 6,845.13 | 6,306.90 | 6,614.93 |
+| Replay JCT mean, s | 5,583.20 | 2,762.88 | 2,495.19 | 2,672.52 |
+| HBM hits | 10.42% | 15.67% | 15.79% | 69.67% |
+| Total hits | 45.76% | 79.41% | 82.43% | 80.97% |
+| H2D blocks | 75,775 | 135,517 | 139,355 | 13,845 |
+| Decode-in-flight 0%-SM | 1.35% | 0.99% | 0.03% | 0.03% |
+| Sampled KV mean | 85.31% | 72.77% | 78.36% | 67.68% |
+
+The 08 median TTFT was 0.47 s. The longest TTFT was 3,255.25 s on a zero-hit 92,451-token prompt.
+Attempt 08 lost 181 hits served by 04. The final task, `replay-000053`, had a trace-paced gap of
+156.06 s between turns 68 and 69. Evidence `codex_attempt08_qwen_report.md:26-76`,
+`codex_attempt08_qwen_report.md:98-106`, and `codex_attempt08_qwen_report.md:119-169`.
 
 ## Validation gates
 
-Run the scheduling and AgentCache CPU suite, the 4,250-page Gemma scheduler microbenchmark
-(median under 1.5 ms), and repository pre-commit. Run the Gemma restore probe before the Cell B replay
-from a clean commit. Advance to the Qwen probe and replay only after Cell B has parity, zero errors,
-zero preemptions, and a decisive makespan win against both Vanilla and PT.
+Run the scheduling and AgentCache CPU suite and the repository pre-commit checks. The Gemma scheduler
+microbenchmark must stay below 1.0 ms median. The 200,000-node admission-controller fixture must stay below
+2.0 ms median for its combined admission, displacement, pressure relief, and tick cycle. Preserve Dense
+CPU coverage.
+
+Use GPUs 4–7 for both attempt 10 reservations. Run the Gemma restore probe before the Cell B replay from
+a clean DCO commit. Advance to Qwen3.8 after Cell B passes parity, records zero errors and preemptions,
+keeps decode-in-flight 0%-SM below 2.0%, and clearly beats both Vanilla and PT on makespan with a JCT gain.

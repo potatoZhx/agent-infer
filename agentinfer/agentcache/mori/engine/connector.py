@@ -401,15 +401,22 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
         done = self.writeback_inline(meta.store_gpu_blocks, meta.store_cpu_blocks)
         worker._store_events.append((meta.store_event, done))
 
-    def writeback_retired(self, gpu_blocks: list[int], cpu_blocks: list[int]) -> torch.Event:
+    def writeback_retired(
+        self, gpu_blocks: list[int], cpu_blocks: list[int], *, synchronize: bool = True
+    ) -> torch.Event:
         """Copy after native scheduler and transfer refs have retired."""
         logger.info_once("MORI D2H copies retired eviction sources independently of the compute stream")
-        return self.writeback_inline(gpu_blocks, cpu_blocks, fence_compute_stream=False)
+        return self.writeback_inline(gpu_blocks, cpu_blocks, fence_compute_stream=False, synchronize=synchronize)
 
     def writeback_inline(
-        self, gpu_blocks: list[int], cpu_blocks: list[int], *, fence_compute_stream: bool = True
+        self,
+        gpu_blocks: list[int],
+        cpu_blocks: list[int],
+        *,
+        fence_compute_stream: bool = True,
+        synchronize: bool = True,
     ) -> torch.Event:
-        """Copy preserved HBM pages and return only after the DMA is visible."""
+        """Copy preserved HBM pages and return the visibility fence."""
         worker = self.worker_handler
         assert worker is not None
         backend = worker._backend
@@ -441,5 +448,6 @@ class MoriCPUOffloadConnector(SimpleCPUOffloadConnector):
             copy_blocks(gpu_blocks, cpu_blocks, params)
         done = torch.Event()
         done.record(stream)
-        done.synchronize()
+        if synchronize:
+            done.synchronize()
         return done

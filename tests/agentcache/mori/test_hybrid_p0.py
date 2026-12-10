@@ -31,6 +31,7 @@ from agentinfer.scheduling.mori.factors import MoriFactors, MoriGlobalFactors, M
 from agentinfer.scheduling.mori.ledger import MoriLedger
 from agentinfer.scheduling.mori.safe.relief import displacement_plan, pressure_relief_plan
 from agentinfer.scheduling.mori.safe.reservations import age_holder, protected_backfill_room
+from agentinfer.scheduling.mori.sections import EMPTY_SECTIONS, SectionSet
 from agentinfer.scheduling.mori.strategy import MoriStrategy
 from agentinfer.scheduling.snapshot import SchedulingSnapshot
 from agentinfer.scheduling.transitions import ProgramPlacement
@@ -217,7 +218,7 @@ def test_layout_ledger_and_relief_in_physical_blocks(kind, size, count, bound):
 
 
 def test_gemma_steady_slots_and_shared_transient_reserve():
-    config, kv = native_configs("gemma")
+    config, kv = native_configs("gemma", step_blocks=512)
     config.max_in_flight_tokens = 16_384
     config.model_config.max_model_len = 65_536
     for index, group in enumerate(kv.kv_cache_groups[1:], 1):
@@ -236,18 +237,23 @@ def test_gemma_steady_slots_and_shared_transient_reserve():
     assert ledger.required(a) == ledger.required(b) == steady
     assert ledger.hbm_room == 49_151 - 2 * steady - 5120
     assert ledger.admission_blocks(holder) == steady
-    assert list(ledger.release_prefixes((a, b), 10)) == [steady, 2 * steady + 5120]
+    assert list(ledger.release_prefixes((a, b), 10)) == [steady + 2560, 2 * steady + 5120]
     for ref in (a, b):
         factors.for_program(ref).prefill_pending.clear()
-    assert ledger._transient_reserve((a, b)) == 0
+    ledger = MoriLedger(snapshot, factors, layout)
     assert ledger.hbm_room == 49_151 - 2 * steady
-    assert ledger.admission_blocks(holder) == steady + 5120
+    assert ledger.admission_blocks(holder) == steady + 2560
     candidate = factors.for_program(holder)
     candidate.tokens = 441
     candidate.prefill_pending[holder.program_id] = 441
+    ledger = MoriLedger(snapshot, factors, layout)
     assert ledger.admission_blocks(holder) == ledger.required(holder)
     candidate.prefill_pending[holder.program_id] = 67 * layout.block_size
-    assert ledger._transient_reserve((holder,)) == 5
+    assert ledger._transient_reserve(ledger._prefill_demand(holder)) == 5
+
+
+def _slots(bits: int) -> SectionSet:
+    return SectionSet({0: bits}, bits.bit_count()) if bits else EMPTY_SECTIONS
 
 
 def test_hybrid_physical_credit_ignores_hint_and_host_counts_shared_pairs_once():
@@ -255,17 +261,13 @@ def test_hybrid_physical_credit_ignores_hint_and_host_counts_shared_pairs_once()
     snapshot = replace(snapshot, total_dram_kv_tokens=25)
     layout = MoriHybridKVLayout(784, 1, (), (3, 3, 3))
     state = factors.global_factors
-    facts = {
-        a: ({("shared", 0), ("a", 0), ("a", 1)}, 6),
-        b: ({("shared", 0), ("b", 0), ("b", 1)}, 3),
-        warm: ({("shared", 0), ("warm", 0)}, 0),
-    }
+    facts = {a: (0b00111, 0), b: (0b11001, 0), warm: (0b100001, 0)}
     for ref in (a, b):
         factors.for_program(ref).prefix_group = "_empty_"
     state.prefix_lengths["_empty_"] = 99_999
-    state.retained_sections = facts.__getitem__
-    full = {a: {10, 11, 12}, b: {10, 11, 13}, holder: {10, 20}}
-    state.full_attachments = lambda ref, requests, idle, pages: full[ref]
+    state.retained_sections = lambda ref, acting: tuple(_slots(bits) for bits in facts.get(ref, (0, 0)))
+    full = {a: (10, 11, 12), b: (10, 11, 13), holder: (10, 20)}
+    state.full_attachments = lambda ref, requests, idle: _slots(sum(1 << bit for bit in full.get(ref, ())))
     ledger = MoriLedger(snapshot, factors, layout)
     assert ledger._shared_credit(10) == 2
     assert ledger.admission_blocks(holder) == ledger.required(holder) - 1
@@ -286,14 +288,20 @@ def test_acting_price_and_horizon_with_immediate_idle_displacement():
     snapshot, factors, a, b, warm, holder = ledger_inputs(8 * 784)
     snapshot = replace(
         snapshot,
-        total_kv_tokens=40,
+        total_kv_tokens=41,
         programs=tuple(
             replace(view, status=ProgramStatus.ACTING) if view.ref == a else view for view in snapshot.programs
         ),
     )
     layout = MoriHybridKVLayout(784, 1, (), (3, 3, 3), max_model_len=10 * 784)
     state = factors.global_factors
-    state.retained_sections = lambda ref: ({(ref, group) for group in range(6)}, 6)
+    state.retained_sections = lambda ref, acting: (
+        _slots(0b111111 << (0 if ref == a else 6)),
+        _slots(0b111111) if acting else EMPTY_SECTIONS,
+    )
+    state.full_attachments = lambda ref, requests, acting: (
+        _slots(0b11111111 << 10) if ref == a and acting else EMPTY_SECTIONS
+    )
     idle = factors.for_program(a)
     idle.future_credit = None
     idle.acting_since = 8
@@ -313,7 +321,7 @@ def test_acting_price_and_horizon_with_immediate_idle_displacement():
         (holder, ProgramPlacement.INTERACTIVE),
     ]
     idle.acting_since = 9
-    assert pressure_relief_plan(ledger, [(holder, "")], force=False) is None
+    assert pressure_relief_plan(ledger, [(holder, "")], force=False) == plan
 
 
 @pytest.mark.parametrize("reason", ["tp", "dp", "pcp", "policy", "prefix", "spec", "hash", "mamba", "mtp", "full"])
@@ -384,8 +392,7 @@ def test_hybrid_profile_requires_disabled_aging(settings, expected):
         assert configure_embedded(args).agentcache_config["mori"]["aging_threshold_s"] is None
 
 
-@pytest.mark.parametrize("threshold", [None, 60, 20, 0])
-def test_hybrid_parked_order_preserves_returner_priority(threshold):
+def test_hybrid_parked_order_preserves_returners_and_new_arrival_order():
     now = 100.0
     state = MoriGlobalFactors()
     factors = MoriFactors(state)
@@ -413,13 +420,24 @@ def test_hybrid_parked_order_preserves_returner_priority(threshold):
             state.queued_since[ref] = now - waited
     snapshot = SchedulingSnapshot(now, "cpu-test", 500, tuple(views), tuple(view.ref for view in views))
     layout = MoriHybridKVLayout(16, 1, (), (2,))
-    strategy = MoriStrategy(MoriConfig(policy="safe", aging_threshold_s=threshold))
+    strategy = MoriStrategy(MoriConfig(policy="safe", kv_layout=layout))
     order = strategy._parked_order(MoriLedger(snapshot, factors, layout), now)
-    legacy = [
+    expected = [
         "warm-fresh",
         "warm-aged",
         "return-fresh",
         "return-aged",
+        "urgent-a",
+        "urgent-b",
+        "aged-a",
+        "aged-b",
+        "fresh-large",
+        "fresh-small",
+    ]
+    assert [ref.program_id for ref, _ in order] == expected
+    dense = strategy._parked_order(MoriLedger(snapshot, factors), now)
+    assert [ref.program_id for ref, _ in dense] == [
+        *expected[:4],
         "fresh-small",
         "urgent-a",
         "fresh-large",
@@ -427,8 +445,6 @@ def test_hybrid_parked_order_preserves_returner_priority(threshold):
         "aged-b",
         "urgent-b",
     ]
-    assert [ref.program_id for ref, _ in order] == legacy
-    assert [ref.program_id for ref, _ in strategy._parked_order(MoriLedger(snapshot, factors), now)] == legacy
 
 
 @pytest.mark.parametrize("settings", [{"remote_parking_cap": 1}, {"hybrid_p0": False, "remote_parking_cap": None}])
