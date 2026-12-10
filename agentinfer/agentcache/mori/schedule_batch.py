@@ -49,6 +49,8 @@ class ScheduleBatch:
         token_caps: dict[str, int] | None = None,
         existing_block_only: bool = False,
         pad_pages: bool = False,
+        oom: list[Request] | None = None,
+        stop_on_oom: bool = False,
     ) -> int:
         """Allocate the selected resident requests without changing queue membership."""
         owner = self.scheduler
@@ -84,6 +86,10 @@ class ScheduleBatch:
                 num_lookahead_tokens=owner.num_lookahead_tokens,
             )
             if blocks is None:
+                if oom is not None:
+                    oom.append(request)
+                if stop_on_oom:
+                    break
                 # The MORI controller may have staged a writeback at the
                 # capacity check. Other resident requests can still proceed.
                 continue

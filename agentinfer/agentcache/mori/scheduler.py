@@ -1452,19 +1452,57 @@ class MoriScheduler(Scheduler):
                 attached += manager.swa_detached_blocks(request.request_id, g, table, first_live=first_live)
         return max(0, self._hybrid_slots(request, frontier) - attached)
 
-    def _hybrid_residents(self, selected, requests, limit, hot):
+    def _hybrid_residents(self, selected, requests, limit, hot, *, peers=()) -> tuple[int, bool]:
         pool = self.tree_cache.device.pool
         pool.hybrid_protected = hot
-        left = selected.running(requests, limit)
-        if left > 0 and hot:
-            unscheduled = [r for r in requests if r.request_id not in selected.tokens]
-            if unscheduled:
-                pool.hybrid_protected = frozenset()
-                try:
-                    left = selected.running(unscheduled, left)
-                finally:
-                    pool.hybrid_protected = hot
-        return left
+        oom: list[Request] = []
+        left = selected.running(requests, limit, oom=oom, stop_on_oom=True)
+        if not oom:
+            return left, False
+
+        try:
+            pool.hybrid_protected = frozenset()
+            blocked_oom = False
+            while left > 0:
+                unscheduled = [r for r in requests if r.request_id not in selected.tokens]
+                if not unscheduled:
+                    break
+                oom = []
+                left = selected.running(unscheduled, left, oom=oom, stop_on_oom=True)
+                if not oom:
+                    break
+                blocked_oom = True
+                blocked_req = oom[0]
+                unscheduled_peers = [r for r in reversed(peers) if r.request_id not in selected.tokens]
+                if unscheduled_peers:
+                    victim = unscheduled_peers[0]
+                elif len(self.running) <= 1:
+                    if (
+                        not self.deferred_frees
+                        and not self.tree_cache.cache_controller._reqs_to_load
+                        and not self.kv_holding_waiting
+                        and not any(r.num_in_flight_tokens for r in self.running)
+                        and self._request_blocks_can_be_freed(blocked_req)
+                    ):
+                        self.failed_decodes.add(blocked_req.request_id)
+                    break
+                elif not blocked_req.is_prefill_chunk:
+                    victim = min(unscheduled, key=lambda r: (r.num_output_tokens, -r.num_prompt_tokens))
+                else:
+                    victim = unscheduled[-1]
+                if not self._request_blocks_can_be_freed(victim):
+                    break
+                self.running.remove(victim)
+                if victim in peers:
+                    peers.remove(victim)
+                elif victim in requests:
+                    requests.remove(victim)
+                self._preempt_request(victim, selected.timestamp, drop_stale_output=self.requires_kv_delivery)
+                if victim is blocked_req and len(unscheduled) == 1:
+                    break
+            return left, blocked_oom
+        finally:
+            pool.hybrid_protected = hot
 
     def _schedule_hybrid(self, chunked, decode, waiting, holding, throttle_prefills):
         tree, selected, batch = self.tree_cache, ScheduleBatch(self, throttle_prefills), PrefillBatch()
@@ -1479,8 +1517,10 @@ class MoriScheduler(Scheduler):
         hot = hybrid.acting_hot_slots(index)
         try:
             if selected.budget and not self.failed_decodes:
-                self._hybrid_residents(selected, decode, selected.remaining(selected.budget), hot)
-                if not selected.defer_prefills:
+                _, decode_oom = self._hybrid_residents(
+                    selected, decode, selected.remaining(selected.budget), hot, peers=chunked
+                )
+                if not selected.defer_prefills and not decode_oom:
                     self._hybrid_prefills(selected, batch, chunked, waiting, holding, policy)
             prefill = sum(selected.tokens.values()) - sum(selected.tokens.get(r.request_id, 0) for r in decode)
             width = sum(r.request_id in selected.tokens for r in decode)
@@ -1505,9 +1545,11 @@ class MoriScheduler(Scheduler):
         hybrid, manager = tree.hybrid, self.kv_cache_manager
         limit = selected.remaining(min(self.max_prefill_tokens, self._prefill_step_budget()))
         if chunked:
-            left = self._hybrid_residents(selected, chunked, limit, hybrid.acting_hot_slots(tree.v8))
+            left, chunked_oom = self._hybrid_residents(selected, chunked, limit, hybrid.acting_hot_slots(tree.v8))
             batch.tokens += limit - left
             limit = left
+            if chunked_oom:
+                return
         if self.pause_state != PauseState.UNPAUSED or limit <= 0 or not (waiting or holding):
             return
         pool = tree.device.pool

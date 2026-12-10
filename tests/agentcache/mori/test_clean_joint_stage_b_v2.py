@@ -276,6 +276,7 @@ def configure_owner(manager, connector, *, budget=8192, version="v9"):
     owner.cache_config = SimpleNamespace(block_size=owner.block_size)
     owner.dense_kv = False
     owner.connector = connector
+    owner.requires_kv_delivery = connector.requires_kv_delivery
     owner.need_mamba_block_aligned_split = manager.hiradix.hybrid.mamba
     owner.mamba_partial_cache_hit = owner.mamba_has_prefill_checkpoint_blocks = owner.mamba_shared_prefix_checkpoint = (
         False
@@ -778,6 +779,103 @@ def test_hybrid_resident_retries_without_acting_heat(monkeypatch, chunked):
     assert protections == [hot, frozenset()]
 
 
+def test_hybrid_preempts_lowest_progress_decode_at_full_hbm():
+    # Each computed page occupies one full-attention and five SWA blocks.
+    pages = (11, 8, 10, 8, 8, 8, 8, 8, 8, 8)
+    manager, connector = hybrid_engine("gemma", capacity=6 * sum(pages), host_pages=1)
+    owner = configure_owner(manager, connector)
+    pool = manager.block_pool
+    for i, count in enumerate(pages):
+        computed = count * 16
+        outputs = 1 if i in (1, 2) else 2
+        runner = hybrid_request(f"decode-{i}", computed - outputs + 1, offset=1000 * (i + 1), output=outputs)
+        runner.append_output_token_ids([1] * outputs)
+        start_hybrid_resident(owner, runner, computed)
+    victim = owner.running[2]
+    survivors = [r for r in owner.running if r is not victim]
+    manager.cache_blocks(victim, victim.num_computed_tokens)
+    leases = manager._swa_leases[victim.request_id]
+    assert sum(map(len, leases.values())) == 5 * pages[2]
+    assert all(block.ref_cnt == 2 for lease in leases.values() for _, block in lease)
+    assert pool.get_num_free_blocks() == 0
+    waiter = hybrid_request("waiter", 1, output=1)
+    enqueue_hybrid_waiter(owner, waiter)
+
+    output = owner.schedule()
+
+    assert output.preempted_req_ids == {victim.request_id}
+    assert victim.status == RequestStatus.PREEMPTED and victim in owner.waiting
+    assert victim not in owner.running and victim.request_id not in manager._swa_leases
+    assert not any(manager.get_blocks(victim.request_id).blocks)
+    assert output.num_scheduled_tokens == {r.request_id: 1 for r in survivors}
+    assert waiter.status == RequestStatus.WAITING and waiter in owner.waiting
+    assert pool.get_num_free_blocks() == 6 * (pages[2] - len(survivors))
+
+    assert owner.schedule().num_scheduled_tokens == {waiter.request_id: 1}
+    for runner in (*survivors, waiter):
+        runner.num_in_flight_tokens = 0
+    owner.finish_requests([r.request_id for r in (*survivors, waiter)], RequestStatus.FINISHED_ABORTED)
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
+
+    resumed = owner.schedule()
+    assert resumed.num_scheduled_tokens[victim.request_id] > 0
+    assert [r.req_id for r in resumed.scheduled_new_reqs] == [victim.request_id]
+    assert victim.status == RequestStatus.RUNNING and victim in owner.running and victim not in owner.waiting
+    assert not resumed.preempted_req_ids and victim.num_preemptions == 1
+
+
+def test_hybrid_resident_oom_waits_for_async_reuse_fence():
+    manager, connector = hybrid_engine("gemma", capacity=18, host_pages=1)
+    owner = configure_owner(manager, connector)
+    decode = hybrid_request("decode", 16, offset=1000)
+    decode.append_output_token_ids([1])
+    older_chunk = hybrid_request("older-chunk", 32, offset=2000)
+    victim = hybrid_request("newest-chunk", 32, offset=3000)
+    for runner, computed in ((decode, 16), (older_chunk, 1), (victim, 16)):
+        start_hybrid_resident(owner, runner, computed)
+    owner.defer_block_free = True
+    owner.sched_step_seq = victim.last_sched_seq = 1
+    owner.processed_step_seq = 0
+    victim.num_in_flight_tokens = 1
+    assert manager.block_pool.get_num_free_blocks() == 0
+
+    blocked = owner.schedule()
+
+    assert not blocked.preempted_req_ids and not blocked.num_scheduled_tokens
+    assert victim.status == RequestStatus.RUNNING and victim in owner.running and victim not in owner.waiting
+    assert victim.last_sched_seq == 1 and not owner.deferred_frees
+
+    owner.processed_step_seq = 1
+    victim.num_in_flight_tokens = 0
+    resumed = owner.schedule()
+
+    assert resumed.preempted_req_ids == {victim.request_id}
+    assert victim.status == RequestStatus.PREEMPTED and victim in owner.waiting
+    assert resumed.num_scheduled_tokens == {decode.request_id: 1}
+    assert older_chunk in owner.running and not owner.deferred_frees
+
+
+def test_hybrid_decode_oom_preempts_newest_chunked_peer_first():
+    manager, connector = hybrid_engine("gemma", capacity=30, host_pages=1)
+    owner = configure_owner(manager, connector)
+    decodes = [hybrid_request(f"decode-{i}", 16, offset=1000 * (i + 1)) for i in range(2)]
+    for request in decodes:
+        request.append_output_token_ids([1])
+        start_hybrid_resident(owner, request, 16)
+    older_chunk = hybrid_request("older-chunk", 48, offset=3000)
+    newest_chunk = hybrid_request("newest-chunk", 48, offset=4000)
+    start_hybrid_resident(owner, older_chunk, 1)
+    start_hybrid_resident(owner, newest_chunk, 32)
+    assert manager.block_pool.get_num_free_blocks() == 0
+
+    output = owner.schedule()
+
+    assert output.preempted_req_ids == {newest_chunk.request_id}
+    assert newest_chunk.status == RequestStatus.PREEMPTED and newest_chunk in owner.waiting
+    assert output.num_scheduled_tokens == {r.request_id: 1 for r in decodes}
+    assert owner.running == [*decodes, older_chunk]
+
+
 def test_cell_b_02_running_chunk_and_holding_progress_under_waiter_pressure():
     manager, connector = hybrid_engine("qwen", capacity=102)
     owner = configure_owner(manager, connector, budget=900)
@@ -897,6 +995,67 @@ def process_swa(manager, request, endpoint):
     assert manager.allocate_slots(request, endpoint - current) is not None
     request.num_computed_tokens = endpoint
     manager.cache_blocks(request, endpoint)
+
+
+def test_swa_decode_batches_stale_leases_and_preserves_finish_band(monkeypatch):
+    manager, connector = hybrid_engine("gemma", host_pages=2048)
+    controller, pool = connector.scheduler_manager, manager.block_pool
+    hybrid, stride = manager.hiradix.hybrid, manager.hiradix.page_size
+    prompt = 128 * stride
+    source = hybrid_request("decode", prompt + 1, output=1024)
+    source.status = RequestStatus.RUNNING
+    process_swa(manager, source, 72 * stride)
+    process_swa(manager, source, prompt + 1)
+    drain_writes(controller)
+    leases = manager._swa_leases[source.request_id]
+    original = {g: tuple(lease) for g, lease in leases.items()}
+    topology = hybrid.topology_epoch
+
+    endpoint = prompt + 17 * stride
+    append_swa_tokens(source, endpoint - source.num_tokens)
+    process_swa(manager, source, prompt + 15 * stride)
+    assert {g: tuple(lease) for g, lease in leases.items()} == original
+
+    assert manager.allocate_slots(source, endpoint - source.num_computed_tokens) is not None
+    source.num_computed_tokens = endpoint
+    end = endpoint // stride
+    floors = {g: end - band for g, band in hybrid.bands.items()}
+    stale = [tuple(block for i, block in lease if i < floors[g]) for g, lease in original.items()]
+    assert all(len(batch) == 17 and all(block.ref_cnt == 1 for block in batch) for batch in stale)
+    freed = []
+    free_blocks = pool.free_blocks
+
+    def observe_free(blocks):
+        batch = tuple(blocks)
+        freed.append(batch)
+        free_blocks(batch)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pool, "free_blocks", observe_free)
+        manager.cache_blocks(source, endpoint)
+
+    assert freed == stale
+    assert all(block.ref_cnt == 0 for batch in stale for block in batch)
+    assert hybrid.confirmed[source.request_id] == prompt and hybrid.topology_epoch == topology
+    for g, lease in leases.items():
+        assert tuple(lease) == tuple((i, block) for i, block in original[g] if i >= floors[g])
+        assert all(block.ref_cnt > 0 for _, block in lease)
+
+    finish_positions = set()
+    queue_writeback = controller.queue_swa_writeback
+
+    def observe_finish(request, boundary, entries):
+        entries = tuple(entries)
+        assert boundary == endpoint
+        finish_positions.update((g, i) for g, i, _ in entries if g in hybrid.sparse_groups)
+        queue_writeback(request, boundary, entries)
+
+    monkeypatch.setattr(controller, "queue_swa_writeback", observe_finish)
+    source.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    manager.free(source)
+    assert finish_positions == {(g, i) for g, floor in floors.items() for i in range(floor, end)}
+    drain_writes(controller)
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
 
 
 def test_retention_zero_caches_all_33_gemma_divergences():
@@ -1132,7 +1291,7 @@ def test_ultralong_decode_caches_every_swa_block_and_finish_divergence(windows):
     process_swa(manager, source, prompt + 1)
     manager.remove_skipped_blocks(source.request_id, source.num_computed_tokens)
     drain_writes(controller)
-    before = hybrid.revision, hybrid.pin_epoch
+    revision, pins = hybrid.revision, hybrid.pin_epoch
     checkpoint = prompt + 64 * stride
     end = prompt + 1280
 
@@ -1159,7 +1318,7 @@ def test_ultralong_decode_caches_every_swa_block_and_finish_divergence(windows):
                 assert manager.swa_detached_blocks(source.request_id, g, table) == expected
         if endpoint == checkpoint - 1:
             assert hybrid.confirmed[source.request_id] == prompt
-            assert (hybrid.revision, hybrid.pin_epoch) == before
+            assert hybrid.revision == revision and hybrid.pin_epoch > pins
         elif endpoint == checkpoint:
             assert hybrid.confirmed[source.request_id] == checkpoint
             assert_published(prompt, checkpoint)

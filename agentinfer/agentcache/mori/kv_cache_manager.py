@@ -432,6 +432,15 @@ class MoriKVCacheManager(KVCacheManager):
         ):
             # A full window of committed decode blocks can accumulate before
             # the first unpublished block ages out of native attention.
+            if (leases := self._swa_leases.get(rid)) is not None:
+                end = endpoint // stride
+                for g, lease in leases.items():
+                    floor = max(0, end - hybrid.bands[g])
+                    if lease and lease[0][0] + 16 <= floor:
+                        evict = []
+                        while lease and lease[0][0] < floor:
+                            evict.append(lease.popleft()[1])
+                        self.block_pool.free_blocks(evict)
             return
 
         tables = self.get_blocks(rid).blocks
