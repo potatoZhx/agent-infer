@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass, field, replace
 from itertools import chain
 from time import monotonic, thread_time_ns
@@ -1442,10 +1443,13 @@ class MoriScheduler(Scheduler):
         tables = manager.get_blocks(request.request_id).blocks
         attached = len(tables[hybrid.full_group])
         for g in hybrid.sparse_groups:
-            span = 3 if hybrid.mamba else hybrid.windows[g] + 2
-            attached += sum(not b.is_null for b in tables[g][-span:])
-            if not hybrid.mamba:
-                attached += manager.swa_detached_blocks(request.request_id, g, tables[g])
+            table = tables[g]
+            if hybrid.mamba:
+                attached += sum(not b.is_null for b in table[-3:])
+            else:
+                first_live = bisect_left(table, True, key=lambda block: not block.is_null)
+                attached += min(len(table) - first_live, hybrid.windows[g] + 2)
+                attached += manager.swa_detached_blocks(request.request_id, g, table, first_live=first_live)
         return max(0, self._hybrid_slots(request, frontier) - attached)
 
     def _hybrid_residents(self, selected, requests, limit, hot):
@@ -1537,103 +1541,137 @@ class MoriScheduler(Scheduler):
                 pool.hybrid_protected = frozenset()
             failed = set()
             while remaining and limit > 0:
-                ranked = []
+                epoch = hybrid.revision
+                keys, prefixes, hot_by_request = {}, {}, {}
                 for request in remaining:
                     if not self._handle_blocked_waiting_request(request):
                         continue
                     if request.num_stale_output_tokens and not request.drop_stale_output:
                         continue
-                    offer = None if request.num_computed_tokens else manager.hybrid_offer(request)
-                    key = self._hybrid_waiting_key(request, offer, index, holding=holding)
-                    ranked.append((key, request, offer, hybrid.waiter_hot(request, offer)))
-                # Completing a parked restore can publish KV while building the rank.
-                epoch = hybrid.revision
-                if any(offer is not None and offer.epoch != epoch for _, _, offer, _ in ranked):
-                    continue
-                higher_hot = set()
-                all_hot = frozenset()
-                watermark = 0
-                if not fallback:
-                    acting_hot = hybrid.acting_hot_slots(index)
-                    higher_hot.update(acting_hot)
-                    all_hot = acting_hot.union(*(waiter_hot for _, _, _, waiter_hot in ranked))
-                    watermark = manager.watermark_blocks
-                    hybrid.sync_waiting_tips(
-                        (request, offer.prefix, offer.mixed is not None)
-                        for _, request, offer, _ in ranked
-                        if offer is not None
+                    prefix = None if request.num_computed_tokens else hybrid.lookup(request)
+                    use_mixed = prefix is not None and hybrid.can_restore(request, prefix)
+                    keys[request] = self._hybrid_waiting_key(
+                        request, prefix, index, holding=holding, use_mixed=use_mixed
                     )
+                    if prefix is not None:
+                        prefixes[request] = prefix, use_mixed
+                    hot_by_request[request] = hybrid.waiter_hot(request, prefix, use_mixed)
+                # Completing a parked restore can publish KV while building the rank.
+                if epoch != hybrid.revision:
+                    continue
+                acting_hot = frozenset() if fallback else hybrid.acting_hot_slots(index)
+                higher_hot = set(acting_hot)
+                higher_ready = hybrid.hot_ready_count(index, acting_hot)
+                watermark = 0 if fallback else manager.watermark_blocks
+                ready = hybrid.ready[0]
                 skipped_hot = frozenset()
-                for _, request, offer, waiter_hot in sorted(ranked, key=lambda row: row[0]):
+                pending_hot = []
+                for request in sorted(keys, key=keys.__getitem__):
                     # Reaching this candidate means the previous one was skipped.
-                    if not fallback:
-                        higher_hot.update(skipped_hot)
-                        skipped_hot = waiter_hot
+                    if not fallback and skipped_hot:
+                        pending_hot.append(skipped_hot)
+                    waiter_hot = skipped_hot = hot_by_request[request]
                     rid = request.request_id
                     if request in failed or rid not in claims and slots >= self.max_num_active_reqs:
                         continue
                     if request.num_tokens + self.num_sampled_tokens_per_step > self.max_model_len:
                         self.failed_decodes.add(rid)
                         continue
-                    full = min(self.max_model_len, request.num_tokens + prefill_output_reserve(request))
-                    demand = self._hybrid_slots(request, full)
-                    repins = set()
-                    if offer is None:
-                        demand = self._hybrid_outstanding(request)
-                    elif waiter_hot:
-                        repins = {bid for bid in waiter_hot if not pool.blocks[bid].ref_cnt}
-                        demand = max(0, demand - len(waiter_hot))
+                    prefix, use_mixed = prefixes.get(request, (None, False))
+                    if prefix is None:
+                        full_demand = self._hybrid_outstanding(request)
+                    else:
+                        full = min(self.max_model_len, request.num_tokens + prefill_output_reserve(request))
+                        full_demand = self._hybrid_slots(request, full)
+                    repins = waiter_hot if waiter_hot <= ready else waiter_hot & ready
                     resident = outstanding - claims.get(rid, 0)
-                    room_for_hot = pool.get_num_free_blocks() - (resident + demand + len(repins) + watermark)
-                    higher_ready = len((higher_hot & hybrid.ready[0]) - repins)
-                    slack = room_for_hot - higher_ready
                     queued = policy.state.queued.get(rid) if policy is not None else None
-                    if slack < 0:
-                        if queued is not None and (deadline := queued.queued_since + index.config.swap_wait_s) > now:
-                            wake_at = min(wake_at, deadline)
-                        if (
-                            queued is not None
-                            and now - queued.queued_since >= index.config.swap_wait_s
-                            and index.drain is None
-                            and cohort
-                            and demand + len(repins) <= pool.num_gpu_blocks - 1
-                        ):
-                            index.drain = DrainWitness(rid, frozenset(cohort))
-                        continue
-                    if not fallback and index is not None and index.drain is not None and index.drain.child != rid:
-                        tail_request = self.requests.get(index.drain.child)
-                        if tail_request is not None:
-                            drain_need = self._hybrid_slots(
-                                tail_request,
-                                min(self.max_model_len, tail_request.num_tokens + prefill_output_reserve(tail_request)),
-                            )
-                            if slack < drain_need:
-                                continue
-                    needed = max(0, demand - hybrid.free_uncached(0))
-                    credit = gain = 0
-                    if policy is not None and first and needed:
-                        age = now - queued.queued_since if queued is not None else 0.0
-                        gain = policy.physical.admission_gain(policy.remaining(request), first, width)
-                        restored = offer.total if offer is not None and offer.mixed is not None else 0
-                        host_free = hybrid.free_uncached(1)
-                        credit = policy.breakout_credit(
-                            gain, slack, host_free, needed, restored, request.num_prompt_tokens, age
-                        )
-                        if queued is not None and host_free >= needed and 2 * restored >= request.num_prompt_tokens:
-                            dma = sum(policy.physical.transfer(needed, tree.page_size, d) for d in ("h2d", "d2h"))
-                            deadline = queued.queued_since + max(policy.h_hbm / 2, dma)
-                            if deadline > now:
-                                wake_at = min(wake_at, deadline)
-                        if credit <= hybrid.eviction_quote(needed, frozenset(higher_hot), policy, repins):
-                            continue
+                    restored = prefix.T if use_mixed else 0
                     queue = self.kv_holding_waiting if request in holding else self.waiting
-                    pool.hybrid_protected = (
-                        all_hot if room_for_hot >= len((all_hot & hybrid.ready[0]) - repins) else frozenset(higher_hot)
-                    )
-                    accepted = selected._admit(queue, request, limit, hybrid_offer=offer)
+                    offer = accepted = None
+                    attempted = False
+                    while True:
+                        demand = max(0, full_demand - len(waiter_hot))
+                        room_for_hot = pool.get_num_free_blocks() - (resident + demand + len(repins) + watermark)
+                        slack = room_for_hot
+                        if slack >= 0:
+                            for blocked_hot in pending_hot:
+                                higher_ready += len((blocked_hot & ready) - higher_hot)
+                                higher_hot.update(blocked_hot)
+                            pending_hot.clear()
+                            slack -= higher_ready - len(repins & higher_hot)
+                        if slack < 0:
+                            if (
+                                queued is not None
+                                and (deadline := queued.queued_since + index.config.swap_wait_s) > now
+                            ):
+                                wake_at = min(wake_at, deadline)
+                            if (
+                                queued is not None
+                                and now - queued.queued_since >= index.config.swap_wait_s
+                                and index.drain is None
+                                and cohort
+                                and demand + len(repins) <= pool.num_gpu_blocks - 1
+                            ):
+                                index.drain = DrainWitness(rid, frozenset(cohort))
+                            break
+                        if not fallback and index is not None and index.drain is not None and index.drain.child != rid:
+                            tail_request = self.requests.get(index.drain.child)
+                            if tail_request is not None:
+                                drain_need = self._hybrid_slots(
+                                    tail_request,
+                                    min(
+                                        self.max_model_len,
+                                        tail_request.num_tokens + prefill_output_reserve(tail_request),
+                                    ),
+                                )
+                                if slack < drain_need:
+                                    break
+                        needed = max(0, demand - hybrid.free_uncached(0))
+                        credit = gain = 0
+                        if policy is not None and first and needed:
+                            age = now - queued.queued_since if queued is not None else 0.0
+                            gain = policy.physical.admission_gain(policy.remaining(request), first, width)
+                            host_free = hybrid.free_uncached(1)
+                            credit = policy.breakout_credit(
+                                gain, slack, host_free, needed, restored, request.num_prompt_tokens, age
+                            )
+                            if queued is not None and host_free >= needed and 2 * restored >= request.num_prompt_tokens:
+                                dma = sum(policy.physical.transfer(needed, tree.page_size, d) for d in ("h2d", "d2h"))
+                                deadline = queued.queued_since + max(policy.h_hbm / 2, dma)
+                                if deadline > now:
+                                    wake_at = min(wake_at, deadline)
+                            if not fallback:
+                                hybrid.sync_waiting_tips((r, *match) for r, match in prefixes.items())
+                            if credit <= hybrid.eviction_quote(needed, higher_hot, policy, repins):
+                                break
+                        if prefix is not None and offer is None:
+                            offer = manager.hybrid_offer(request)
+                            if hybrid.revision != epoch or offer.epoch != epoch:
+                                break
+                            validated_hot = hybrid.waiter_hot(request, offer)
+                            mixed = offer.mixed is not None
+                            expected_total = prefix.T if use_mixed else prefix.L
+                            if validated_hot != waiter_hot or offer.local != prefix.L or offer.total != expected_total:
+                                if offer.local != prefix.L:
+                                    prefixes.pop(request)
+                                else:
+                                    prefixes[request] = prefix, mixed
+                                hot_by_request[request] = waiter_hot = skipped_hot = validated_hot
+                                repins = {bid for bid in waiter_hot if not pool.blocks[bid].ref_cnt}
+                                restored = offer.total if mixed else 0
+                                continue
+                        all_hot = frozenset() if fallback else acting_hot.union(*hot_by_request.values())
+                        pool.hybrid_protected = (
+                            all_hot if room_for_hot >= len((all_hot & ready) - repins) else frozenset(higher_hot)
+                        )
+                        attempted = True
+                        accepted = selected._admit(queue, request, limit, hybrid_offer=offer)
+                        break
                     if accepted is None or not accepted and request.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
                         if hybrid.revision != epoch:
-                            failed.add(request)
+                            if attempted:
+                                failed.add(request)
                             break
                         continue
                     if policy is not None and credit > gain:
@@ -1672,8 +1710,9 @@ class MoriScheduler(Scheduler):
         width = sum(not r.is_prefill_chunk for r in self.running)
         return claims, sum(claims.values()), len(claims) + self.num_waiting_for_streaming_input, first, width
 
-    def _hybrid_waiting_key(self, request, offer, index, *, holding=()):
-        local = request.num_computed_tokens if offer is None else offer.local
+    def _hybrid_waiting_key(self, request, prefix, index, *, holding=(), use_mixed=False):
+        assert not use_mixed or prefix.T > prefix.L
+        local = request.num_computed_tokens if prefix is None else prefix.L
         turns = 0
         if index is not None and (program := index.factors.for_program(request_program(request))) is not None:
             turns = program.turns_observed

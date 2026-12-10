@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from operator import itemgetter
 from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
@@ -66,6 +68,7 @@ class MoriKVCacheManager(KVCacheManager):
         self._hybrid_offers = OrderedDict()
         self._swa_leases = {}
         self._swa_milestones = {}
+        self._swa_retirement = []
 
     def bind_hiradix(
         self,
@@ -103,6 +106,7 @@ class MoriKVCacheManager(KVCacheManager):
 
                 _require_kv_layout(vllm_config, kv_cache_config)
                 tree.hybrid = HybridRadix(tree, self.coordinator.single_type_managers, gpu.hash_block_size)
+                self._guard_short_swa_windows(tree.hybrid)
                 gpu.hybrid_index = tree.host.pool.hybrid_index = tree.hybrid
                 tree.host.pool.hybrid_tier = 1
                 controller.bind_hybrid(tree.hybrid, connector.slot_bytes, connector.writeback_bytes, self.hybrid_offer)
@@ -142,6 +146,9 @@ class MoriKVCacheManager(KVCacheManager):
             self._observed_allocation = None
             self._eviction_stores.clear()
             self._hybrid_offers.clear()
+            for manager, retire in self._swa_retirement:
+                manager.remove_skipped_blocks = retire
+            self._swa_retirement.clear()
             for rid in tuple(self._swa_leases):
                 self._release_swa_lease(rid)
             self._swa_milestones.clear()
@@ -236,10 +243,15 @@ class MoriKVCacheManager(KVCacheManager):
         rid, revision = request.request_id, hybrid.revision
         disabled = rid in hybrid.restore_disabled
         cached = self._hybrid_offers.get(rid)
-        if cached is not None and cached[:3] == (prefix, revision, disabled):
-            return cached[3]
+        if cached is not None:
+            offer, was_disabled = cached
+            if offer.prefix is prefix and offer.epoch == revision and was_disabled == disabled:
+                self._hybrid_offers.move_to_end(rid)
+                return offer
 
         native, tokens, boundary = super().get_computed_blocks(request)
+        if revision != hybrid.revision:
+            return HybridOffer(prefix, native, tokens, boundary, None, revision)
         local = hybrid.tables(prefix)
         if tokens != prefix.L or any(
             len(found) != len(expected)
@@ -263,7 +275,7 @@ class MoriKVCacheManager(KVCacheManager):
             else:
                 hybrid.restore_mismatches[rid] = revision
         offer = HybridOffer(prefix, native, tokens, boundary, mixed, revision)
-        self._hybrid_offers[rid] = prefix, revision, disabled, offer
+        self._hybrid_offers[rid] = offer, disabled
         self._hybrid_offers.move_to_end(rid)
         if len(self._hybrid_offers) > 256:
             self._hybrid_offers.popitem(last=False)
@@ -368,9 +380,38 @@ class MoriKVCacheManager(KVCacheManager):
         if (leases := self._swa_leases.pop(rid, None)) is not None:
             self.block_pool.free_blocks(block for lease in leases.values() for _, block in lease)
 
-    def swa_detached_blocks(self, rid, group, table):
+    def swa_detached_blocks(self, rid, group, table, *, first_live=None):
         leases = self._swa_leases.get(rid)
-        return 0 if leases is None else sum(i >= len(table) or table[i].is_null for i, _ in leases[group])
+        if leases is None or not (lease := leases[group]):
+            return 0
+        # Native SWA retirement replaces a leading range with null blocks.
+        # Lease positions may have gaps, but are always ordered.
+        if first_live is None:
+            first_live = bisect_left(table, True, key=lambda block: not block.is_null)
+        detached = bisect_left(lease, first_live, key=itemgetter(0))
+        if lease[-1][0] >= len(table):
+            detached += len(lease) - bisect_left(lease, len(table), key=itemgetter(0))
+        return detached
+
+    def _guard_short_swa_windows(self, hybrid):
+        stride = self.hiradix.page_size
+        for g, window in hybrid.windows.items():
+            if window * stride == hybrid.decode_confirm_stride:
+                continue
+            manager = hybrid.managers[g]
+            retire = manager.remove_skipped_blocks
+            # A shorter group can retire private blocks before the longest
+            # window's confirmation boundary. Keep those slots until hashed.
+            retain = manager.sliding_window + stride - 2
+
+            def retire_confirmed(
+                request_id, processed_computed_tokens, num_prompt_tokens=None, *, retire=retire, retain=retain
+            ):
+                confirmed = hybrid.confirmed.get(request_id, 0)
+                retire(request_id, min(processed_computed_tokens, confirmed + retain), num_prompt_tokens)
+
+            self._swa_retirement.append((manager, retire))
+            manager.remove_skipped_blocks = retire_confirmed
 
     def _confirm_swa(self, request, processed, *, restored=False):
         tree, rid = self.hiradix, request.request_id
@@ -383,6 +424,14 @@ class MoriKVCacheManager(KVCacheManager):
         at_prompt = not restored and 0 < prompt <= endpoint and not milestones & 1
         at_finish = normal_finish and endpoint > 0 and not milestones & 2
         if endpoint <= previous and not (at_prompt or at_finish):
+            return
+        if (
+            not (restored or normal_finish or at_prompt)
+            and previous >= request.num_prompt_tokens // stride * stride
+            and endpoint - previous < hybrid.decode_confirm_stride
+        ):
+            # A full window of committed decode blocks can accumulate before
+            # the first unpublished block ages out of native attention.
             return
 
         tables = self.get_blocks(rid).blocks
@@ -876,8 +925,7 @@ class MoriKVCacheManager(KVCacheManager):
             self._release_swa_lease(request.request_id)
             self._hybrid_offers.pop(request.request_id, None)
             hybrid.confirmed.pop(request.request_id, None)
-            hybrid.cache.pop(request.request_id, None)
-            hybrid.restore_mismatches.pop(request.request_id, None)
+            hybrid.forget_request(request.request_id)
             if request.is_finished():
                 self._swa_milestones.pop(request.request_id, None)
                 hybrid.restore_disabled.discard(request.request_id)

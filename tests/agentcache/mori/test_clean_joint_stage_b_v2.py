@@ -14,6 +14,7 @@ import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -30,6 +31,7 @@ from vllm.v1.request import RequestStatus
 from agentinfer.agentcache.mori.block_pool import MoriBlockPool
 from agentinfer.agentcache.mori.bridge import MoriSyncSchedulerBridge
 from agentinfer.agentcache.mori.connector import HybridWorkerMetadata, MoriCPUOffloadConnector, validate_dma_layout
+from agentinfer.agentcache.mori.hiradix import HybridPrefix
 from agentinfer.agentcache.mori.kv_cache_manager import MoriKVCacheManager
 from agentinfer.agentcache.mori.program_cache import HiRadixProgramCache
 from agentinfer.agentcache.mori.vllm_compat import _require_kv_layout, mori_block_pool_constructor
@@ -48,7 +50,8 @@ def hybrid_engine(kind, *, capacity=4096, host_pages=1024, max_len=131072, allow
     full = {"block_size": page, "num_kv_heads": 1, "head_size": 64, "dtype": torch.float16}
     spec = FullAttentionSpec(**full)
     if kind == "gemma":
-        sparse = [SlidingWindowSpec(**full, sliding_window=16 * window)] * 5
+        windows = (window,) * 5 if isinstance(window, int) else window
+        sparse = [SlidingWindowSpec(**full, sliding_window=16 * size) for size in windows]
     else:
         sparse = [MambaSpec(block_size=page, shapes=((32,),), dtypes=(torch.float16,), mamba_cache_mode="align")] * 3
     groups = [KVCacheGroupSpec([f"layer{i}"], group) for i, group in enumerate([spec, *sparse])]
@@ -376,6 +379,130 @@ def test_hybrid_49k_lookup_and_decode_microbenchmark():
     pure_decode_p50 = sample_decode()
     print(f"Gemma 49k / pure decode: schedule median {pure_decode_p50:.2f} us")
     assert pure_decode_p50 <= 300
+
+
+def test_hybrid_60k_waiters_decode_across_swa_boundaries(monkeypatch):
+    manager, connector = hybrid_engine("gemma", capacity=49000, host_pages=1)
+    owner = configure_owner(manager, connector)
+    hybrid, pool = manager.hiradix.hybrid, manager.block_pool
+    waiters = []
+    for i in range(8):
+        offset = 1 + 10000 * i
+        source = hybrid_request(f"history-{i}", 60001, offset=offset)
+        # Seed the full-attention chain and retained SWA tail of each history.
+        pages = 60000 // 16
+        entries = []
+        for g in range(len(hybrid.managers)):
+            first = pages - hybrid.bands.get(g, pages)
+            blocks = [pool.null_block] * first + pool.get_new_blocks(pages - first)
+            pool.cache_full_blocks(source, blocks, first, pages, 16, g)
+            entries.extend((g, pos, blocks[pos]) for pos in range(first, pages))
+        hybrid.publish_swa(source.block_hashes, 60000, iter(sorted(entries, key=lambda entry: entry[1])))
+        pool.free_blocks(block for _, _, block in entries)
+        waiter = hybrid_request(f"waiter-{i}", source.num_tokens, offset=offset)
+        waiters.append(waiter)
+        enqueue_hybrid_waiter(owner, waiter)
+
+    for i in range(4):
+        runner = hybrid_request(f"decode-{i}", 1601, offset=100000 + 1000 * i, output=512)
+        start_hybrid_resident(owner, runner, runner.num_prompt_tokens)
+        manager.cache_blocks(runner, runner.num_computed_tokens)
+        manager.remove_skipped_blocks(runner.request_id, runner.num_computed_tokens)
+    # Leave decode room while the full waiting prefill commitment cannot fit.
+    manager.watermark_blocks = pool.get_num_free_blocks() - 2000
+    assert all(hybrid.lookup(waiter).L == 60000 for waiter in waiters)
+
+    native = KVCacheManager.get_computed_blocks
+    native_calls = []
+
+    def observe_native(self, request):
+        native_calls.append(request.request_id)
+        return native(self, request)
+
+    monkeypatch.setattr(KVCacheManager, "get_computed_blocks", observe_native)
+    expected = {r.request_id: 1 for r in owner.running}
+
+    def step():
+        for request in owner.running:
+            append_swa_tokens(request, 1)
+        started = perf_counter_ns()
+        output = owner.schedule()
+        elapsed = (perf_counter_ns() - started) / 1000
+        assert output.num_scheduled_tokens == expected
+        for request in owner.running:
+            request.num_in_flight_tokens = 0
+            manager.cache_blocks(request, request.num_computed_tokens)
+        return elapsed
+
+    revision, pins = hybrid.revision, hybrid.pin_epoch
+    decode_us = [step()]
+    miss = hybrid.admission_miss
+    assert miss is not None
+    for _ in range(31):
+        decode_us.append(step())
+        assert hybrid.admission_miss is miss
+    assert (hybrid.revision, hybrid.pin_epoch) == (revision, pins)
+    assert all(r.num_computed_tokens == r.num_prompt_tokens + 32 for r in owner.running)
+    assert all(hybrid.confirmed[r.request_id] == 1600 for r in owner.running)
+    hybrid.topology_epoch += 1
+    ranking_us = step()
+    print(
+        f"Gemma 60K / 8 waiters: 32-step decode median {median(decode_us):.2f} us, "
+        f"post-bump ranking {ranking_us:.2f} us, rejected native lookups {len(native_calls)}"
+    )
+    assert not native_calls
+    assert list(owner.waiting) == waiters
+    assert median(decode_us) <= 200
+    assert ranking_us <= 3000
+
+    manager.watermark_blocks = 0
+    owner.max_num_active_reqs = 5
+    hybrid.admission_miss = None
+    assert owner.schedule().num_scheduled_tokens.get(waiters[0].request_id) == 1
+    assert native_calls == [waiters[0].request_id]
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["native-local", "mixed-invalidated"])
+def test_lazy_hybrid_offer_rechecks_slack_after_native_discrepancy(monkeypatch, mixed):
+    manager, connector = hybrid_engine("qwen", capacity=32)
+    owner = configure_owner(manager, connector)
+    hybrid, pool = manager.hiradix.hybrid, manager.block_pool
+    source = hybrid_request("source", 800)
+    finish_checkpoint(manager, source)
+    groups = manager.get_blocks(source.request_id).blocks
+    drain_writes(connector.scheduler_manager)
+    runner = hybrid_request("decode", 17, offset=5000, output=1)
+    start_hybrid_resident(owner, runner, 17)
+    runner.append_output_token_ids([1])
+    waiter = hybrid_request("waiter", source.num_tokens, output=1)
+    enqueue_hybrid_waiter(owner, waiter)
+    if mixed:
+        manager.free(source)
+        pool.evict_blocks({g[-1].block_id for g in groups[1:]})
+        pool.touch(groups[0])
+        monkeypatch.setattr(manager, "_valid_mixed_tables", lambda *_: False)
+    prefix = hybrid.lookup(waiter)
+    assert (prefix.L, prefix.T) == ((0, 784) if mixed else (784, 784))
+    assert hybrid.can_restore(waiter, prefix) == mixed
+    calls = []
+    native = KVCacheManager.get_computed_blocks
+
+    def validate(self, request):
+        calls.append(request.request_id)
+        if mixed:
+            return native(self, request)
+        return self.empty_kv_cache_blocks, 0, 0
+
+    monkeypatch.setattr(KVCacheManager, "get_computed_blocks", validate)
+    free = 4 if mixed else 1
+    pool.get_new_blocks(pool.get_num_free_blocks() - free)
+    assert owner.schedule().num_scheduled_tokens == {runner.request_id: 1}
+    assert calls == [waiter.request_id]
+    assert waiter in owner.waiting
+    assert not any(manager.get_blocks(waiter.request_id).blocks)
+    offer = manager.hybrid_offer(waiter)
+    assert (offer.local, offer.total, offer.mixed) == (0, 0, None)
+    assert calls == [waiter.request_id]
 
 
 def test_breakout_guards_hold_cell_b_width():
@@ -992,6 +1119,80 @@ def test_swa_writeback_milestones_dedup_and_partial_tail(extra_blocks, acked_pro
     assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
 
 
+@pytest.mark.parametrize("windows", [64, (32, 64, 64, 64, 64)], ids=["uniform", "shorter-group"])
+def test_ultralong_decode_caches_every_swa_block_and_finish_divergence(windows):
+    manager, connector = hybrid_engine("gemma", host_pages=4096, window=windows)
+    controller, pool = connector.scheduler_manager, manager.block_pool
+    hybrid = manager.hiradix.hybrid
+    stride = manager.hiradix.page_size
+    prompt = 128 * stride
+    source = hybrid_request("decode", prompt + 1, output=1280)
+    source.status = RequestStatus.RUNNING
+    process_swa(manager, source, 72 * stride)
+    process_swa(manager, source, prompt + 1)
+    manager.remove_skipped_blocks(source.request_id, source.num_computed_tokens)
+    drain_writes(controller)
+    before = hybrid.revision, hybrid.pin_epoch
+    checkpoint = prompt + 64 * stride
+    end = prompt + 1280
+
+    def assert_published(first, stop):
+        for g in range(len(hybrid.managers)):
+            for i in range(first // stride, stop // stride):
+                key, tokens = hybrid.block_key(source.block_hashes, g, i)
+                block = pool.get_exact_cached_block(source.block_hashes[i], g, tokens)
+                assert block is not None and block.block_hash == key
+                assert any(group == g and pos == i for _, group, pos in hybrid.slots[0][block.block_id])
+
+    for endpoint in range(prompt + 2, end + 2):
+        append_swa_tokens(source, 1)
+        assert manager.allocate_slots(source, 1) is not None
+        source.num_computed_tokens = endpoint
+        if endpoint == end + 1:
+            source.status = RequestStatus.FINISHED_LENGTH_CAPPED
+        manager.cache_blocks(source, endpoint)
+        if endpoint in (checkpoint - 1, checkpoint, end + 1):
+            tables = manager.get_blocks(source.request_id).blocks
+            for g, lease in manager._swa_leases[source.request_id].items():
+                table = tables[g]
+                expected = sum(i >= len(table) or table[i].is_null for i, _ in lease)
+                assert manager.swa_detached_blocks(source.request_id, g, table) == expected
+        if endpoint == checkpoint - 1:
+            assert hybrid.confirmed[source.request_id] == prompt
+            assert (hybrid.revision, hybrid.pin_epoch) == before
+        elif endpoint == checkpoint:
+            assert hybrid.confirmed[source.request_id] == checkpoint
+            assert_published(prompt, checkpoint)
+            assert not controller._hybrid_writes
+
+    assert source.num_output_tokens == 1280
+    assert hybrid.confirmed[source.request_id] == end
+    assert all(table[-1].block_hash is None for table in manager.get_blocks(source.request_id).blocks)
+    assert_published(prompt, end)
+    revision = hybrid.revision
+    manager.free(source)
+    assert hybrid.revision == revision
+    (finish,) = controller._hybrid_writes
+    assert finish.endpoint == end
+    assert {i for g, i, _, _ in finish.positions if g == 0} == set(range(prompt // stride, end // stride))
+    for g in hybrid.sparse_groups:
+        first = max(prompt // stride, end // stride - hybrid.bands[g])
+        assert {i for group, i, _, _ in finish.positions if group == g} == set(range(first, end // stride))
+
+    for endpoint in range(end - 32 * stride, end + 1, stride):
+        waiter = hybrid_request(f"divergence-{endpoint}", endpoint + 1)
+        prefix = hybrid.lookup(waiter)
+        native, tokens, _ = manager.coordinator.find_longest_cache_hit(waiter.block_hashes, endpoint)
+        assert tokens == prefix.L == prefix.T == endpoint
+        assert identities(hybrid.tables(prefix)) == identities(native)
+        for g, group in enumerate(hybrid.tables(prefix)):
+            for i, block in enumerate(group):
+                if not block.is_null:
+                    assert (block.block_hash, block.block_hash_num_tokens) == hybrid.block_key(
+                        source.block_hashes, g, i
+                    )
+
+
 def test_waiting_protects_local_and_mixed_hbm_slots():
     manager, connector = hybrid_engine("gemma")
     owner = configure_owner(manager, connector)
@@ -1043,6 +1244,43 @@ def test_waiting_protects_local_and_mixed_hbm_slots():
     manager.cache_blocks(waiter, offer.total)
     assert dest.block_hash is not None and tree.lookup(waiter).L == endpoint
     manager.free(waiter)
+
+
+def test_waiter_hot_and_waiting_tips_reuse_and_retire(monkeypatch):
+    manager, connector = hybrid_engine("gemma", host_pages=1)
+    owner = configure_owner(manager, connector)
+    tree = owner.tree_cache
+    hybrid = tree.hybrid
+    source = hybrid_request("source", 1601)
+    finish_checkpoint(manager, source)
+    waiter = hybrid_request("waiter", source.num_tokens)
+    program = bind_program(tree, waiter, "waiter")
+    prefix = hybrid.lookup(waiter)
+    hot = hybrid.waiter_hot(waiter, prefix)
+    assert hot == hybrid.waiter_hot(waiter, manager.hybrid_offer(waiter))
+    sync = [(waiter, prefix, False)]
+    hybrid.sync_waiting_tips(sync)
+    (tip,) = hybrid.waiting_tips
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unchanged waiting state was rebuilt")
+
+    with monkeypatch.context() as patch:
+        for method in ("tables", "_add_tip", "_remove_tip"):
+            patch.setattr(hybrid, method, unexpected)
+        assert hybrid.waiter_hot(waiter, prefix) is hot
+        hybrid.sync_waiting_tips(sync)
+        assert hybrid.waiting_tips == [tip]
+
+    hybrid.sync_waiting_tips(())
+    hybrid.forget_program(program)
+    assert not hybrid._waiter_hot
+    assert hybrid.waiter_hot(waiter, prefix) == hot
+    manager.free(waiter)
+    assert not hybrid._waiter_hot
+    hybrid.waiter_hot(waiter, hybrid.lookup(waiter))
+    hybrid.reset_tier(1)
+    assert not hybrid._waiter_hot
 
 
 def test_split_full_quote_and_swa_owner_retirement():
@@ -1100,9 +1338,9 @@ def test_waiting_order_prioritizes_drain_holding_hbm_depth_turns_then_arrival():
             index.drain = DrainWitness(name, frozenset())
         if name == "restored":
             request.num_computed_tokens = 16
-        offer = SimpleNamespace(local=local) if name != "restored" else None
+        prefix = HybridPrefix(local, local, local) if name != "restored" else None
         holding = (request,) if name == "parked" else ()
-        by_name[name] = owner._hybrid_waiting_key(request, offer, index, holding=holding)
+        by_name[name] = owner._hybrid_waiting_key(request, prefix, index, holding=holding)
     assert sorted(by_name, key=by_name.__getitem__) == [
         "drain",
         "restored",

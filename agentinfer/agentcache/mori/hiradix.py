@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from heapq import heapify, heappop, heappush
 from itertools import chain, count, islice
 from math import expm1
-from operator import itemgetter, length_hint
+from operator import attrgetter, itemgetter, length_hint
 from time import perf_counter_ns, thread_time_ns
 from typing import TYPE_CHECKING
 
@@ -117,6 +117,8 @@ class _V8Index:
         self.price_changes: dict[_OwnerBucket, None] = {}
         self.membership: dict[ProgramRef, set[_OwnerBucket]] = defaultdict(set)
         self.hot = (set(), set())
+        self.heat_revision = [0, 0]
+        self.native_hot = 0
         self.totals = [0, 0]
         self.expiry = ([], [])
         self.spells = {}
@@ -158,7 +160,7 @@ class _V8Index:
     @property
     def scale(self):
         # An unreported completion gets the short hold even on an idle engine.
-        return self.running_scale or int(not self.native_acting.isdisjoint(self.hot[0]))
+        return self.running_scale or int(self.native_hot > 0)
 
     @staticmethod
     def path(page, paths, host_removed):
@@ -234,6 +236,9 @@ class _V8Index:
             active.add(ref)
         else:
             active.remove(ref)
+        self.heat_revision[scale] += 1
+        if scale == 0 and ref in self.native_acting:
+            self.native_hot += 1 if hot else -1
         for bucket in self.membership.get(ref, ()):
             if scale:
                 before = bucket.full
@@ -569,6 +574,7 @@ class HybridRadix:
             else {g: max(1, cdiv(managers[g].sliding_window - 1, managers[g].block_size)) for g in self.sparse_groups}
         )
         self.bands = {g: w + w // 2 for g, w in self.windows.items()}
+        self.decode_confirm_stride = max(self.windows.values(), default=0) * tree.page_size
         self.window_groups = {
             w: tuple(g for g in self.windows if self.windows[g] == w) for w in set(self.windows.values())
         }
@@ -576,6 +582,7 @@ class HybridRadix:
         self.slots = ({}, {})
         self.ready = (set(), set())
         self.cache = OrderedDict()
+        self._waiter_hot = OrderedDict()
         self.replicas = ({}, {})
         self.topology_epoch = self.pin_epoch = 0
         self.confirmed = {}
@@ -773,6 +780,16 @@ class HybridRadix:
         if (tip := self.tips.pop(program, None)) is not None:
             self._remove_tip(tip)
             self._hot_cache = None
+        for key, (owner, _) in tuple(self._waiter_hot.items()):
+            if owner == program:
+                del self._waiter_hot[key]
+
+    def forget_request(self, rid):
+        self.cache.pop(rid, None)
+        self.restore_mismatches.pop(rid, None)
+        for key in tuple(self._waiter_hot):
+            if key[0] == rid:
+                del self._waiter_hot[key]
 
     def claim(self, program, edge, units):
         if program is None:
@@ -781,7 +798,8 @@ class HybridRadix:
         if tip is not None and tip.edge is edge:
             tip.units = units
         else:
-            self.forget_program(program)
+            if tip is not None:
+                self._remove_tip(tip)
             tip = self.tips[program] = HybridTip(edge, units, program)
             self._add_tip(tip)
         self._hot_cache = None
@@ -971,9 +989,9 @@ class HybridRadix:
             self.cache.popitem(last=False)
         return prefix
 
-    def tables(self, prefix, *, mixed=False):
+    def tables(self, prefix, *, mixed=False, omit_nulls=False):
         if not self.mamba:
-            return self._swa_tables(prefix, mixed=mixed)
+            return self._swa_tables(prefix, mixed=mixed, omit_nulls=omit_nulls)
         cp = prefix.mixed if mixed else prefix.local
         pool = self.tree.device.pool
         groups = tuple([] for _ in self.managers)
@@ -986,19 +1004,25 @@ class HybridRadix:
                 groups[self.full_group].append(d if d is not None else h)
             if edge.end >= units:
                 break
-        for g in self.sparse_groups:
-            size = self.managers[g].block_size
-            groups[g].extend([pool.null_block] * ((units * self.hash_size + size - 1) // size))
+        if not omit_nulls:
+            for g in self.sparse_groups:
+                size = self.managers[g].block_size
+                groups[g].extend([pool.null_block] * cdiv(units * self.hash_size, size))
         for (g, i), (d, h) in cp.sparse_deps.items():
-            groups[g][i] = d if d is not None else h
+            block = d if d is not None else h
+            if omit_nulls:
+                groups[g].append(block)
+            else:
+                groups[g][i] = block
         return groups
 
-    def _swa_tables(self, prefix, *, mixed):
+    def _swa_tables(self, prefix, *, mixed, omit_nulls):
         n = (prefix.T if mixed else prefix.L) // (self.stride * self.hash_size)
         null = self.tree.device.pool.null_block
         groups = tuple([] for _ in self.managers)
-        for g in self.windows:
-            groups[g].extend([null] * max(0, n - self.windows[g]))
+        if not omit_nulls:
+            for g in self.windows:
+                groups[g].extend([null] * max(0, n - self.windows[g]))
         for edge in prefix.path:
             base, stop = edge.start // self.stride, min(n, edge.end // self.stride)
             if base >= n:
@@ -1038,10 +1062,11 @@ class HybridRadix:
             edge = edge.parent
 
     def acting_hot_slots(self, index):
-        refs = frozenset(index.hot[index.scale - 1]) if index is not None and index.scale else frozenset()
-        key = self.revision, refs
+        scale = index.scale if index is not None else 0
+        key = self.revision, index, scale, index.heat_revision[scale - 1] if scale else 0
         if self._hot_cache is not None and self._hot_cache[0] == key:
             return self._hot_cache[1]
+        refs = index.hot[scale - 1] if scale else ()
         result = frozenset(
             block.block_id
             for ref in refs
@@ -1052,30 +1077,60 @@ class HybridRadix:
         self._hot_ready = len(result & self.ready[0])
         return result
 
-    def waiter_hot(self, request, offer):
-        if offer is None or request.num_computed_tokens:
+    def waiter_hot(self, request, prefix, use_mixed=False):
+        if prefix is None or request.num_computed_tokens:
             return frozenset()
+        if not isinstance(prefix, HybridPrefix):
+            # A validated HybridOffer can select different native block replicas.
+            return self._device_slots(prefix.device_tables)
+        key = request.request_id, self.revision, prefix.L, prefix.T, use_mixed
+        if (cached := self._waiter_hot.get(key)) is not None:
+            self._waiter_hot.move_to_end(key)
+            return cached[1]
+        blocks = chain.from_iterable(self.tables(prefix, mixed=use_mixed, omit_nulls=True))
+        if use_mixed:
+            pool = self.tree.device.pool
+            hot = frozenset(b.block_id for b in blocks if b.pool is pool)
+        else:
+            hot = frozenset(map(attrgetter("block_id"), blocks))
+        self._waiter_hot[key] = request_program(request), hot
+        if len(self._waiter_hot) > 256:
+            self._waiter_hot.popitem(last=False)
+        return hot
+
+    def _device_slots(self, tables):
         pool = self.tree.device.pool
         return frozenset(
-            b.block_id
-            for group in offer.device_tables
-            for b in group
-            if b is not None and not b.is_null and b.pool is pool
+            b.block_id for group in tables for b in group if b is not None and not b.is_null and b.pool is pool
         )
 
     def sync_waiting_tips(self, prefixes):
-        for tip in self.waiting_tips:
-            self._remove_tip(tip)
-        self.waiting_tips.clear()
+        targets = []
         for request, prefix, use_mixed in prefixes:
+            program = request_program(request)
             for tokens in (prefix.L, prefix.T if use_mixed else 0):
                 if not tokens:
                     continue
                 units = tokens // self.hash_size
                 edge = next(edge for edge in prefix.path if edge.end >= units)
-                tip = HybridTip(edge, units, request_program(request), waiting=True)
-                self.waiting_tips.append(tip)
+                targets.append((edge, units, program))
+        current = [(tip.edge, tip.units, tip.program) for tip in self.waiting_tips]
+        if current == targets:
+            return
+        old = defaultdict(list)
+        for key, tip in zip(current, self.waiting_tips, strict=True):
+            old[key].append(tip)
+        tips = []
+        for edge, units, program in targets:
+            if matches := old.get((edge, units, program)):
+                tip = matches.pop()
+            else:
+                tip = HybridTip(edge, units, program, waiting=True)
                 self._add_tip(tip)
+            tips.append(tip)
+        for tip in chain.from_iterable(old.values()):
+            self._remove_tip(tip)
+        self.waiting_tips = tips
 
     def hot_slots(self, index, waiting_requests=()):
         """Return combined heat for callers observing the whole waiting queue."""
@@ -1088,15 +1143,13 @@ class HybridRadix:
         self.sync_waiting_tips(prefixes)
         if not prefixes:
             return acting
-        pool = self.tree.device.pool
         return acting.union(
-            b.block_id
-            for _, prefix, use_mixed in prefixes
-            for mixed in (False, True)
-            if not mixed or use_mixed
-            for group in self.tables(prefix, mixed=mixed)
-            for b in group
-            if b is not None and not b.is_null and b.pool is pool
+            *(
+                self.waiter_hot(r, prefix, mixed)
+                for r, prefix, use_mixed in prefixes
+                for mixed in (False, True)
+                if not mixed or use_mixed
+            )
         )
 
     def can_restore(self, request, prefix):
@@ -1300,6 +1353,8 @@ class HybridRadix:
                     self._drop_checkpoint(owner)
 
     def reset_tier(self, tier):
+        self.sync_waiting_tips(())
+        self._waiter_hot.clear()
         pool = self.tree.host.pool if tier else self.tree.device.pool
         for slot in tuple(self.slots[tier]):
             self.remove(tier, pool.blocks[slot])
