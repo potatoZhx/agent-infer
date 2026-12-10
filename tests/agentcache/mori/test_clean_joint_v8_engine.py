@@ -1858,3 +1858,123 @@ def test_r63c_idle_reset_clears_v9_previous_forward():
     policy.previous_forward = True
     owner._reset_idle_ratio()
     assert policy.previous_forward is False
+
+
+def test_r63d_first_overlap_eliminates_high_batch_procrastination(cpu_worker, monkeypatch):
+    from agentinfer.scheduling.clean_joint.v9 import batching_gain
+
+    owner = make_owner(MoriSyncSchedulerBridge, 512, budget=2048, version="v9", host_pages=512)
+    tree, policy = owner.tree_cache, owner.tree_cache.v8.v9
+    install_cpu_writeback(tree).inline_eviction_writeback = lambda *_: None
+    monkeypatch.setattr(ScheduleBatch, "finish", cpu_forward)
+    policy.physical.page_bytes = 16
+    policy.physical.t0 = 0.005
+    policy.output_estimate = 250.0
+    # 7 short-to-medium + 1 long running request: first + incoming <= longest (batching_gain == 0), yet first > 0.
+    for i in range(8):
+        req = _request(f"r{i}", tuple(range(1 + i * 8, 9 + i * 8)), 128, max_tokens=250 if i == 0 else 118)
+        add_request(owner, req, f"r{i}")
+    assert len(owner.schedule().num_scheduled_tokens) == 8
+    for r in owner.running:
+        r.append_output_token_ids(1)
+    # Fill remaining free slots with evictable unbacked pages so incoming must win an economic eviction.
+    free_slots = tree.device.free_uncached()
+    assert free_slots > 2
+    fill = add_acting_program(tree, "fill", since=99.0, hold_s=0.0)
+    insert_v8(tree, range(1000, 1000 + free_slots - 2), fill)
+    first = min(policy.remaining(r) for r in owner.running)
+    longest = max(policy.remaining(r) for r in owner.running)
+    incoming = _request("inc", (), 256, max_tokens=118)
+    assert batching_gain(first, longest, policy.remaining(incoming), policy.physical.t0) == 0.0
+    assert min(policy.remaining(incoming), first) * policy.physical.t0 == pytest.approx(0.585)
+    add_request(owner, incoming, "inc")
+    assert "inc" in owner.schedule().num_scheduled_tokens
+    assert policy.total_winner_plans == 1 and policy.pos == 1
+
+
+def test_r63d_dram_warm_bounded_wait_admits_short_output_with_host_headroom(monkeypatch):
+    from agentinfer.agentcache.mori import admission, bridge, schedule_batch, scheduler
+    from agentinfer.scheduling import program_registry, runtime
+
+    now = 99.0
+    vt = SimpleNamespace(monotonic=lambda: now)
+    for mod in (bridge, schedule_batch, scheduler):
+        monkeypatch.setattr(mod, "monotonic", vt.monotonic)
+    for mod in (admission, program_registry, runtime):
+        monkeypatch.setattr(mod, "time", vt)
+    monkeypatch.setattr(ScheduleBatch, "finish", cpu_forward)
+    owner = make_owner(MoriSyncSchedulerBridge, 16, budget=512, version="v9", host_pages=32)
+    tree, policy = owner.tree_cache, owner.tree_cache.v8.v9
+    connector = install_cpu_writeback(tree)
+    owner.kv_cache_manager.mori_batch_loads = connector.mori_batch_loads = tree.share_batch_loads = True
+    owner.connector.get_num_new_matched_tokens = connector.get_num_new_matched_tokens
+    owner.connector.update_state_after_alloc = connector.update_state_after_alloc
+    owner.connector.connector_scheduler = connector
+    connector.inline_eviction_writeback = lambda *_: None
+    policy.physical.page_bytes = 100_000_000
+    policy.physical.bw_d2h = policy.physical.bw_h2d = 25e9
+    policy.physical.t0 = 0.005
+    ret = add_acting_program(tree, "ret", since=90.0, hold_s=1.0)
+    fill = add_acting_program(tree, "fill", since=99.0, hold_s=0.5)
+    # Seed 8 DRAM-only pages, admit a 1-step runner (2 blocks), then 10 unbacked HBM victim pages (3 free).
+    dram_src = insert_v8(tree, range(100, 108), ret)
+    assert backup(tree, dram_src)
+    tree.device.pool.evict_blocks({b.block_id for b in dram_src})
+    runner = _request("run", tuple(range(50, 52)), 32, max_tokens=1)
+    add_request(owner, runner, "run")
+    assert "run" in owner.schedule().num_scheduled_tokens
+    insert_v8(tree, range(1, 11), fill)
+    now = 100.0
+    req = _request("warm_dram", tuple(range(100, 109)), 160, max_tokens=13)
+    add_request(owner, req, "warm_dram", program="ret")
+    b_dma = policy.physical.transfer(7, tree.page_size, "d2h") + policy.physical.transfer(7, tree.page_size, "h2d")
+    wait_thr = max(4.0, b_dma)
+    assert 0.05 < b_dma < 4.0
+    now = 100.0 + b_dma + 1e-4
+    assert "warm_dram" not in owner.schedule().num_scheduled_tokens
+    now = 100.0 + wait_thr + 1e-4
+    assert "warm_dram" in owner.schedule().num_scheduled_tokens
+
+
+def test_r63d_commit_rejection_records_no_admit_backoff(cpu_worker, monkeypatch):
+    owner = make_owner(MoriSyncSchedulerBridge, 512, version="v9")
+    tree, policy = owner.tree_cache, owner.tree_cache.v8.v9
+    resident = _request("resident", (), 17, max_tokens=128)
+    add_request(owner, resident)
+    assert owner.schedule().num_scheduled_tokens == {"resident": 17}
+    resident.append_output_token_ids(1)
+    insert_v8(tree, range(1, 511))
+    add_request(owner, _request("waiter", (), 500, max_tokens=80))
+
+    monkeypatch.setattr(policy, "quote", lambda *args, **kwargs: 0.0)
+    monkeypatch.setattr(policy, "exact_loss", lambda plan: float("inf"))
+    assert owner.schedule().num_scheduled_tokens == {"resident": 1}
+    assert policy.no_admit is not None and policy.rejected == 1 and policy.total_winner_plans == 1
+    resident.append_output_token_ids(1)
+    assert owner.schedule().num_scheduled_tokens == {"resident": 1}
+    assert policy.rejected == 1 and policy.total_winner_plans == 1
+
+
+def test_r63d_offer_and_v8_match_caches_survive_limit_jitter():
+    owner = make_owner(MoriSyncSchedulerBridge, 32, budget=512, version="v9", host_pages=16)
+    tree, index = owner.tree_cache, owner.tree_cache.v8
+    owner.kv_cache_manager.mori_batch_loads = tree.share_batch_loads = True
+    pages = insert_v8(tree, range(1, 5))
+    assert backup(tree, pages)
+    tree.device.pool.evict_blocks({b.block_id for b in pages})
+    req_a = _request("req_a", tuple(range(1, 5)), 80, max_tokens=16)
+    req_b = _request("req_b", tuple(range(1, 6)), 96, max_tokens=16)
+    ledger = _V8Commitments(owner, [], [], [])
+    offer1, _ = owner._v8_offer(req_a, ledger, 512)
+    assert offer1 is not None and "req_a" in index.matches
+    rev_before = index.prefix_revision
+    # Second request doesn't evict req_a's match; limit jitter (512 -> 500 >= remaining 16) hits offer cache!
+    owner._v8_offer(req_b, ledger, 512)
+    offer2, _ = owner._v8_offer(req_a, ledger, 500)
+    assert offer2 is offer1 and "req_a" in index.matches and "req_b" in index.matches
+    assert index.prefix_revision == rev_before
+    # Forgetting req_b preserves req_a's cached offer & match!
+    tree.forget_v8_child("req_b")
+    assert "req_b" not in index.matches and "req_a" in index.matches
+    offer3, _ = owner._v8_offer(req_a, ledger, 490)
+    assert offer3 is offer1

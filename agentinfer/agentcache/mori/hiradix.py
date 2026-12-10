@@ -129,6 +129,7 @@ class _V8Index:
         self.offer_revision, self.offers = None, {}
         self.last_peek = None
         self.last_match = None
+        self.matches = {}
         self.last_touch = None
         self.last_no_admit_state = None
         self.densities = {}
@@ -143,6 +144,7 @@ class _V8Index:
 
     def _bump_prefix(self):
         self.prefix_revision += 1
+        self.matches.clear()
         self.wait_next_hashes.clear()
 
     def note_native_completion(self, ref, attempt, total_tokens, now):
@@ -312,7 +314,7 @@ class _V8Index:
             buckets = self.reclaimable or self.buckets.values()
             device = []
             for bucket in buckets:
-                if bucket.released:
+                if bucket.released or (not bucket.dev_backed and not bucket.dev_unbacked and not bucket.host_only):
                     continue
                 tier, density, cb, _, _ = policy.tier_costs(bucket)
                 if 0 < tier < 3:
@@ -323,21 +325,32 @@ class _V8Index:
 
         device = [row for row in policy.backed_order if row[-1] not in changed]
         host = None if policy.host_order is None else [row for row in policy.host_order if row[-1] not in changed]
+        sort = len(changed) > 4
         for bucket in changed:
-            if not bucket.nodes or bucket.released:
+            if (
+                not bucket.nodes
+                or bucket.released
+                or (not bucket.dev_backed and not bucket.dev_unbacked and not bucket.host_only)
+            ):
                 continue
             tier, density, cb, ch, _ = policy.tier_costs(bucket)
             if 0 < tier < 3:
-                insort(device, (tier, density, cb, bucket), key=_DEV_QUOTE_KEY)
+                row = (tier, density, cb, bucket)
+                device.append(row) if sort else insort(device, row, key=_DEV_QUOTE_KEY)
             if host is not None and tier < 3:
-                insort(host, (tier, ch, bucket), key=_HOST_QUOTE_KEY)
+                row = (tier, ch, bucket)
+                host.append(row) if sort else insort(host, row, key=_HOST_QUOTE_KEY)
+        if sort:
+            device.sort(key=_DEV_QUOTE_KEY)
+            if host is not None:
+                host.sort(key=_HOST_QUOTE_KEY)
         changed.clear()
         return device, host
 
     def host_quote_order(self):
         host = []
         for bucket in self.reclaimable or self.buckets.values():
-            if bucket.released:
+            if bucket.released or (not bucket.dev_backed and not bucket.dev_unbacked and not bucket.host_only):
                 continue
             tier, _, _, ch, _ = self.v9.tier_costs(bucket)
             if tier < 3:
@@ -533,7 +546,9 @@ class HiRadix:
         index = self.v8
         if index is not None:
             index.peeks.pop(request_id, None)
-            index.offers.clear()
+            index.matches.pop(request_id, None)
+            for key in [k for k in index.offers if k[0] == request_id]:
+                index.offers.pop(key, None)
             index.factors.global_factors.dequeue(request_id)
             index.capped.discard(request_id)
             if index.drain is not None and index.drain.child == request_id:
@@ -620,11 +635,26 @@ class HiRadix:
         limit = min(len(request.block_hashes), max(0, (request.num_tokens - 1) // self.page_size))
         if not limit:
             return [], []
-        key = (index.revision, limit, request.block_hashes[limit - 1])
-        if index.last_match is not None and index.last_match[0] == key:
+        v9 = index is not None and index.v9 is not None
+        revision = index.prefix_revision if v9 else index.revision
+        key = (revision, limit, request.block_hashes[limit - 1])
+        if v9 and (entry := index.matches.get(request.request_id)) is not None and entry[0] == key:
+            return entry[1]
+        if index is not None and index.last_match is not None and index.last_match[0] == key:
+            if v9:
+                index.matches[request.request_id] = index.last_match
             return index.last_match[1]
         match = self.request_match(request, touch=False, include_batch_loading=self.share_batch_loads)
-        index.last_match = key, match
+        if v9:
+            d, h = len(match[0]), len(match[1])
+            if d < limit:
+                index.wait_next_hashes.add(request.block_hashes[d])
+            if h and d + h < limit:
+                index.wait_next_hashes.add(request.block_hashes[d + h])
+        if index is not None:
+            index.last_match = key, match
+            if v9:
+                index.matches[request.request_id] = index.last_match
         return match
 
     def touch_v8_match(self, request: Request, depth: int, endpoint: RadixNode) -> None:
@@ -2160,6 +2190,7 @@ class _TierIndex:
     def on_cache_reset(self) -> None:
         if (index := self.tree.v8) is not None:
             index.peeks.clear()
+            index.matches.clear()
             index.revision += 1
         for block_id in tuple(self.by_id):
             self.on_block_removed(block_id)

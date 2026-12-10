@@ -717,20 +717,15 @@ class MoriScheduler(Scheduler):
         index = tree.v8
         memoize = index.v9 is not None and not cold and match is None and not request.num_computed_tokens
         if memoize:
-            revision = (
-                index.prefix_revision,
-                index.readiness,
-                index.factors.global_factors.revision,
-                bool(self.running),
-                bool(ledger.requests),
-                limit,
-            )
+            revision = (index.prefix_revision, index.readiness, bool(self.running), bool(ledger.requests))
             if revision != index.offer_revision:
                 index.offers.clear()
                 index.offer_revision = revision
             key = request.request_id, request.num_tokens, request.max_tokens, bypass
-            if (offer := index.offers.get(key)) is not None:
-                return offer, None
+            if (entry := index.offers.get(key)) is not None:
+                rem_needed, cached = entry
+                if limit >= rem_needed or (self.scheduler_config.enable_chunked_prefill and cached.tokens == limit):
+                    return cached, None
             if not self.dense_kv or tree._loading:
                 # These offers skip the dense commitment check that records the frontier.
                 tree.peek_prefix(request, cache=True)
@@ -776,7 +771,7 @@ class MoriScheduler(Scheduler):
             request, context, horizon, demand, issue, len(host), len(repins), scheduled, watermark, reserve, capped
         )
         if memoize and not asynchronous:
-            index.offers[key] = offer
+            index.offers[key] = min(remaining, self.max_model_len - computed - self.num_sampled_tokens_per_step), offer
         return offer, None
 
     def _v8_fit(self, offer, resident, *, released=frozenset(), guaranteed_private=0, check_reclaim=True, expired=None):
