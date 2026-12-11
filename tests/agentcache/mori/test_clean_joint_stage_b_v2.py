@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the AgentInfer project
 
 from collections import deque
+from gc import collect
 from hashlib import sha256
 from pathlib import Path
 from random import Random
@@ -31,7 +32,7 @@ from vllm.v1.request import RequestStatus
 from agentinfer.agentcache.mori.block_pool import MoriBlockPool
 from agentinfer.agentcache.mori.bridge import MoriSyncSchedulerBridge
 from agentinfer.agentcache.mori.connector import HybridWorkerMetadata, MoriCPUOffloadConnector, validate_dma_layout
-from agentinfer.agentcache.mori.hiradix import HybridPrefix
+from agentinfer.agentcache.mori.hiradix import HybridCheckpoint, HybridPrefix, HybridTip, _HybridEvictionSearch
 from agentinfer.agentcache.mori.kv_cache_manager import MoriKVCacheManager
 from agentinfer.agentcache.mori.program_cache import HiRadixProgramCache
 from agentinfer.agentcache.mori.programs import request_program
@@ -2575,3 +2576,411 @@ def test_astra_gate_4_late_success_does_not_publish_retired_checkpoint():
     assert not hybrid.pending_writeback and hybrid.checkpoints == {new}
     assert all(b.ref_cnt == 0 and b.block_hash is None for b in old_job.destination)
     assert all(pair[1] is None for pair in new.sparse_deps.values())
+
+
+def gate_6_seed(hybrid, request, tier, entries, *, checkpoint=None, free=True):
+    pool = hybrid.indexes[tier].pool
+    entries = list(entries)
+    blocks = pool.get_new_blocks(len(entries))
+    bound = dict(zip(entries, blocks, strict=True))
+    for (group, pos), block in bound.items():
+        key, tokens = hybrid.block_key(request.block_hashes, group, pos)
+        pool._insert_block_hash(key, block, tokens)
+    if checkpoint is None:
+        end = len(request.block_hashes) * hybrid.hash_size
+        hybrid.publish_swa(request.block_hashes, end, ((g, p, b) for (g, p), b in bound.items()), tier=tier)
+    else:
+        tables = [[None] * checkpoint for _ in hybrid.managers]
+        for (group, pos), block in bound.items():
+            tables[group][pos] = block
+        hybrid.publish(request, checkpoint * hybrid.tree.page_size, tables, tier=tier)
+    if free:
+        pool.free_blocks(blocks)
+    return bound
+
+
+def gate_6_tip(hybrid, request, units=None):
+    units = len(request.block_hashes) if units is None else units
+    edge = next(edge for edge in hybrid.insert(request.block_hashes, len(request.block_hashes)) if edge.end >= units)
+    hybrid._add_tip(HybridTip(edge, units, request.request_id, waiting=True))
+
+
+def test_astra_gate_6_closure_sweeps_host_suffix_once_and_memoizes_pin(monkeypatch):
+    manager, _ = hybrid_engine("gemma", capacity=205, host_pages=6000)
+    hybrid = manager.hiradix.hybrid
+    hot, host = (index.pool for index in hybrid.indexes)
+    source = hybrid_request("host-left", 3001 * 16 + 1)
+    sibling = hybrid_request("host-right", 3001 * 16 + 1, offset=4000)
+    sibling.block_hashes[0] = source.block_hashes[0]
+    seed = gate_6_seed(hybrid, source, 0, [(0, 0)])[0, 0]
+    left = gate_6_seed(hybrid, source, 1, ((0, pos) for pos in range(1, 3001)))
+    right = gate_6_seed(hybrid, sibling, 1, ((0, pos) for pos in range(1, 3001)))
+    branch = hybrid_request("other-leaf", 204 * 16 + 1, offset=9000)
+    gate_6_seed(hybrid, branch, 0, ((0, pos) for pos in range(204)))
+    assert not hybrid.indexes[0].unused
+
+    search = _HybridEvictionSearch(hybrid, 0, frozenset(), frozenset(), None)
+    collect()
+    started = perf_counter_ns()
+    lost, dropped = search.closure(seed)
+    closure_ms = (perf_counter_ns() - started) / 1e6
+    assert len(lost) == 6001 and not dropped
+    assert {bid for side, _, bid in lost if side == 1} == {b.block_id for b in (*left.values(), *right.values())}
+    first_host = right[0, 1]
+    host.touch([first_host])
+    search = _HybridEvictionSearch(hybrid, 0, frozenset(), frozenset(), None)
+    started = perf_counter_ns()
+    assert search.closure(seed) is None
+    pinned_ms = (perf_counter_ns() - started) / 1e6
+    assert search._blocked_blocks == {seed.block_id}
+    with monkeypatch.context() as patch:
+        patch.setattr(search, "copies", lambda *_: pytest.fail("memoized closure visited a binding"))
+        assert search.closure(seed) is None
+
+    calls = []
+    closure = _HybridEvictionSearch.closure
+
+    def observe(active, block):
+        if block is seed:
+            started = perf_counter_ns()
+            result = closure(active, block)
+            calls.append((active, (perf_counter_ns() - started) / 1e6))
+            return result
+        return closure(active, block)
+
+    monkeypatch.setattr(_HybridEvictionSearch, "closure", observe)
+    plan = hybrid.plan_eviction(0, 200)
+    assert plan is not None and len(plan.allocation) == 200 and seed.block_id not in plan.allocation
+    assert len(calls) == 1 and calls[0][0]._blocked_blocks == {seed.block_id}
+    assert first_host.ref_cnt == 1 and seed.ref_cnt == 0 and hot is plan.pool
+    print(
+        f"Gate 6 closure: 6,000 Host blocks {closure_ms:.3f} ms, pinned {pinned_ms:.3f} ms, quote pin {calls[0][1]:.3f} ms"
+    )
+    assert closure_ms < 50
+    assert max(pinned_ms, calls[0][1]) < 2
+
+
+@pytest.mark.parametrize("kind", ["gemma", "qwen"])
+def test_astra_gate_6_interior_checkpoint_or_tombstone(kind):
+    manager, connector = hybrid_engine(kind, capacity=30, host_pages=1, window=3)
+    policy = configure_owner(manager, connector).tree_cache.v8.v9
+    hybrid, pool = manager.hiradix.hybrid, manager.block_pool
+    size = hybrid.tree.page_size
+    source = hybrid_request("lagged", 5 * size + 1)
+    if hybrid.mamba:
+        early = gate_6_seed(hybrid, source, 0, [(0, 0), (0, 1), (1, 1), (2, 1), (3, 1)], checkpoint=2)
+        late = gate_6_seed(
+            hybrid, source, 0, [(0, 2), (0, 3), (0, 4), (1, 4), (2, 4), (3, 4)], checkpoint=5, free=False
+        )
+        pool.touch([early[0, 0], early[0, 1]])
+        eligible = {b.block_id for (group, _), b in early.items() if group}
+        full = [b for (group, _), b in (early | late).items() if not group]
+        assert len(hybrid.checkpoints) == 2
+    else:
+        bound = gate_6_seed(hybrid, source, 0, ((g, p) for p in range(5) for g in range(6)), free=False)
+        interior = bound[1, 2]
+        pool.free_blocks([interior])
+        eligible = {interior.block_id}
+        full = [b for (group, _), b in bound.items() if not group]
+        gate_6_tip(hybrid, source, units=3)
+    index = hybrid.indexes[0]
+    pool.get_new_blocks(len(index.unused))
+    assert index.ready == eligible and not index.frontier
+    search = _HybridEvictionSearch(hybrid, 0, frozenset(), frozenset(), policy)
+    assert not list(search.expired_swa())
+    plan = hybrid.plan_eviction(0, 1, protected=frozenset(), policy=policy)
+    assert plan is not None and plan.allocation[0] in eligible
+    assert plan.bundles[0].local == eligible and not plan.bundles[0].remote
+    pinned = [block for block in pool.blocks if not block.is_null and block.block_hash is not None and block.ref_cnt]
+    before = [(block.block_hash, block.ref_cnt) for block in pinned]
+    hybrid.prepare(plan)
+    assert pool.get_new_blocks(1)[0].block_id == plan.allocation[0]
+    assert all(block in pinned for block in full)
+    assert [(block.block_hash, block.ref_cnt) for block in pinned] == before
+
+
+@pytest.mark.parametrize("backed", [True, False], ids=["backed", "unbacked"])
+def test_astra_gate_6_gemma_49k_eviction_budget(backed):
+    manager, connector = hybrid_engine("gemma", capacity=49_000, host_pages=8000, window=3)
+    hybrid, pool = manager.hiradix.hybrid, manager.block_pool
+    policy = configure_owner(manager, connector).tree_cache.v8.v9
+    pages = 921
+    for i in range(8):
+        request = hybrid_request(f"bulk-{i}", pages * 16 + 1, offset=1 + 1000 * i)
+        gate_6_seed(hybrid, request, 0, ((0, pos) for pos in range(pages)))
+        host_entries = [(group, pos) for pos in range(pages - 4, pages) for group in hybrid.windows]
+        if backed:
+            host_entries.extend((0, pos) for pos in range(pages))
+            host_entries.sort(key=lambda item: item[1])
+        gate_6_seed(hybrid, request, 1, host_entries)
+        gate_6_tip(hybrid, request)
+    index = hybrid.indexes[0]
+    pool.get_new_blocks(len(index.unused))
+    assert not index.unused and len(index.ready) == 7368
+
+    def timed(count, **kwargs):
+        started = perf_counter_ns()
+        result = hybrid.plan_eviction(0, count, policy=policy, **kwargs)
+        return result, (perf_counter_ns() - started) / 1e6
+
+    collect()
+    plan, bulk_ms = timed(3500)
+    assert plan is not None and len(plan.allocation) == len(plan.bundles) == 3500 and plan.price > 0
+    decode = [timed(1) for _ in range(61)]
+    assert all(quote is not None and len(quote.bundles) == 1 for quote, _ in decode)
+    decode_ms = median(elapsed for _, elapsed in decode)
+    credit = decode[0][0].price
+    assert credit > 0
+    rejected, reject_ms = timed(3500, max_price=credit)
+    assert rejected is None
+    manager.hybrid_admission_quote = policy, credit
+    assert not manager._prepare_hybrid(3500) and index.prepared is None
+    print(
+        f"Gate 6 Gemma 49K {'backed' if backed else 'unbacked'}: "
+        f"bulk {bulk_ms:.3f} ms, decode median {decode_ms:.3f} ms, rejected quote {reject_ms:.3f} ms"
+    )
+    assert bulk_ms < (50 if backed else 200)
+    assert decode_ms < 1
+    assert reject_ms < 5
+
+
+class BruteHybridEvictionSearch(_HybridEvictionSearch):
+    """Rescan candidates and recompute closures and prices after each victim."""
+
+    def closure(self, block):
+        tree, tier = self.tree, self.tier
+        bid = block.block_id
+        pending = [ref for ref in tree.slots[tier].get(bid, ()) if (tier, ref, bid) not in self.removed_copies]
+        lost = {(tier, binding, bid) for binding in pending}
+        visited, dropped = set(), set()
+
+        def lose(binding):
+            for side in (tier, 1 - tier):
+                for replica in self.copies(side, binding):
+                    key = side, binding, replica.block_id
+                    if key not in lost:
+                        lost.add(key)
+                        pending.append(binding)
+
+        def drop(cp):
+            dropped.add(cp)
+            for group, pos in cp.sparse_deps:
+                lose((cp, group, pos))
+
+        while pending:
+            binding = pending.pop()
+            if binding in visited or any(not self.bind_loss(side, binding, lost) for side in (0, 1)):
+                continue
+            visited.add(binding)
+            owner, group, pos = binding
+            if isinstance(owner, HybridCheckpoint):
+                if not owner.storing and owner not in self.dropped and owner not in dropped:
+                    drop(owner)
+                    for ref in tree._exclusive_trunk(owner, self.dropped | dropped):
+                        lose(ref)
+            elif group == tree.full_group and binding not in tree.pending_writeback:
+                stack = [owner]
+                while stack:
+                    edge = stack.pop()
+                    stack.extend(edge.children.values())
+                    for cp in edge.sparse_checkpoints.values():
+                        if cp.units > pos * tree.stride and cp not in self.dropped:
+                            drop(cp)
+                    for group in (tree.full_group, *tree.windows):
+                        mask = edge.present[0].get(group, 0) | edge.present[1].get(group, 0)
+                        for at in range(pos, mask.bit_length()):
+                            if mask & (1 << at):
+                                lose((edge, group, at))
+        for side, _, bid in lost | {(tier, None, block.block_id)}:
+            pool = tree.indexes[side].pool
+            if pool.blocks[bid].ref_cnt or bid in (self.protected if side == tier else pool.hybrid_protected):
+                return None
+        return lost, dropped
+
+    def price_change(self, changes):
+        tree, policy = self.tree, self.policy
+        full, swa, sparse, owners, backed = changes
+        transfer = policy.physical.transfer(1, tree.tree.page_size, "h2d")
+        prefill = policy.physical.prefill
+        price = max((tree._hit_probability(tip, policy, policy.h_hbm) for tip in backed), default=0.0)
+        full_after = self.full_holes | {key: self.full_holes.get(key, 0) | mask for key, mask in full.items()}
+        if tree.mamba:
+            after = self.sparse_holes | {key: self.sparse_holes.get(key, 0) | mask for key, mask in sparse.items()}
+            before = self.full_holes, self.sparse_holes
+            losses = (
+                (tip, tree._mamba_cliff(tip.edge, tip.units, full_after, after, prefill, before=before))
+                for tip in owners
+            )
+        else:
+            after = self.swa_holes | {key: self.swa_holes.get(key, 0) | mask for key, mask in swa.items()}
+            before = self.full_holes, self.swa_holes
+            losses = (
+                (tip, tree._swa_cliff(tip.edge, tip.units, after, prefill, full=full_after, before=before))
+                for tip in owners
+            )
+        cliff = max(
+            (
+                tree._hit_probability(tip, policy, policy.h_as) * max(0.0, loss - (transfer if self.tier else 0.0))
+                for tip, loss in losses
+            ),
+            default=0.0,
+        )
+        return price * (1.0 if self.tier else transfer) + cliff
+
+    def choose(self):
+        tree, tier = self.tree, self.tier
+        if tree.mamba:
+            for edge in self.frontier:
+                for block in self._unowned_tail(edge):
+                    if (row := self.rank(block, 0)) is not None:
+                        return row
+        for (edge, group), ready in self.index.ready_masks.items():
+            if group not in tree.windows:
+                continue
+            band = tree.bands[group]
+            for pos in range(ready.bit_length()):
+                if not ready & (1 << pos):
+                    continue
+                ends = [tip.units // tree.stride for tip in edge.owners] or [edge.end // tree.stride]
+                if any(end - band <= pos < end for end in ends):
+                    continue
+                binding = edge, group, pos
+                first = next((b for b in self.copies(tier, binding) if self.available(b)), None)
+                if first is not None and tree.slots[tier][first.block_id] == {binding}:
+                    if (row := self.rank(first, 0)) is not None:
+                        return row
+                    break
+        self._redundant = iter(self.index.redundant)
+        for block in self.redundant():
+            if (row := self.rank(block, 0)) is not None:
+                return row
+        rows = []
+        for edge in self.frontier:
+            tails = []
+            for binding in self.trailing(edge):
+                if binding[1] == tree.full_group and any(row[0][0] == 1 for row in tails):
+                    break
+                tails.extend(
+                    row
+                    for block in self.copies(tier, binding)
+                    if self.available(block) and (row := self.rank(block)) is not None
+                )
+            rows.extend(tails)
+        if rows:
+            return min(rows, key=lambda row: row[0])
+        for bid in sorted(self.index.ready):
+            block = self.index.pool.blocks[bid]
+            if self.available(block) and any(
+                isinstance(owner, HybridCheckpoint) or group in tree.windows
+                for owner, group, pos in tree.slots[tier][bid]
+                if (tier, (owner, group, pos), bid) not in self.removed_copies
+            ):
+                if (row := self.rank(block)) is not None:
+                    rows.append(row)
+        if rows:
+            return min(rows, key=lambda row: row[0])
+        for bid in self.index.watched:
+            block = self.index.pool.blocks[bid]
+            if self.available(block, watched=True) and (row := self.rank(block, 3)) is not None:
+                return row
+        return None
+
+
+def test_astra_gate_6_mamba_fork_last_checkpoint_reclaims_shared_trunk():
+    manager, connector = hybrid_engine("qwen", capacity=24, host_pages=1)
+    hybrid, pool = manager.hiradix.hybrid, manager.block_pool
+    policy = configure_owner(manager, connector).tree_cache.v8.v9
+    size = hybrid.tree.page_size
+    left = hybrid_request("left", 5 * size + 1)
+    right = hybrid_request("right", 5 * size + 1, offset=1000)
+    right.block_hashes[: 2 * hybrid.stride] = left.block_hashes[: 2 * hybrid.stride]
+    sparse = [(group, 4) for group in hybrid.sparse_groups]
+    first = gate_6_seed(hybrid, left, 0, [(0, pos) for pos in range(5)] + sparse, checkpoint=5)
+    gate_6_seed(hybrid, right, 0, [(0, pos) for pos in range(2, 5)] + sparse, checkpoint=5)
+    for request in (left, right):
+        gate_6_tip(hybrid, request)
+    pool.get_new_blocks(len(hybrid.indexes[0].unused))
+    oracle = BruteHybridEvictionSearch(hybrid, 0, frozenset(), frozenset(), policy)
+    assert oracle.run(7)
+    plan = hybrid.plan_eviction(0, 7, policy=policy)
+    assert plan is not None and plan.bundles == tuple(oracle.bundles)
+    assert len(plan.bundles) == 2
+    assert {first[0, pos].block_id for pos in range(2)} <= plan.bundles[-1].local
+
+
+@pytest.mark.parametrize("kind", ["gemma", "qwen"])
+def test_astra_gate_6_randomized_eviction_oracle(kind):
+    for seed in range(18):
+        rng = Random(seed)
+        manager, connector = hybrid_engine(kind, capacity=216, host_pages=216, window=(2, 3, 2, 5, 3))
+        hybrid = manager.hiradix.hybrid
+        policy = configure_owner(manager, connector).tree_cache.v8.v9
+        size, stride = hybrid.tree.page_size, hybrid.stride
+        requests = [hybrid_request(f"fork-{i}", 9 * size + 1, offset=1 + 1000 * i) for i in range(4)]
+        for i, request in enumerate(requests):
+            shared = (3 if i < 3 else 6) * stride
+            if i:
+                request.block_hashes[:shared] = requests[0].block_hashes[:shared]
+            hybrid.insert(request.block_hashes, 9 * stride)
+        for i, request in enumerate(requests):
+            start = 0 if not i else (3 if i < 3 else 6)
+            for tier in (0, 1):
+                if hybrid.mamba:
+                    stops = (3, 6, 9) if not i else (6, 9) if start == 3 else (9,)
+                    for first, stop in zip((start, *stops[:-1]), stops, strict=True):
+                        if tier == 0 or rng.random() < 0.75:
+                            entries = [(0, pos) for pos in range(first, stop) if tier == 0 or rng.random() < 0.8]
+                            entries.extend((g, stop - 1) for g in hybrid.sparse_groups)
+                            gate_6_seed(hybrid, request, tier, entries, checkpoint=stop)
+                else:
+                    entries = [
+                        (g, pos)
+                        for pos in range(start, 9)
+                        for g in range(len(hybrid.managers))
+                        if tier == 0 or rng.random() < 0.75
+                    ]
+                    gate_6_seed(hybrid, request, tier, entries)
+            if i != 1:
+                gate_6_tip(hybrid, request, units=rng.choice([6, 8, 9]) * stride)
+        for index in hybrid.indexes:
+            tier, pool = index.tier, index.pool
+            for bid in rng.sample(sorted(index.ready), 4):
+                (binding,) = hybrid.slots[tier][bid]
+                owner, group, pos = binding
+                source = pool.blocks[bid]
+                (duplicate,) = pool.get_new_blocks(1)
+                pool._insert_block_hash(source.block_hash, duplicate, source.block_hash_num_tokens)
+                if isinstance(owner, HybridCheckpoint):
+                    hybrid._sparse(owner, (group, pos), duplicate, tier)
+                else:
+                    hybrid._bind(owner, group, pos, duplicate, tier)
+                pool.free_blocks([duplicate])
+            pool.get_new_blocks(len(index.unused))
+        for trial in range(8):
+            tier = trial % 2
+            index, remote = hybrid.indexes[tier], hybrid.indexes[1 - tier]
+            local_ids, remote_ids = sorted(index.ready), sorted(remote.ready)
+            pinned = [remote.pool.blocks[bid] for bid in rng.sample(remote_ids, trial % 3)]
+            remote.pool.touch(pinned)
+            remote.pool.hybrid_protected = frozenset(rng.sample(sorted(remote.ready), trial % 4))
+            protected = frozenset(rng.sample(local_ids, trial % 3))
+            repins = frozenset(rng.sample(local_ids, (trial + 1) % 3))
+            count = rng.randrange(1, len(local_ids) + 1)
+            credit = (None, None, None, 0.0, 1e-8, None, None, 1.0)[trial]
+            reference = BruteHybridEvictionSearch(hybrid, tier, protected, repins, policy)
+            expected = reference.run(count, credit)
+            context = kind, seed, trial, count, credit
+            optimized = _HybridEvictionSearch(hybrid, tier, protected, repins, policy)
+            assert optimized.run(count, credit) == expected, context
+            assert (optimized.selected, optimized.bundles) == (reference.selected, reference.bundles), context
+            assert optimized.price == pytest.approx(reference.price, abs=1e-12, rel=0), context
+            actual = hybrid.plan_eviction(
+                tier, count, protected=protected, repins=repins, policy=policy, max_price=credit
+            )
+            assert (actual is not None) == expected, context
+            if actual is not None:
+                assert (actual.allocation, actual.bundles) == (tuple(reference.selected), tuple(reference.bundles)), (
+                    context
+                )
+                assert actual.price == pytest.approx(reference.price, abs=1e-12, rel=0), context
+            remote.pool.free_blocks(pinned)

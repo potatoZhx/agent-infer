@@ -1438,7 +1438,7 @@ class HybridRadix:
                 step <<= 1
         return ends >> tail, (joined >> width) & ((1 << tail) - 1)
 
-    def _swa_ends(self, edge, width, carries, *, mixed, removed=None):
+    def _swa_ends(self, edge, width, carries, *, mixed, removed=None, delta=None):
         clip = (1 << width) - 1
         ends = clip
         masks = edge.swa_mixed_mask if mixed else edge.swa_device_mask
@@ -1448,6 +1448,8 @@ class HybridRadix:
                 mask = masks.get(group, 0)
                 if removed is not None:
                     mask &= ~removed.get((edge, group), 0)
+                if delta:
+                    mask &= ~delta.get((edge, group), 0)
                 present &= mask
             valid, carries[w] = self._window_ends(present, carries[w], width, w)
             ends &= valid
@@ -1681,6 +1683,7 @@ class HybridRadix:
         protected: frozenset[int] = frozenset(),
         policy: NativeV9 | None = None,
         repins: frozenset[int] = frozenset(),
+        max_price: float | None = None,
     ) -> HybridEvictionPlan | None:
         if tier not in (0, 1):
             raise ValueError("Hybrid eviction tier must be 0 or 1")
@@ -1707,7 +1710,7 @@ class HybridRadix:
         if policy is None and self.tree.v8 is not None:
             policy = self.tree.v8.v9
         search = _HybridEvictionSearch(self, tier, protected, repins, policy)
-        if not search.run(count):
+        if not search.run(count, max_price):
             return None
         return HybridEvictionPlan(
             tier,
@@ -1728,51 +1731,62 @@ class HybridRadix:
         plan = self.plan_eviction(tier, count, protected=hot, policy=policy, repins=repins)
         return plan.price if plan is not None else float("inf")
 
-    def _mamba_cliff(self, edge, units, removed_full, removed_checkpoints, prefill, *, before=None):
+    def _mamba_executable(self, edge, units, full, sparse, full_delta=None, sparse_delta=None):
         # Replay the mixed-prefix reachability masks on the tip's path. A split
         # boundary has no replayable state unless it carries a live checkpoint.
-        path = []
-        while edge is not self.root:
-            path.append(edge)
-            edge = edge.parent
+        last = 0
+        for node in reversed(tuple(self._ancestors(edge))):
+            stop = min(node.end, units)
+            full_mask, sparse_mask = full.get(node, 0), sparse.get(node, 0)
+            if full_delta:
+                full_mask |= full_delta.get(node, 0)
+            if sparse_delta:
+                sparse_mask |= sparse_delta.get(node, 0)
+            reached = self._reachable(node, stop, node.full_mixed_mask & ~full_mask)
+            live = node.mixed_mask & ~sparse_mask & ((1 << max(0, reached - node.start)) - 1)
+            if live:
+                last = node.start + live.bit_length()
+            if reached < stop:
+                break
+        return last
 
-        def executable(full_holes, dropped):
-            last = 0
-            for node in reversed(path):
-                stop = min(node.end, units)
-                reached = self._reachable(node, stop, node.full_mixed_mask & ~full_holes.get(node, 0))
-                live = node.mixed_mask & ~dropped.get(node, 0) & ((1 << max(0, reached - node.start)) - 1)
-                if live:
-                    last = node.start + live.bit_length()
-                if reached < stop:
-                    break
-            return last
-
-        intact = executable(*(before or ({}, {})))
-        cut = executable(removed_full, removed_checkpoints)
+    def _mamba_cliff(self, edge, units, removed_full, removed_checkpoints, prefill, *, before=None, intact=None):
+        full, sparse = before or ({}, {})
+        if intact is None:
+            intact = self._mamba_executable(edge, units, full, sparse)
+            full, sparse = {}, {}
+        cut = self._mamba_executable(edge, units, full, sparse, removed_full, removed_checkpoints)
         return max(0.0, prefill(intact * self.hash_size) - prefill(cut * self.hash_size))
 
-    def _swa_cliff(self, edge, units, removed, prefill, *, full=None, before=None):
-        path = list(reversed(tuple(self._ancestors(edge))))
+    def _swa_executable(self, edge, units, full, swa, full_delta=None, swa_delta=None):
+        carry = {w: (1 << (w - 1)) - 1 for w in self.window_groups}
+        result = 0
+        for node in reversed(tuple(self._ancestors(edge))):
+            stop = min(node.end, units)
+            mask = full.get(node, 0)
+            if full_delta:
+                mask |= full_delta.get(node, 0)
+            reached = self._reachable(node, stop, node.full_mixed_mask & ~mask)
+            base = node.start // self.stride
+            ends = self._swa_ends(node, reached // self.stride - base, carry, mixed=True, removed=swa, delta=swa_delta)
+            result |= ends << base
+            if reached < stop:
+                break
+        return result
 
-        def executable(full_holes, swa_holes):
-            carry = {w: (1 << (w - 1)) - 1 for w in self.window_groups}
-            result = 0
-            for node in path:
-                stop = min(node.end, units)
-                reached = self._reachable(node, stop, node.full_mixed_mask & ~full_holes.get(node, 0))
-                base = node.start // self.stride
-                result |= (
-                    self._swa_ends(node, reached // self.stride - base, carry, mixed=True, removed=swa_holes) << base
-                )
-                if reached < stop:
-                    break
-            return result
-
-        intact = executable(*(before or ({}, {})))
-        cut = executable(full or {}, removed)
+    def _swa_cliff(self, edge, units, removed, prefill, *, full=None, before=None, intact=None):
+        base_full, base_swa = before or ({}, {})
+        if intact is None:
+            intact = self._swa_executable(edge, units, base_full, base_swa)
+            base_full, base_swa = {}, {}
+        if not intact:
+            return 0.0
         first = max(0, units // self.stride - max(self.windows.values()) // 2 - 1)
-        lost = (intact & ~cut & (-1 << first)).bit_length()
+        intact &= -1 << first
+        if not intact:
+            return 0.0
+        cut = self._swa_executable(edge, units, base_full, base_swa, full, removed)
+        lost = (intact & ~cut).bit_length()
         previous = (cut & ((1 << lost) - 1)).bit_length()
         return prefill(lost * self.tree.page_size) - prefill(previous * self.tree.page_size)
 
@@ -1873,10 +1887,12 @@ class HybridRadix:
             for i in range(node.start // self.stride, min(node.end, cp.units) // self.stride):
                 yield node, self.full_group, i
 
-    def _exclusive_trunk(self, cp, dropped):
+    def _exclusive_trunk(self, cp, dropped, observed=None):
         """Find Full slots after the preceding checkpoint, even across edge splits."""
         stop = cp.units
         for node in self._ancestors(cp.edge):
+            if observed is not None:
+                observed.add(node)
             children = sum(child.checkpoint_count for child in node.children.values())
             if children > sum(other.edge is not node and node in self._ancestors(other.edge) for other in dropped):
                 break
@@ -2129,16 +2145,41 @@ class _HybridEvictionSearch:
         self.index = tree.indexes[tier]
         self.protected = protected | repins
         self.policy = policy
+        self._transfer = None
         self.selected = []
         self.bundles = []
         self.removed = set()
+        self.removed_copies = set()
         self.dropped = set()
         self.frontier = dict(self.index.frontier)
         self.masks = {}
+        self.remote_masks = {}
         self.pruned = set()
         self.full_holes = {}
         self.swa_holes = {}
         self.sparse_holes = {}
+        self._tip_intact: dict[HybridTip, int] = {}
+        self._tip_recheck: set[HybridTip] = set()
+        self._blocked_blocks: set[int] = set()
+        self._redundant = iter(self.index.redundant)
+        self._unowned = None
+        self._unowned_updates = []
+        self._frontier_order = {}
+        self._unowned_ver = {}
+        self._expired = None
+        self._expiry_order = {}
+        self._expiry_masks = {}
+        self._shared_swa = {}
+        self._expiry_updates = []
+        self._heap = []
+        self._edge_ver: dict[CompressedHybridNode, int] = {}
+        self._versions = count()
+        self._unranked = {}
+        self._tip_frontier: dict[HybridTip, dict[CompressedHybridNode, int]] = defaultdict(dict)
+        self._trunk_frontier: dict[CompressedHybridNode, dict[CompressedHybridNode, int]] = defaultdict(dict)
+        self._observed_trunks: set[CompressedHybridNode] | None = None
+        self._heap_started = False
+        self._phase_zero = True
         self.price = 0.0
 
     def available(self, block, *, watched=False):
@@ -2147,39 +2188,81 @@ class _HybridEvictionSearch:
             (bid in self.index.ready or watched and bid in self.index.watched)
             and bid not in self.protected
             and bid not in self.removed
+            and bid not in self._blocked_blocks
         )
 
     def copies(self, tier, binding):
-        return tuple(
-            block
-            for block in self.tree.copies(tier, binding)
-            if (tier, binding, block.block_id) not in self.removed_copies
-        )
+        copies = self.tree.copies(tier, binding)
+        if len(copies) == 1:
+            return () if (tier, binding, copies[0].block_id) in self.removed_copies else copies
+        return tuple(block for block in copies if (tier, binding, block.block_id) not in self.removed_copies)
 
     def available_ids(self, ids, count):
         return tuple(islice((bid for bid in ids if bid not in self.protected and bid not in self.removed), count))
 
     def bind_loss(self, tier, binding, removed):
-        return all((tier, binding, block.block_id) in removed for block in self.copies(tier, binding))
+        copies = self.copies(tier, binding)
+        if len(copies) <= 1:
+            return not copies or (tier, binding, copies[0].block_id) in removed
+        return all((tier, binding, block.block_id) in removed for block in copies)
+
+    def _binding_owner(self, binding):
+        owner, _, pos = binding
+        if isinstance(owner, HybridCheckpoint):
+            return owner.edge, owner.units
+        return owner, (pos + 1) * self.tree.stride
+
+    def _binding_tips(self, binding, edge, end):
+        owner, group, pos = binding
+        if isinstance(owner, HybridCheckpoint):
+            return (tip for tip in edge.owners if tip.units == end)
+        tree = self.tree
+        if group in tree.bands:
+            return (
+                tip for tip in edge.owners if end <= tip.units and pos >= tip.units // tree.stride - tree.bands[group]
+            )
+        return (tip for tip in edge.owners if end <= tip.units)
 
     def closure(self, block):
         tree, tier = self.tree, self.tier
-        dependencies = list(tree.slots[tier].get(block.block_id, ()))
-        lost = {(tier, ref, block.block_id) for ref in dependencies}
+        bid = block.block_id
+        if bid in self._blocked_blocks:
+            return None
+
+        def permitted(side, bid):
+            pool = tree.indexes[side].pool
+            if pool.blocks[bid].ref_cnt or bid in (self.protected if side == tier else pool.hybrid_protected):
+                self._blocked_blocks.add(block.block_id)
+                return False
+            return True
+
+        if not permitted(tier, bid):
+            return None
+        dependencies = [ref for ref in tree.slots[tier].get(bid, ()) if (tier, ref, bid) not in self.removed_copies]
+        lost = {(tier, ref, bid) for ref in dependencies}
         dropped = set()
         visited = set()
+        swept_cut: dict[CompressedHybridNode, int] = {}
+        swept_children: set[CompressedHybridNode] = set()
 
         def add(binding):
             for side in (tier, 1 - tier):
                 for copy in self.copies(side, binding):
                     key = side, binding, copy.block_id
                     if key not in lost:
+                        if not permitted(side, copy.block_id):
+                            return False
                         lost.add(key)
                         dependencies.append(binding)
+            return True
 
         while dependencies:
             binding = dependencies.pop()
-            if binding in visited or not all(self.bind_loss(side, binding, lost) for side in (0, 1)):
+            if (
+                binding in visited
+                or not self.bind_loss(tier, binding, lost)
+                or not self.bind_loss(1 - tier, binding, lost)
+            ):
                 continue
             visited.add(binding)
             owner, group, pos = binding
@@ -2188,58 +2271,66 @@ class _HybridEvictionSearch:
                     continue
                 dropped.add(owner)
                 for g, i in owner.sparse_deps:
-                    add((owner, g, i))
-                for full in tree._exclusive_trunk(owner, self.dropped | dropped):
-                    add(full)
+                    if not add((owner, g, i)):
+                        return None
+                for full in tree._exclusive_trunk(owner, self.dropped | dropped, self._observed_trunks):
+                    if not add(full):
+                        return None
             elif group == tree.full_group and binding not in tree.pending_writeback:
-                stack = [owner]
+                stack = [(owner, pos)]
                 while stack:
-                    edge = stack.pop()
-                    stack.extend(edge.children.values())
-                    for cp in edge.sparse_checkpoints.values():
-                        if cp.units > pos * tree.stride and cp not in self.dropped:
+                    edge, cut = stack.pop()
+                    old_cut = swept_cut.get(edge)
+                    if old_cut is not None and old_cut <= cut:
+                        continue
+                    swept_cut[edge] = cut
+                    if edge not in swept_children:
+                        swept_children.add(edge)
+                        stack.extend((child, child.start // tree.stride) for child in edge.children.values())
+                    if checkpoints := edge.checkpoint_mask:
+                        start = edge.start
+                        checkpoints &= -1 << max(0, cut * tree.stride - start)
+                        if old_cut is not None:
+                            checkpoints &= (1 << max(0, old_cut * tree.stride - start)) - 1
+                        while checkpoints:
+                            bit = checkpoints & -checkpoints
+                            checkpoints ^= bit
+                            cp = edge.sparse_checkpoints[start + bit.bit_length()]
+                            if cp in self.dropped or cp in dropped:
+                                continue
                             dropped.add(cp)
                             for g, i in cp.sparse_deps:
-                                add((cp, g, i))
-                    for side in (0, 1):
-                        for g, mask in edge.present[side].items():
-                            if g == -1:
-                                continue
-                            mask &= -1 << pos
-                            while mask:
-                                bit = mask & -mask
-                                mask ^= bit
-                                add((edge, g, bit.bit_length() - 1))
-        for side, _, bid in lost:
-            index = tree.indexes[side]
-            if index.pool.blocks[bid].ref_cnt or (side == tier and bid in self.protected):
-                return None
-            if side != tier and bid in index.pool.hybrid_protected:
-                return None
+                                if not add((cp, g, i)):
+                                    return None
+                    local = self.masks.get(edge, edge.present[tier])
+                    remote = self.remote_masks.get(edge, edge.present[1 - tier])
+                    for g in local.keys() | remote.keys():
+                        if g == -1:
+                            continue
+                        mask = (local.get(g, 0) | remote.get(g, 0)) & (-1 << cut)
+                        if old_cut is not None:
+                            mask &= (1 << old_cut) - 1
+                        while mask:
+                            bit = mask & -mask
+                            mask ^= bit
+                            if not add((edge, g, bit.bit_length() - 1)):
+                                return None
         return lost, dropped
 
     def changes(self, lost):
         tree, tier = self.tree, self.tier
-        touched = {ref for side, ref, _ in lost if self.bind_loss(side, ref, lost)}
-        full, swa, sparse = self.full_holes.copy(), self.swa_holes.copy(), self.sparse_holes.copy()
+        touched = {ref for _, ref, _ in lost}
+        full, swa, sparse = {}, {}, {}
         owners, backed = set(), set()
         for binding in touched:
-            owner, group, pos = binding
-            if isinstance(owner, HybridCheckpoint):
-                edge, end = owner.edge, owner.units
-            else:
-                edge, end = owner, (pos + 1) * tree.stride
-            tips = {
-                tip
-                for tip in edge.owners
-                if end <= tip.units
-                and (not isinstance(owner, HybridCheckpoint) or tip.units == end)
-                and (group not in tree.bands or pos >= tip.units // tree.stride - tree.bands[group])
-            }
             if not self.bind_loss(tier, binding, lost):
                 continue
+            owner, group, pos = binding
+            edge, end = self._binding_owner(binding)
+            tips = self._binding_tips(binding, edge, end)
             if not self.bind_loss(1 - tier, binding, lost):
-                backed.update(tips)
+                if self.copies(tier, binding):
+                    backed.update(tips)
                 continue
             owners.update(tips)
             if isinstance(owner, HybridCheckpoint):
@@ -2256,65 +2347,90 @@ class _HybridEvictionSearch:
         if policy is None:
             return 0.0
         full, swa, sparse, owners, backed = changes
-        transfer = policy.physical.transfer(1, tree.tree.page_size, "h2d")
-        prefill = policy.physical.prefill
-        horizon = policy.h_hbm
-        price = max((tree._hit_probability(tip, policy, horizon) for tip in backed), default=0.0)
-        price *= 1.0 if self.tier else transfer
+        if self._transfer is None:
+            self._transfer = policy.physical.transfer(1, tree.tree.page_size, "h2d")
+        transfer = self._transfer
+        price = 0.0
+        for tip in backed:
+            price = max(price, tree._hit_probability(tip, policy, policy.h_hbm))
+        if not self.tier:
+            price *= transfer
         if owners:
+            prefill = policy.physical.prefill
             horizon = policy.h_as
             largest = 0.0
             for tip in owners:
                 hit = tree._hit_probability(tip, policy, horizon)
                 if not hit:
                     continue
+                intact = self._tip_intact.get(tip)
+                if tip in self._tip_recheck:
+                    self._tip_recheck.remove(tip)
+                    intact = None
                 if tree.mamba:
-                    loss = tree._mamba_cliff(
-                        tip.edge, tip.units, full, sparse, prefill, before=(self.full_holes, self.sparse_holes)
-                    )
+                    before = self.full_holes, self.sparse_holes
+                    if intact is None:
+                        intact = self._tip_intact[tip] = tree._mamba_executable(tip.edge, tip.units, *before)
+                    loss = tree._mamba_cliff(tip.edge, tip.units, full, sparse, prefill, before=before, intact=intact)
                 else:
-                    loss = tree._swa_cliff(
-                        tip.edge, tip.units, swa, prefill, full=full, before=(self.full_holes, self.swa_holes)
-                    )
+                    before = self.full_holes, self.swa_holes
+                    if intact is None:
+                        intact = self._tip_intact[tip] = tree._swa_executable(tip.edge, tip.units, *before)
+                    loss = tree._swa_cliff(tip.edge, tip.units, swa, prefill, full=full, before=before, intact=intact)
                 largest = max(largest, hit * max(0.0, loss - (transfer if self.tier else 0.0)))
             price += largest
         return price
 
     def rank(self, block, priority=None):
         tree, tier = self.tree, self.tier
-        refs = tree.slots[tier].get(block.block_id, ())
+        bid = block.block_id
+        if bid in self._blocked_blocks:
+            return None
+        refs = tree.slots[tier].get(bid, ())
+        if self.removed_copies and len(refs) > 1:
+            refs = tuple(ref for ref in refs if (tier, ref, bid) not in self.removed_copies)
         if priority is None:
             priority = 1 if all(self.copies(1 - tier, binding) for binding in refs) else 2
         result = self.closure(block)
         if result is None:
             return None
         lost, dropped = result
-        collateral = {
-            bid
-            for side, _, bid in lost
-            if side == tier
-            and bid in self.index.ready
-            and bid != block.block_id
-            and all(
-                (tier, ref, bid) in lost or (tier, ref, bid) in self.removed_copies for ref in tree.slots[tier][bid]
-            )
-        }
-        ids = (block.block_id, *sorted(collateral))
+        collateral = (
+            {
+                bid
+                for side, _, bid in lost
+                if side == tier
+                and bid in self.index.ready
+                and bid != block.block_id
+                and all(
+                    (tier, ref, bid) in lost or (tier, ref, bid) in self.removed_copies for ref in tree.slots[tier][bid]
+                )
+            }
+            if len(lost) > 1
+            else ()
+        )
+        ids = (bid, *sorted(collateral))
         changes = self.changes(lost)
         price = self.price_change(changes) if priority in (1, 2, 3) else 0.0
-        edge, depth = min(
-            (
-                (owner.edge, owner.units) if isinstance(owner, HybridCheckpoint) else (owner, (pos + 1) * tree.stride)
-                for owner, _, pos in refs
-            ),
-            key=lambda item: (item[0].accessed, -item[1]),
-            default=(tree.root, 0),
-        )
-        return (priority, price / len(ids), edge.accessed, -depth, block.block_id), price, ids, lost, dropped, changes
+        if len(refs) == 1:
+            edge, depth = self._binding_owner(next(iter(refs)))
+        else:
+            edge, depth = min(
+                map(self._binding_owner, refs), key=lambda item: (item[0].accessed, -item[1]), default=(tree.root, 0)
+            )
+        return (priority, price / len(ids), edge.accessed, -depth, bid), price, ids, lost, dropped, changes
+
+    def _rank_backed(self, block, binding):
+        # An intact peer copy prevents any dependent binding from entering the closure.
+        edge, depth = self._binding_owner(binding)
+        bid = block.block_id
+        changes = {}, {}, {}, set(), set(self._binding_tips(binding, edge, depth))
+        price = self.price_change(changes)
+        return (1, price, edge.accessed, -depth, bid), price, (bid,), {(self.tier, binding, bid)}, set(), changes
 
     def redundant(self):
         tree, tier = self.tree, self.tier
-        for bid in self.index.redundant:
+        for bid in self._redundant:
             block = self.index.pool.blocks[bid]
             if self.available(block) and all(
                 binding in tree.replicas[tier]
@@ -2328,36 +2444,68 @@ class _HybridEvictionSearch:
             ):
                 yield block
 
-    def expired_swa(self):
+    def _init_expired(self):
         tree = self.tree
-        if not tree.windows:
-            return
+        bands = {}
+        self._expired = deque()
         for (edge, group), mask in self.index.ready_masks.items():
             if group not in tree.windows:
                 continue
-            # Ownerless paths still retain a band at their published endpoint.
-            band = tree.bands[group]
-            for tip in edge.owners:
-                end = tip.units // tree.stride
-                if tip.edge is edge or edge in tree._ancestors(tip.edge):
-                    mask &= ~(((1 << min(band, end)) - 1) << max(0, end - band))
-            if not edge.owners:
-                mask &= (1 << max(0, edge.end // tree.stride - band)) - 1
-            mask &= self.masks.get(edge, edge.present[self.tier]).get(group, 0)
+            if edge not in bands:
+                # Ownerless paths still retain a band at their published endpoint.
+                ends = [tip.units // tree.stride for tip in edge.owners] or [edge.end // tree.stride]
+                protected = {}
+                for band in set(tree.bands.values()):
+                    owner_mask = 0
+                    for end in ends:
+                        owner_mask |= ((1 << min(band, end)) - 1) << max(0, end - band)
+                    protected[band] = owner_mask
+                bands[edge] = protected
+            mask &= ~bands[edge][tree.bands[group]]
+            if mask:
+                key = edge, group
+                order = self._expiry_order[key] = len(self._expiry_order)
+                self._expiry_masks[key] = mask
+                self._expired.append((order, key))
+
+    def expired_swa(self):
+        tree, tier = self.tree, self.tier
+        if not tree.windows:
+            return
+        if self._expired is None:
+            self._init_expired()
+        while self._expired or self._expiry_updates:
+            updated = self._expiry_updates and (not self._expired or self._expiry_updates[0][0] < self._expired[0][0])
+            _, key = self._expiry_updates[0] if updated else self._expired[0]
+            edge, group = key
+            mask = self._expiry_masks[key] & self.masks.get(edge, edge.present[tier]).get(group, 0)
             while mask:
                 bit = mask & -mask
-                mask ^= bit
                 binding = edge, group, bit.bit_length() - 1
-                block = next((b for b in self.copies(self.tier, binding) if self.available(b)), None)
-                if block is not None and all(ref == binding for ref in tree.slots[self.tier][block.block_id]):
-                    yield block
-                    break
+                block = next((b for b in self.copies(tier, binding) if self.available(b)), None)
+                if block is not None:
+                    if len(tree.slots[tier][block.block_id]) == 1:
+                        self._expiry_masks[key] = mask
+                        yield block
+                    else:
+                        self._shared_swa[key] = self._shared_swa.get(key, 0) | bit
+                mask ^= bit
+            self._expiry_masks[key] = 0
+            if updated:
+                heappop(self._expiry_updates)
+            else:
+                self._expired.popleft()
 
     def trailing(self, edge):
         tree, tier = self.tree, self.tier
         masks = self.masks.get(edge, edge.present[tier])
         if not masks:
             return
+        if len(masks) == 1:
+            group, mask = next(iter(masks.items()))
+            if group != -1:
+                yield edge, group, mask.bit_length() - 1
+                return
         depth = max(mask.bit_length() if g == -1 else mask.bit_length() * tree.stride for g, mask in masks.items())
         for group in (-1, *tree.windows, tree.full_group):
             mask = masks.get(group, 0)
@@ -2369,86 +2517,283 @@ class _HybridEvictionSearch:
             else:
                 yield edge, group, mask.bit_length() - 1
 
+    def _unowned_tail(self, edge):
+        tree, tier = self.tree, self.tier
+        for binding in self.trailing(edge):
+            if binding[1] != tree.full_group:
+                continue
+            for block in self.copies(tier, binding):
+                if self.available(block) and all(
+                    isinstance(node, CompressedHybridNode)
+                    and group == tree.full_group
+                    and ref not in tree.pending_writeback
+                    and not (node.checkpoint_mask >> max(0, (pos + 1) * tree.stride - node.start - 1))
+                    and not any(child.checkpoint_count for child in node.children.values())
+                    for ref in tree.slots[tier][block.block_id]
+                    for node, group, pos in (ref,)
+                ):
+                    yield block
+
     def unowned_full(self):
-        tree = self.tree
-        if not tree.mamba:
+        if not self.tree.mamba:
             return
-        for edge in self.frontier:
-            for binding in self.trailing(edge):
-                if binding[1] != tree.full_group:
+        if self._unowned is None:
+            self._unowned = deque()
+            for edge in self.frontier:
+                self._enqueue_unowned(edge, self._unowned.append)
+        # Exposed tails keep their frontier order, including ahead of untouched edges.
+        while self._unowned or self._unowned_updates:
+            if self._unowned_updates and (not self._unowned or self._unowned_updates[0][0] <= self._unowned[0][0]):
+                _, version, edge, tails = heappop(self._unowned_updates)
+            else:
+                _, version, edge, tails = self._unowned.popleft()
+            if self._unowned_ver.get(edge) == version:
+                yield from tails
+
+    def _enqueue_unowned(self, edge, push):
+        version = self._unowned_ver[edge] = next(self._versions)
+        order = self._frontier_order.setdefault(edge, version)
+        tails = self._unowned_tail(edge)
+        if (block := next(tails, None)) is not None:
+            push((order, version, edge, chain((block,), tails)))
+
+    def _classify_edge(self, edge, entries=None):
+        best = None
+        unbacked = []
+        for binding in self.trailing(edge):
+            if binding[1] == self.tree.full_group and best is not None:
+                break
+            for block in self.copies(self.tier, binding):
+                if not self.available(block):
                     continue
-                for block in self.copies(self.tier, binding):
-                    if self.available(block) and all(
-                        isinstance(node, CompressedHybridNode)
-                        and group == tree.full_group
-                        and ref not in tree.pending_writeback
-                        and not (node.checkpoint_mask >> max(0, (pos + 1) * tree.stride - node.start - 1))
-                        and not any(child.checkpoint_count for child in node.children.values())
-                        for ref in tree.slots[self.tier][block.block_id]
-                        for node, group, pos in (ref,)
-                    ):
-                        yield block
+                refs = self.tree.slots[self.tier][block.block_id]
+                backed = (
+                    self.copies(1 - self.tier, binding)
+                    if len(refs) == 1
+                    else all(
+                        self.copies(1 - self.tier, ref)
+                        for ref in refs
+                        if (self.tier, ref, block.block_id) not in self.removed_copies
+                    )
+                )
+                if not backed:
+                    unbacked.append(block)
+                    continue
+                row = (
+                    self._rank_backed(block, binding)
+                    if len(refs) == 1 and binding not in self.tree.replicas[self.tier]
+                    else self.rank(block, 1)
+                )
+                if row is not None and (best is None or row[0] < best[0]):
+                    best = row
+        version = self._edge_ver[edge] = next(self._versions)
+        self._unranked.pop(edge, None)
+        if best is not None:
+            entry = best[0], version, edge, best
+            if entries is None:
+                heappush(self._heap, entry)
+            else:
+                entries.append(entry)
+        elif unbacked:
+            self._unranked[edge] = unbacked
+
+    def _rank_unbacked(self):
+        for edge, blocks in self._unranked.items():
+            best = None
+            version = self._edge_ver[edge]
+            trunks = self._observed_trunks = set() if self.tree.mamba else None
+            for block in blocks:
+                row = self.rank(block, 2)
+                if row is None:
+                    continue
+                for tip in row[-1][3]:
+                    self._tip_frontier[tip][edge] = version
+                if best is None or row[0] < best[0]:
+                    best = row
+            if best is not None:
+                if trunks:
+                    for node in trunks:
+                        self._trunk_frontier[node][edge] = version
+                heappush(self._heap, (best[0], version, edge, best))
+        self._observed_trunks = None
+        self._unranked.clear()
+
+    def _frontier_victim(self):
+        if not self._heap_started:
+            for edge in self.frontier:
+                self._classify_edge(edge, self._heap)
+            heapify(self._heap)
+            self._heap_started = True
+        while True:
+            while self._heap:
+                key, version, edge, _ = self._heap[0]
+                if self._edge_ver.get(edge) != version or key[-1] in self._blocked_blocks:
+                    heappop(self._heap)
+                elif key[0] == 1 or not self._unranked:
+                    return heappop(self._heap)[-1]
+                else:
+                    break
+            if not self._unranked:
+                return None
+            self._rank_unbacked()
+
+    def _interior_victim(self):
+        tree, tier = self.tree, self.tier
+        best = None
+        for (edge, group), mask in self.index.ready_masks.items():
+            if group != -1 and group not in tree.windows:
+                continue
+            mask &= self.masks.get(edge, edge.present[tier]).get(group, 0)
+            while mask:
+                bit = mask & -mask
+                mask ^= bit
+                if group == -1:
+                    cp = edge.sparse_checkpoints[bit.bit_length()]
+                    bindings = ((cp, g, i) for g, i in cp.sparse_deps)
+                else:
+                    bindings = ((edge, group, bit.bit_length() - 1),)
+                for binding in bindings:
+                    for block in self.copies(tier, binding):
+                        if self.available(block):
+                            row = self.rank(block)
+                            if row is not None and (best is None or row[0] < best[0]):
+                                best = row
+        return best
 
     def choose(self):
-        for candidates in (self.unowned_full(), self.expired_swa(), self.redundant()):
-            for block in candidates:
-                if (row := self.rank(block, 0)) is not None:
-                    return row
-        best = None
-        for edge in self.frontier:
-            edge_best = None
-            for binding in self.trailing(edge):
-                sparse = binding[1] != self.tree.full_group
-                if not sparse and edge_best is not None and edge_best[0][0] == 1:
-                    break
-                for block in self.copies(self.tier, binding):
-                    if not self.available(block):
-                        continue
-                    row = self.rank(block)
-                    if row is not None and (edge_best is None or row[0] < edge_best[0]):
-                        edge_best = row
-            if edge_best is not None and (best is None or edge_best[0] < best[0]):
-                best = edge_best
-        if best is None:
-            for bid in self.index.watched:
-                block = self.index.pool.blocks[bid]
-                if self.available(block, watched=True) and (row := self.rank(block, 3)) is not None:
-                    return row
-        return best
+        if self._phase_zero:
+            for candidates in (self.unowned_full(), self.expired_swa(), self.redundant()):
+                for block in candidates:
+                    if (row := self.rank(block, 0)) is not None:
+                        return row
+            self._phase_zero = False
+        if (best := self._frontier_victim()) is not None or (best := self._interior_victim()) is not None:
+            return best
+        for bid in self.index.watched:
+            block = self.index.pool.blocks[bid]
+            if self.available(block, watched=True) and (row := self.rank(block, 3)) is not None:
+                return row
+        return None
 
     def remove_from_frontier(self, lost):
         tree, tier = self.tree, self.tier
-        for binding in {binding for side, binding, _ in lost if side == tier}:
-            if self.copies(tier, binding):
+        entered = {}
+        if len(lost) == 1:
+            side, binding, _ = next(iter(lost))
+            bindings = ((side, binding),)
+        else:
+            by_tier = set(), set()
+            for side, binding, _ in lost:
+                by_tier[side].add(binding)
+            bindings = ((side, binding) for side in (tier, 1 - tier) for binding in by_tier[side])
+        for side, binding in bindings:
+            if binding in tree.replicas[side] and self.copies(side, binding):
                 continue
             owner, group, pos = binding
             if isinstance(owner, HybridCheckpoint):
-                if any(self.copies(tier, (owner, g, i)) for g, i in owner.sparse_deps):
+                if any(self.copies(side, (owner, g, i)) for g, i in owner.sparse_deps):
                     continue
                 edge, group, pos = owner.edge, -1, owner.units - 1
             else:
                 edge = owner
-            masks = self.masks.setdefault(edge, edge.present[tier].copy())
+            shadow = self.masks if side == tier else self.remote_masks
+            if (masks := shadow.get(edge)) is None:
+                masks = shadow[edge] = edge.present[side].copy()
             mask = masks.get(group, 0) & ~(1 << pos)
             if mask:
                 masks[group] = mask
             else:
                 masks.pop(group, None)
-            while edge is not tree.root and not (edge.tier_children[tier] - self.pruned):
+            if side != tier:
+                continue
+            while edge is not tree.root:
+                children = edge.tier_children[tier]
+                if children and any(child not in self.pruned for child in children):
+                    break
                 if self.masks.get(edge, edge.present[tier]):
-                    self.frontier[edge] = None
+                    if edge not in self.frontier:
+                        self.frontier[edge] = None
+                        entered[edge] = None
                     break
                 self.frontier.pop(edge, None)
                 self.pruned.add(edge)
                 edge = edge.parent
+        return entered
 
-    def run(self, count):
-        self.removed_copies = set()
+    def _refresh_candidates(self, lost, dropped, entered, owners):
+        tree, tier = self.tree, self.tier
+        if not (self._heap_started or self._unowned is not None or self._shared_swa):
+            return
+        touched = {
+            owner.edge if isinstance(owner, HybridCheckpoint) else owner
+            for side, _, bid in lost
+            for owner, _, _ in tree.slots[side][bid]
+        }
+        if self._shared_swa:
+            for side, (edge, group, pos), _ in lost:
+                key = edge, group
+                if side == tier and (shared := self._shared_swa.get(key, 0)) and shared & (bit := 1 << pos):
+                    self._shared_swa[key] = shared ^ bit
+                    if not self._expiry_masks[key]:
+                        heappush(self._expiry_updates, (self._expiry_order[key], key))
+                    self._expiry_masks[key] |= bit
+                    self._phase_zero = True
+        touched.update(entered)
+        if self._unowned is not None:
+            self._phase_zero = True
+            # Newly entered edges retain their insertion order.
+            for edge in entered:
+                self._frontier_order[edge] = next(self._versions)
+            for edge in touched:
+                if edge in self.frontier:
+                    self._enqueue_unowned(edge, lambda entry: heappush(self._unowned_updates, entry))
+                else:
+                    self._unowned_ver.pop(edge, None)
+        if self._heap_started:
+            groups = (self._tip_frontier.get(tip) for tip in owners)
+            if dropped and self._trunk_frontier:
+                # Dropping a sibling checkpoint can make shared Full slots exclusive.
+                trunks = {node for cp in dropped for node in tree._ancestors(cp.edge)}
+                groups = chain(groups, (self._trunk_frontier.get(node) for node in trunks))
+            for frontier in groups:
+                if frontier:
+                    touched.update(edge for edge, version in frontier.items() if self._edge_ver.get(edge) == version)
+            for edge in touched:
+                if edge in self.frontier:
+                    self._classify_edge(edge)
+                else:
+                    self._edge_ver.pop(edge, None)
+                    self._unranked.pop(edge, None)
+
+    def _invalidate_tip_prices(self, swa, sparse, owners):
+        tree = self.tree
+        for tip in owners:
+            self._tip_intact.pop(tip, None)
+        # A lagged tip can replay an earlier checkpoint or SWA band even when
+        # the policy attributes that binding's price to a different owner.
+        affected = set()
+        for edge, mask in sparse.items():
+            for tip in edge.owners - owners:
+                offset = self._tip_intact.get(tip, 0) - edge.start - 1
+                if offset >= 0 and mask >> offset & 1:
+                    affected.add(tip)
+        for (edge, group), mask in swa.items():
+            limit = edge.start // tree.stride + mask.bit_length() + tree.windows[group] - 1
+            for tip in edge.owners - owners:
+                first = max(0, tip.units // tree.stride - max(tree.windows.values()) // 2 - 1)
+                if limit > first and self._tip_intact.get(tip, 0) >> first:
+                    affected.add(tip)
+        self._tip_recheck.update(affected)
+        return owners | affected if affected else owners
+
+    def run(self, count, max_price: float | None = None):
         for slots in (self.index.unused, self.index.unindexed_hashed):
             self.selected.extend(self.available_ids(slots, count - len(self.selected)))
             if len(self.selected) == count:
                 return True
         while len(self.selected) < count:
+            if max_price is not None and self.price >= max_price:
+                return False
             candidate = self.choose()
             if candidate is None:
                 return False
@@ -2467,8 +2812,14 @@ class _HybridEvictionSearch:
             self.removed.update(ids)
             self.removed_copies.update(lost)
             self.dropped.update(dropped)
-            self.full_holes, self.swa_holes, self.sparse_holes = changes[:3]
-            self.remove_from_frontier(lost)
+            full, swa, sparse, owners, _ = changes
+            for base, delta in ((self.full_holes, full), (self.swa_holes, swa), (self.sparse_holes, sparse)):
+                for key, mask in delta.items():
+                    base[key] = base.get(key, 0) | mask
+            affected = self._invalidate_tip_prices(swa, sparse, owners) if owners or swa or sparse else owners
+            entered = self.remove_from_frontier(lost)
+            if len(self.selected) < count and not (max_price is not None and self.price >= max_price):
+                self._refresh_candidates(lost, dropped, entered, affected)
         return True
 
 
