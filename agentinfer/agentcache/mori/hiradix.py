@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
     from agentinfer.agentcache.mori.block_pool import MoriBlockPool
+    from agentinfer.agentcache.mori.clean_joint_v9 import NativeV9
     from agentinfer.agentcache.mori.offload import MoriHiCacheController
 
 
@@ -519,6 +520,11 @@ class CompressedHybridNode:
     full_mixed_mask: int = 0
     checkpoint_count: int = 0
     checkpoint_mask: int = 0
+    present: tuple[dict[int, int], dict[int, int]] = field(default_factory=lambda: ({}, {}))
+    tier_children: tuple[set[CompressedHybridNode], set[CompressedHybridNode]] = field(
+        default_factory=lambda: (set(), set())
+    )
+    accessed: int = 0
 
     @property
     def end(self):
@@ -538,10 +544,224 @@ class HybridCheckpoint:
     edge: CompressedHybridNode
     units: int
     sparse_deps: dict[tuple[int, int], list[KVCacheBlock | None]]
-    program: ProgramRef | None
+    program: ProgramRef | str | None
     device_missing: int
     mixed_missing: int = 0
     storing: bool = False
+    generation: int = 0
+    covered_tokens: int = 0
+    roles: set[str] = field(default_factory=set)
+    owners: set[ProgramRef] = field(default_factory=set)
+    orphaned: bool = False
+    dirty_host: bool = True
+    backup_generation: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _HybridTurn:
+    hashes: tuple[bytes, ...]
+    prompt: HybridCheckpoint | None
+    end: HybridCheckpoint | None
+
+
+@dataclass(frozen=True, slots=True)
+class _HybridEvictionBundle:
+    start: int
+    ids: tuple[int, ...]
+    local: frozenset[int]
+    remote: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class HybridEvictionPlan:
+    tier: int
+    pool: MoriBlockPool
+    allocation: tuple[int, ...]
+    bundles: tuple[_HybridEvictionBundle, ...]
+    price: float
+    revision: tuple[int, int, int]
+    generations: tuple[tuple[int, int], ...]
+    protected: frozenset[int]
+    repins: frozenset[int]
+
+
+class HybridTierIndex:
+    """Partition the physical free queue without using it for victim selection."""
+
+    def __init__(self, tree, tier, pool):
+        self.tree, self.tier, self.pool = tree, tier, pool
+        self.generations = [0] * len(pool.blocks)
+        self.bound_generations: dict[int, int] = {}
+        self.unused: dict[int, None] = {}
+        self.unindexed_hashed: dict[int, None] = {}
+        self.watched: dict[int, None] = {}
+        self.ready: set[int] = set()
+        self.invalid: set[int] = set()
+        self.redundant: dict[int, None] = {}
+        self.frontier: dict[CompressedHybridNode, None] = {}
+        self.ready_masks: dict[tuple[CompressedHybridNode, int], int] = {}
+        self.revision = 0
+        self.prepared: HybridEvictionPlan | None = None
+        self.cursor = self.bundle = 0
+        self.expected = None
+        self.allowed_repins: set[int] = set()
+        for block in pool.blocks:
+            self.classify(block)
+
+    @property
+    def version(self):
+        return self.tree.revision, self.tree.valuation_revision, self.revision
+
+    def valid_binding(self, bid):
+        return self.bound_generations.get(bid) == self.generations[bid] and bid not in self.invalid
+
+    def physical_free(self, block):
+        return (
+            not block.is_null
+            and block.ref_cnt == 0
+            and block.prev_free_block is not None
+            and block.next_free_block is not None
+        )
+
+    def classify(self, block, *, repin=False):
+        bid = block.block_id
+        bindings = self.tree.slots[self.tier].get(bid)
+        new = None
+        if self.physical_free(block):
+            if bid in self.pool._reuse_watchers:
+                new = self.watched
+            elif bindings and self.valid_binding(bid):
+                new = self.ready
+            elif block.block_hash is not None or bid in self.pool.cached_block_hashes_by_block:
+                new = self.unindexed_hashed
+            else:
+                new = self.unused
+        for members in (self.unused, self.ready, self.unindexed_hashed, self.watched):
+            if bid in members:
+                old = members
+                break
+        else:
+            old = None
+        if new is old:
+            return
+        expected_repin = repin and bid in self.allowed_repins and self.expected == self.version
+        if old is self.ready:
+            old.remove(bid)
+        elif old is not None:
+            del old[bid]
+        if new is self.ready:
+            new.add(bid)
+        elif new is not None:
+            new[bid] = None
+        self.revision += 1
+        if expected_repin:
+            self.allowed_repins.remove(bid)
+            self.expected = self.version
+        if old is self.ready or new is self.ready:
+            self.tree.pin_epoch += 1
+            if self.tier == 0 and (hot := self.tree._hot_cache) is not None and bid in hot[1]:
+                self.tree._hot_ready += 1 if new is self.ready else -1
+        if bindings:
+            for binding in bindings:
+                self.sync_binding_ready(binding)
+
+    def sync_binding_ready(self, binding):
+        owner, group, pos = binding
+        if isinstance(owner, HybridCheckpoint):
+            edge, group, pos = owner.edge, -1, owner.units - 1
+            ready = any(
+                block.block_id in self.ready
+                for g, i in owner.sparse_deps
+                for block in self.tree.copies(self.tier, (owner, g, i))
+            )
+        else:
+            edge = owner
+            ready = any(block.block_id in self.ready for block in self.tree.copies(self.tier, binding))
+        key = edge, group
+        bit = 1 << pos
+        mask = self.ready_masks.get(key, 0)
+        updated = mask | bit if ready else mask & ~bit
+        if updated:
+            self.ready_masks[key] = updated
+        else:
+            self.ready_masks.pop(key, None)
+        self.sync_frontier(edge)
+
+    def sync_frontier(self, edge):
+        masks = edge.present[self.tier]
+        if masks and not edge.tier_children[self.tier]:
+            stride = self.tree.stride
+            depth = max(mask.bit_length() * (stride if g != -1 else 1) for g, mask in masks.items())
+            if any(
+                self.ready_masks.get((edge, g), 0).bit_length() * (stride if g != -1 else 1) == depth for g in masks
+            ):
+                self.frontier[edge] = None
+                return
+        self.frontier.pop(edge, None)
+
+    def identity_changed(self, block):
+        self.generations[block.block_id] += 1
+        self.revision += 1
+        self.classify(block)
+
+    def prepare(self, plan):
+        if (
+            plan.tier != self.tier
+            or plan.pool is not self.pool
+            or plan.revision != self.version
+            or any(self.generations[bid] != gen for bid, gen in plan.generations)
+        ):
+            raise ValueError("stale Hybrid eviction plan")
+        self.prepared = plan
+        self.cursor = self.bundle = 0
+        self.expected = plan.revision
+        self.allowed_repins = set(plan.repins)
+
+    def clear(self):
+        self.prepared = self.expected = None
+        self.allowed_repins.clear()
+
+    def allocation_ids(self, count):
+        if not count:
+            return ()
+        plan = self.prepared
+        if plan is None:
+            plan = self.tree.plan_eviction(self.tier, count, protected=self.pool.hybrid_protected)
+            if plan is None:
+                raise ValueError("Hybrid allocation exceeds reclaimable physical slots")
+            self.prepare(plan)
+        end = self.cursor + count
+        if self.expected != self.version or end > len(plan.allocation):
+            raise ValueError("stale or undersized Hybrid eviction plan")
+        ids = plan.allocation[self.cursor : end]
+        if any(not self.physical_free(self.pool.blocks[bid]) for bid in ids):
+            raise ValueError("Hybrid eviction candidate was pinned")
+        if not self.cursor and any(self.generations[bid] != gen for bid, gen in plan.generations):
+            raise ValueError("stale Hybrid eviction plan generation")
+        stop = self.bundle
+        other = self.tree.indexes[1 - self.tier]
+        protected = self.pool.hybrid_protected
+        if protected and any(bid in protected for bid in ids):
+            raise ValueError("Hybrid allocation protection changed")
+        while stop < len(plan.bundles) and plan.bundles[stop].start < end:
+            bundle = plan.bundles[stop]
+            if any(bid in protected or self.pool.blocks[bid].ref_cnt for bid in bundle.local) or any(
+                other.generations[bid] != gen or other.pool.blocks[bid].ref_cnt or bid in other.pool.hybrid_protected
+                for bid, gen in bundle.remote
+            ):
+                raise ValueError("Hybrid eviction dependency changed")
+            stop += 1
+        for bundle in plan.bundles[self.bundle : stop]:
+            self.tree.remove(self.tier, self.pool.blocks[bundle.ids[0]])
+        self.bundle = stop
+        self.cursor = end
+        return ids
+
+    def allocation_finished(self):
+        if self.cursor == len(self.prepared.allocation):
+            self.clear()
+        else:
+            self.expected = self.version
 
 
 @dataclass(frozen=True, slots=True)
@@ -580,21 +800,35 @@ class HybridRadix:
         }
         self.root = CompressedHybridNode(None, 0, [], 0)
         self.slots = ({}, {})
-        self.ready = (set(), set())
+        self.indexes = (HybridTierIndex(self, 0, tree.device.pool), HybridTierIndex(self, 1, tree.host.pool))
+        self.ready = tuple(index.ready for index in self.indexes)
         self.cache = OrderedDict()
         self._waiter_hot = OrderedDict()
         self.replicas = ({}, {})
-        self.topology_epoch = self.pin_epoch = 0
+        self.topology_epoch = self.device_revision = self.pin_epoch = self.valuation_revision = 0
         self.confirmed = {}
         self.tips = {}
         self.waiting_tips = []
         self._hot_ready = 0
-        self._hot_skipped = False
         self.admission_miss = None
         self.checkpoints = set()
         self.restore_disabled = set()
         self.restore_mismatches = {}
         self._hot_cache = None
+        self._clock = count(1)
+        self._cp_generation = count(1)
+        self._price_epoch = None
+        self._probabilities = {}
+        self.pending_writeback = defaultdict(set)
+        self._pending_paths = {}
+        self._pending_edges = defaultdict(set)
+        self._repair = defaultdict(set)
+        self._turns = defaultdict(list)
+        self._unfinished = {}
+        self._checkpoint_tips = {}
+        self._membership = {}
+        self._cp_roles = defaultdict(dict)
+        self._forks = defaultdict(dict)
 
     @property
     def revision(self):
@@ -635,6 +869,10 @@ class HybridRadix:
         edge.length = edge.end - at
         edge.start = at
         edge.parent = parent
+        for tier in (0, 1):
+            parent.parent.tier_children[tier].discard(edge)
+            self._refresh_presence(edge, tier)
+            self._refresh_presence(parent, tier)
         return parent
 
     def _move(self, source, target, end):
@@ -642,6 +880,26 @@ class HybridRadix:
         n = end // self.stride - base
         offset = base - target.start // self.stride
         mask = (1 << n) - 1
+        for tier, index in enumerate(self.indexes):
+            for g, live in tuple(source.present[tier].items()):
+                cutoff = end if g == -1 else end // self.stride
+                moved = live & ((1 << cutoff) - 1)
+                if moved:
+                    target.present[tier][g] = target.present[tier].get(g, 0) | moved
+                    if live == moved:
+                        del source.present[tier][g]
+                    else:
+                        source.present[tier][g] ^= moved
+                if moved_ready := index.ready_masks.get((source, g), 0) & moved:
+                    index.ready_masks[target, g] = index.ready_masks.get((target, g), 0) | moved_ready
+                    retained = index.ready_masks[source, g] & ~moved_ready
+                    if retained:
+                        index.ready_masks[source, g] = retained
+                    else:
+                        del index.ready_masks[source, g]
+        for binding in tuple(self._pending_edges.get(source, ())):
+            if binding[2] < end // self.stride:
+                self._move_pending(binding, (target, *binding[1:]))
         for g in (*self.full_groups, *self.windows):
             for tier in range(2):
                 from_slots = self._arrays(source, g, tier)
@@ -706,48 +964,132 @@ class HybridRadix:
             start, parent = min(match, end), edge
         return path
 
+    def copies(self, tier, binding):
+        owner, group, pos = binding
+        index = self.indexes[tier]
+        if (replicas := self.replicas[tier].get(binding)) is not None:
+            return tuple(block for bid, block in replicas.items() if index.valid_binding(bid))
+        if isinstance(owner, HybridCheckpoint):
+            block = owner.sparse_deps[group, pos][tier]
+        else:
+            block = self._arrays(owner, group, tier)[pos - owner.start // self.stride]
+        return () if block is None or not index.valid_binding(block.block_id) else (block,)
+
+    def _refresh_presence(self, edge, tier):
+        index = self.indexes[tier]
+        while edge is not self.root:
+            present = bool(edge.present[tier])
+            index.sync_frontier(edge)
+            children = edge.parent.tier_children[tier]
+            live = present or bool(edge.tier_children[tier])
+            if live == (edge in children):
+                break
+            if live:
+                children.add(edge)
+            else:
+                children.remove(edge)
+            edge = edge.parent
+
+    def _set_present(self, edge, tier, group, pos, present):
+        masks = edge.present[tier]
+        mask = masks.get(group, 0)
+        updated = mask | (1 << pos) if present else mask & ~(1 << pos)
+        if updated == mask:
+            return
+        if updated:
+            masks[group] = updated
+        else:
+            masks.pop(group, None)
+        self._refresh_presence(edge, tier)
+
     def _forget_binding(self, tier, block, binding):
         refs = self.slots[tier][block.block_id]
         refs.remove(binding)
         if not refs:
             del self.slots[tier][block.block_id]
-            self.ready[tier].discard(block.block_id)
+            del self.indexes[tier].bound_generations[block.block_id]
 
     def _remember_binding(self, tier, block, binding):
+        index = self.indexes[tier]
+        index.bound_generations[block.block_id] = index.generations[block.block_id]
         self.slots[tier].setdefault(block.block_id, set()).add(binding)
-        if not block.ref_cnt:
-            self.ready[tier].add(block.block_id)
 
-    def _bind(self, edge, group, index, block, tier, *, remove=False):
-        offset = index - edge.start // self.stride
-        device, host = self._arrays(edge, group, 0), self._arrays(edge, group, 1)
-        slots = host if tier else device
-        binding = edge, group, index
-        current = slots[offset]
+    def visible_identity(self, tier, block, key):
+        if not self.indexes[tier].valid_binding(block.block_id):
+            return False
+        for owner, group, pos in self.slots[tier].get(block.block_id, ()):
+            node = owner.edge if isinstance(owner, HybridCheckpoint) else owner
+            tokens = (pos + 1) * self.managers[group].block_size
+            offset = tokens // self.hash_size - node.start - 1
+            if 0 <= offset < node.length and make_block_hash_with_group_id(node.keys[offset], group) == key:
+                if (
+                    not isinstance(owner, HybridCheckpoint)
+                    or not owner.mixed_missing
+                    and (not owner.storing or self.full_is_live(owner))
+                ):
+                    return True
+        return False
+
+    def move_bindings(self, tier, src, dst):
+        for owner, group, pos in tuple(self.slots[tier].get(src.block_id, ())):
+            if isinstance(owner, HybridCheckpoint):
+                self._sparse(owner, (group, pos), dst, tier)
+                self._sparse(owner, (group, pos), src, tier, remove=True)
+            else:
+                self._bind(owner, group, pos, dst, tier)
+                self._bind(owner, group, pos, src, tier, remove=True)
+        index = self.indexes[tier]
+        if src.block_id in index.invalid:
+            index.invalid.discard(src.block_id)
+            index.invalid.add(dst.block_id)
+
+    def _update_copies(self, tier, binding, block, current, *, remove):
         replicas = self.replicas[tier]
         if remove:
             self._forget_binding(tier, block, binding)
-            if (copies := replicas.get(binding)) is None:
-                slots[offset] = None
-            else:
-                del copies[block.block_id]
-                if current is block:
-                    survivor = next(iter(copies.values()))
-                    canonical = survivor.pool.get_indexed_copy(survivor.block_hash)
-                    slots[offset] = survivor if canonical is None else copies.get(canonical.block_id, survivor)
-                if len(copies) == 1:
-                    del replicas[binding]
-        else:
-            if current is block or binding in self.slots[tier].get(block.block_id, ()):
-                return
-            self._remember_binding(tier, block, binding)
-            if current is None:
-                slots[offset] = block
-            else:
-                copies = replicas.setdefault(binding, {current.block_id: current})
-                copies[block.block_id] = block
-                if block.pool.get_indexed_copy(block.block_hash) is block:
-                    slots[offset] = block
+            copies = replicas.get(binding)
+            if copies is None:
+                return None
+            del copies[block.block_id]
+            if len(copies) == 1:
+                del replicas[binding]
+            if current is not block:
+                return current
+            survivor = next(iter(copies.values()))
+            canonical = survivor.pool.get_indexed_copy(survivor.block_hash)
+            return survivor if canonical is None else copies.get(canonical.block_id, survivor)
+
+        self._remember_binding(tier, block, binding)
+        if current is None:
+            return block
+        copies = replicas.setdefault(binding, {current.block_id: current})
+        copies[block.block_id] = block
+        return block if block.pool.get_indexed_copy(block.block_hash) is block else current
+
+    def _index_binding(self, tier, binding, block, current):
+        index = self.indexes[tier]
+        replicas = self.replicas[tier]
+        index.classify(block)
+        index.sync_binding_ready(binding)
+        if (copies := replicas.get(binding)) is not None:
+            for bid in copies:
+                index.redundant[bid] = None
+        for replica in (block, current):
+            if replica is not None and not any(ref in replicas for ref in self.slots[tier].get(replica.block_id, ())):
+                index.redundant.pop(replica.block_id, None)
+
+    def _can_bind(self, tier, binding, block):
+        bid = block.block_id
+        return bid not in self.indexes[tier].invalid and binding not in self.slots[tier].get(bid, ())
+
+    def _bind(self, edge, group, pos, block, tier, *, remove=False):
+        offset = pos - edge.start // self.stride
+        device, host = self._arrays(edge, group, 0), self._arrays(edge, group, 1)
+        slots = host if tier else device
+        binding = edge, group, pos
+        if not remove and not self._can_bind(tier, binding, block):
+            return
+        slots[offset] = self._update_copies(tier, binding, block, slots[offset], remove=remove)
         bit = 1 << offset
         if group == self.full_group:
             edge.full_device_mask = (edge.full_device_mask & ~bit) | (bit if device[offset] else 0)
@@ -758,26 +1100,176 @@ class HybridRadix:
                 (edge.swa_mixed_mask, device[offset] or host[offset]),
             ):
                 masks[group] = (masks.get(group, 0) & ~bit) | (bit if present else 0)
+        self._index_binding(tier, binding, block, slots[offset])
+        self._set_present(edge, tier, group, pos, slots[offset] is not None)
         self._changed(tier)
 
     def _changed(self, tier):
         self.topology_epoch += 1
+        self.device_revision += tier == 0
         index = self.tree.host if tier else self.tree.device
         index.prefix_epoch += 1
 
     def _add_tip(self, tip):
+        self.valuation_revision += 1
         edge = tip.edge
         while edge is not self.root:
             edge.owners.add(tip)
             edge = edge.parent
 
     def _remove_tip(self, tip):
+        self.valuation_revision += 1
         edge = tip.edge
         while edge is not self.root:
             edge.owners.discard(tip)
             edge = edge.parent
 
+    def note_checkpoint(self, request, cp, *, prompt=False):
+        owner = request_program(request)
+        if not isinstance(owner, ProgramRef):
+            return
+        rid = request.request_id
+        prior = self._unfinished.get(rid)
+        prompt_cp = prior[1].prompt if prior is not None else None
+        if prompt:
+            prompt_cp = cp
+        turn = _HybridTurn(tuple(request.block_hashes[: cp.units]), prompt_cp, cp)
+        self._unfinished[rid] = owner, turn
+        self._sync_memberships(owner)
+
+    def finish_turn(self, request, *, completed):
+        entry = self._unfinished.pop(request.request_id, None)
+        if entry is None:
+            return
+        owner, turn = entry
+        if completed:
+            processed = request.num_computed_tokens - request.num_in_flight_tokens
+            hashes = tuple(request.block_hashes[: processed // self.hash_size])
+            end = self.probe(hashes, processed).mixed
+            turn = replace(turn, hashes=hashes or turn.hashes, end=end)
+            branches = self._turns[owner]
+            ancestor, depth, shared_depth = None, -1, -1
+            inherited = ()
+            for branch in branches:
+                head = branch[-1].hashes
+                common = min(len(head), len(turn.hashes))
+                if common and head[common - 1] != turn.hashes[common - 1]:
+                    common = bisect_left(range(common), True, key=lambda i: head[i] != turn.hashes[i])
+                if common == len(head) and common > depth:
+                    ancestor, depth = branch, common
+                elif 0 < common < len(turn.hashes):
+                    cuts = [
+                        cp
+                        for member in branch
+                        for cp in (member.prompt, member.end)
+                        if cp in self.checkpoints and cp.units <= common
+                    ]
+                    if cuts:
+                        fork = max(cuts, key=attrgetter("units"))
+                        self._forks[owner][turn.hashes[fork.units - 1]] = fork
+                    if common > shared_depth:
+                        shared_depth = common
+                        inherited = tuple(member for member in branch if len(member.hashes) <= common)
+            if ancestor is not None:
+                branches.remove(ancestor)
+                inherited = ancestor
+            branches.append((*inherited[-1:], turn))
+        self._sync_memberships(owner)
+
+    def _sync_memberships(self, owner):
+        roles = defaultdict(set)
+        for branch in self._turns.get(owner, ()):
+            for turn in branch:
+                if turn.prompt in self.checkpoints:
+                    roles[turn.prompt].add("turn_prompt")
+                if turn.end in self.checkpoints:
+                    roles[turn.end].add("turn_end")
+        for ref, turn in self._unfinished.values():
+            if ref != owner:
+                continue
+            if turn.prompt in self.checkpoints:
+                roles[turn.prompt].add("turn_prompt")
+            if turn.end in self.checkpoints:
+                roles[turn.end]
+        for cp in self._forks.get(owner, {}).values():
+            if cp in self.checkpoints:
+                roles[cp].add("fork")
+        previous = self._membership.get(owner, {})
+        if roles:
+            self._membership[owner] = roles
+        else:
+            self._membership.pop(owner, None)
+        # Publish new claims before releasing any superseded state.
+        for cp, tags in roles.items():
+            cp.owners.add(owner)
+            self._cp_roles[cp][owner] = tags
+            cp.roles = set().union(*self._cp_roles[cp].values())
+            key = cp, owner
+            if key not in self._checkpoint_tips:
+                tip = self._checkpoint_tips[key] = HybridTip(cp.edge, cp.units, owner)
+                self._add_tip(tip)
+            if cp.dirty_host:
+                self._repair[owner].add(cp)
+        for cp in previous.keys() - roles.keys():
+            self._release_checkpoint_owner(cp, owner)
+            if cp in self.checkpoints and not cp.owners:
+                self._drop_checkpoint(cp, reap=False)
+
+    def _release_checkpoint_owner(self, cp, owner):
+        cp.owners.discard(owner)
+        self._cp_roles[cp].pop(owner, None)
+        cp.roles = set().union(*self._cp_roles[cp].values())
+        if tip := self._checkpoint_tips.pop((cp, owner), None):
+            self._remove_tip(tip)
+        if owner in self._repair:
+            self._repair[owner].discard(cp)
+            if not self._repair[owner]:
+                del self._repair[owner]
+
+    def _forget_checkpoint_memberships(self, cp):
+        for owner in tuple(cp.owners):
+            self._release_checkpoint_owner(cp, owner)
+            self._membership[owner].pop(cp, None)
+            for key, fork in tuple(self._forks.get(owner, {}).items()):
+                if fork is cp:
+                    del self._forks[owner][key]
+            if owner in self._turns:
+                self._turns[owner] = [
+                    tuple(
+                        replace(
+                            turn,
+                            prompt=None if turn.prompt is cp else turn.prompt,
+                            end=None if turn.end is cp else turn.end,
+                        )
+                        for turn in branch
+                    )
+                    for branch in self._turns[owner]
+                ]
+        self._cp_roles.pop(cp, None)
+        tip = self.tips.get(cp.program)
+        if tip is not None and tip.edge is cp.edge and tip.units == cp.units:
+            self._remove_tip(tip)
+            del self.tips[cp.program]
+            self._hot_cache = None
+
+    def retry_backups(self, request, controller):
+        owner = request_program(request)
+        for cp in tuple(self._repair.get(owner, ())):
+            if cp.storing or cp.device_missing or not self.full_is_live(cp, tier=0):
+                continue
+            # The finishing request may belong to a different fork. Backup uses
+            # the hashes belonging to the checkpoint itself.
+            path = tuple(reversed(tuple(self._ancestors(cp.edge))))
+            prefix = HybridPrefix(cp.covered_tokens, cp.covered_tokens, cp.covered_tokens, path, cp, cp)
+            controller.queue_hybrid_checkpoint(request, cp, self.tables(prefix))
+
     def forget_program(self, program):
+        self._turns.pop(program, None)
+        self._forks.pop(program, None)
+        for rid, (owner, _) in tuple(self._unfinished.items()):
+            if owner == program:
+                del self._unfinished[rid]
+        self._sync_memberships(program)
         if (tip := self.tips.pop(program, None)) is not None:
             self._remove_tip(tip)
             self._hot_cache = None
@@ -797,7 +1289,9 @@ class HybridRadix:
             return
         tip = self.tips.get(program)
         if tip is not None and tip.edge is edge:
-            tip.units = units
+            if tip.units != units:
+                tip.units = units
+                self.valuation_revision += 1
         else:
             if tip is not None:
                 self._remove_tip(tip)
@@ -826,25 +1320,28 @@ class HybridRadix:
         edge.device_mask = (edge.device_mask & ~bit) | (bit if not cp.device_missing else 0)
         edge.mixed_mask = (edge.mixed_mask & ~bit) | (bit if not cp.mixed_missing else 0)
 
-    def _sparse(self, cp, pos, block, tier):
+    def _sparse(self, cp, pos, block, tier, *, remove=False):
         pair = cp.sparse_deps[pos]
-        if pair[tier] is block:
+        binding = cp, *pos
+        if not remove and not self._can_bind(tier, binding, block):
             return
-        if (old := pair[tier]) is not None:
-            self._forget_binding(tier, old, (cp, *pos))
         cp.mixed_missing -= not any(pair)
         cp.device_missing -= pair[0] is None
-        pair[tier] = block
+        pair[tier] = self._update_copies(tier, binding, block, pair[tier], remove=remove)
         cp.device_missing += pair[0] is None
         cp.mixed_missing += not any(pair)
-        if block is not None:
-            self._remember_binding(tier, block, (cp, *pos))
+        self._index_binding(tier, binding, block, pair[tier])
+        self._set_present(cp.edge, tier, -1, cp.units - 1, any(p[tier] is not None for p in cp.sparse_deps.values()))
         self._flags(cp)
         self._changed(tier)
 
     def publish(self, request, endpoint, tables, *, tier=0, cp=None):
+        if cp is not None and (cp not in self.checkpoints or cp.orphaned):
+            return None
         units = endpoint // self.hash_size
-        path = self.insert(request.block_hashes, units)
+        path = (
+            self.insert(request.block_hashes, units) if cp is None else list(reversed(tuple(self._ancestors(cp.edge))))
+        )
         edge = path[-1]
         device_null = self.tree.device.pool.null_block
         sparse = {
@@ -858,7 +1355,14 @@ class HybridRadix:
         if cp is None:
             deps = dict.fromkeys(sparse)
             cp = HybridCheckpoint(
-                edge, units, {pos: [None, None] for pos in deps}, request_program(request), len(deps), len(deps)
+                edge,
+                units,
+                {pos: [None, None] for pos in deps},
+                request_program(request),
+                len(deps),
+                len(deps),
+                generation=next(self._cp_generation),
+                covered_tokens=endpoint,
             )
             edge.sparse_checkpoints[units] = cp
             edge.checkpoint_mask |= 1 << (units - edge.start - 1)
@@ -868,14 +1372,15 @@ class HybridRadix:
         for node in path:
             for i in range(node.start // self.stride, min(node.end, units) // self.stride):
                 block = tables[self.full_group][i]
-                slots = (node.full_host if tier else node.full_device)[self.full_group]
-                if block is not None and not block.is_null and slots[i - node.start // self.stride] is None:
+                if block is not None and not block.is_null:
                     self._bind(node, self.full_group, i, block, tier)
         for pos, block in sparse.items():
-            if pos in cp.sparse_deps and cp.sparse_deps[pos][tier] is None:
+            if pos in cp.sparse_deps:
                 self._sparse(cp, pos, block, tier)
         if not tier:
             self.claim(request_program(request), edge, units)
+        else:
+            self._backup_complete(cp)
         return cp
 
     def _reachable(self, edge, stop, mask):
@@ -1039,19 +1544,14 @@ class HybridRadix:
         return groups
 
     def pin_changed(self, tier, block, *, ready):
-        if block.block_id in self.slots[tier] and ready != (block.block_id in self.ready[tier]):
-            action = self.ready[tier].add if ready else self.ready[tier].discard
-            action(block.block_id)
-            self.pin_epoch += 1
-            if tier == 0 and self._hot_cache is not None:
-                if block.block_id in self._hot_cache[1]:
-                    self._hot_ready += 1 if ready else -1
-                if self._hot_skipped or self._hot_ready > (self.tree.device.pool.num_gpu_blocks - 1) // 2:
-                    self._hot_cache = None
+        self.indexes[tier].classify(block, repin=not ready)
+        if not ready:
+            for owner, _, _ in self.slots[tier].get(block.block_id, ()):
+                edge = owner.edge if isinstance(owner, HybridCheckpoint) else owner
+                edge.accessed = next(self._clock)
 
     def free_uncached(self, tier):
-        pool = self.tree.host.pool if tier else self.tree.device.pool
-        return pool.get_num_free_blocks() - len(self.ready[tier])
+        return len(self.indexes[tier].unused)
 
     def owned_blocks(self, tip, tier):
         edge = tip.edge
@@ -1065,26 +1565,6 @@ class HybridRadix:
                 yield from (pair[tier] for pair in cp.sparse_deps.values() if pair[tier] is not None)
             edge = edge.parent
 
-    def active_set_slots(self, residents, *, exclude_program=None) -> int:
-        ids = {r.request_id for r in residents}
-        attached = (block for manager in self.managers for rid in ids for block in manager.req_to_blocks.get(rid, ()))
-        owned = (
-            block
-            for ref, tip in self.tips.items()
-            if ref != exclude_program and self.tree.placement.has_program(ref)
-            for tier in (0, 1)
-            for block in self.owned_blocks(tip, tier)
-        )
-        return len(
-            {
-                (block.block_hash, block.block_hash_num_tokens)
-                if block.block_hash is not None
-                else (id(block.pool), block.block_id)
-                for block in chain(attached, owned)
-                if block is not None and not block.is_null
-            }
-        )
-
     def acting_hot_slots(self, index):
         scale = index.scale if index is not None else 0
         refs = (
@@ -1095,26 +1575,14 @@ class HybridRadix:
         key = self.revision, index, scale, index.heat_revision[scale - 1] if scale else 0, refs
         if self._hot_cache is not None and self._hot_cache[0] == key:
             return self._hot_cache[1]
-
-        def recency(ref):
-            program = index.factors.for_program(ref)
-            since = program.acting_since if program is not None else None
-            return (since if since is not None else -float("inf")), ref
-
-        budget = max(0, (self.tree.device.pool.num_gpu_blocks - 1) // 2)
-        protected, protected_ready = set(), set()
-        self._hot_skipped = False
-        for ref in sorted(refs, key=recency, reverse=True):
-            blocks = {block.block_id for block in self.owned_blocks(self.tips[ref], 0)}
-            new_ready = (blocks & self.ready[0]) - protected_ready
-            if len(protected_ready) + len(new_ready) > budget:
-                self._hot_skipped = True
-                continue
-            protected.update(blocks)
-            protected_ready.update(new_ready)
-        result = frozenset(protected)
+        result = frozenset(
+            block.block_id
+            for ref in refs
+            if (tip := self.tips.get(ref)) is not None and self.tree.placement.has_program(ref)
+            for block in self.owned_blocks(tip, 0)
+        )
         self._hot_cache = key, result
-        self._hot_ready = len(protected_ready)
+        self._hot_ready = len(result & self.ready[0])
         return result
 
     def waiter_hot(self, request, prefix, use_mixed=False):
@@ -1123,7 +1591,7 @@ class HybridRadix:
         if not isinstance(prefix, HybridPrefix):
             # A validated HybridOffer can select different native block replicas.
             return self._device_slots(prefix.device_tables)
-        key = request.request_id, self.revision, prefix.L, prefix.T, use_mixed
+        key = request.request_id, self.device_revision, prefix.T if use_mixed else prefix.L, use_mixed
         if (cached := self._waiter_hot.get(key)) is not None:
             self._waiter_hot.move_to_end(key)
             return cached[1]
@@ -1205,92 +1673,62 @@ class HybridRadix:
             return self._hot_ready
         return len(hot & self.ready[0])
 
-    def eviction_quote(self, needed, hot, policy, repins=frozenset(), *, allow_hot=False) -> float:
-        return self.eviction_quote_plan(needed, hot, policy, repins, allow_hot=allow_hot)[0]
-
-    def eviction_quote_plan(
-        self, needed, hot, policy, repins=frozenset(), *, allow_hot=False
-    ) -> tuple[float, frozenset[int]]:
-        pool = self.tree.device.pool
-        victims, hot_victims = set(), set()
-        for select_hot in (False, True) if allow_hot else (False,):
-            cursor = pool.free_block_queue.fake_free_list_head.next_free_block
-            while cursor is not None and cursor.next_free_block is not None and len(victims) < needed:
-                bid = cursor.block_id
-                if bid in self.ready[0] and (bid in hot) == select_hot and bid not in repins:
-                    victims.add(bid)
-                    if select_hot:
-                        hot_victims.add(bid)
-                cursor = cursor.next_free_block
-        if len(victims) < needed:
-            return float("inf"), frozenset()
-
-        probabilities, swa_cliffs, removed = {}, {}, {}
-        mamba_tips, removed_checkpoints, removed_full = {}, {}, {}
-        price = 0.0
-        transfer = policy.physical.transfer(1, self.tree.page_size, "h2d")
-        bindings = {ref for bid in victims for ref in self.slots[0][bid]}
-        for binding in bindings:
-            owner, g, pos = binding
-            sparse = g != self.full_group
-            if isinstance(owner, HybridCheckpoint):
-                edge = owner.edge
-                backed = owner.sparse_deps[g, pos][1] is not None
-                end = owner.units
-                if not backed:
-                    removed_checkpoints[edge] = removed_checkpoints.get(edge, 0) | (1 << (end - edge.start - 1))
-            else:
-                copies = self.replicas[0].get(binding)
-                if copies is not None and not victims.issuperset(copies):
-                    continue
-                edge = owner
-                backed = self._arrays(edge, g, 1)[pos - edge.start // self.stride] is not None
-                end = (pos + 1) * self.stride
-                if not backed:
-                    bit = 1 << (pos - edge.start // self.stride)
-                    if self.mamba:
-                        removed_full[edge] = removed_full.get(edge, 0) | bit
-                    elif sparse:
-                        slot = edge, g
-                        removed[slot] = removed.get(slot, 0) | bit
-            unit_cost = 0.0
-            for tip in edge.owners:
-                if end > tip.units or (self.mamba and sparse and backed and end != tip.units):
-                    continue
-                if not self.mamba and sparse and pos < tip.units // self.stride - self.bands[g]:
-                    continue
-                if tip not in probabilities:
-                    probabilities[tip] = self._hit_probability(tip, policy)
-                hit = probabilities[tip]
-                if not hit:
-                    continue
-                if backed:
-                    unit_cost = max(unit_cost, hit * transfer)
-                elif self.mamba:
-                    key = tip.edge, tip.units
-                    mamba_tips[key] = max(mamba_tips.get(key, 0.0), hit)
-                elif sparse:
-                    key = tip.edge, tip.units
-                    swa_cliffs[key] = max(swa_cliffs.get(key, 0.0), hit)
-                else:
-                    tokens = end * self.hash_size
-                    recompute = policy.physical.prefill(tokens) - policy.physical.prefill(tokens - self.tree.page_size)
-                    unit_cost = max(unit_cost, hit * recompute)
-            price += unit_cost
-        return (
-            price
-            + sum(
-                hit * self._mamba_cliff(edge, units, removed_full, removed_checkpoints, policy.physical.prefill)
-                for (edge, units), hit in mamba_tips.items()
-            )
-            + sum(
-                hit * self._swa_cliff(edge, units, removed, policy.physical.prefill)
-                for (edge, units), hit in swa_cliffs.items()
-            ),
-            frozenset(hot_victims),
+    def plan_eviction(
+        self,
+        tier: int,
+        count: int,
+        *,
+        protected: frozenset[int] = frozenset(),
+        policy: NativeV9 | None = None,
+        repins: frozenset[int] = frozenset(),
+    ) -> HybridEvictionPlan | None:
+        if tier not in (0, 1):
+            raise ValueError("Hybrid eviction tier must be 0 or 1")
+        index = self.indexes[tier]
+        protected, repins = frozenset(protected), frozenset(repins)
+        if not 0 <= count <= index.pool.get_num_free_blocks():
+            return None
+        if count <= len(index.unused):
+            excluded = protected | repins
+            source = (bid for bid in index.unused if bid not in excluded) if excluded else iter(index.unused)
+            ids = tuple(islice(source, count))
+            if len(ids) == count:
+                return HybridEvictionPlan(
+                    tier,
+                    index.pool,
+                    ids,
+                    (),
+                    0.0,
+                    index.version,
+                    tuple((bid, index.generations[bid]) for bid in ids),
+                    protected,
+                    repins,
+                )
+        if policy is None and self.tree.v8 is not None:
+            policy = self.tree.v8.v9
+        search = _HybridEvictionSearch(self, tier, protected, repins, policy)
+        if not search.run(count):
+            return None
+        return HybridEvictionPlan(
+            tier,
+            index.pool,
+            tuple(search.selected),
+            tuple(search.bundles),
+            search.price,
+            index.version,
+            tuple((bid, index.generations[bid]) for bid in set(search.selected) | search.removed),
+            protected,
+            repins,
         )
 
-    def _mamba_cliff(self, edge, units, removed_full, removed_checkpoints, prefill):
+    def prepare(self, plan: HybridEvictionPlan) -> None:
+        self.indexes[plan.tier].prepare(plan)
+
+    def eviction_quote(self, count, hot, policy, repins=frozenset(), *, tier=0):
+        plan = self.plan_eviction(tier, count, protected=hot, policy=policy, repins=repins)
+        return plan.price if plan is not None else float("inf")
+
+    def _mamba_cliff(self, edge, units, removed_full, removed_checkpoints, prefill, *, before=None):
         # Replay the mixed-prefix reachability masks on the tip's path. A split
         # boundary has no replayable state unless it carries a live checkpoint.
         path = []
@@ -1310,132 +1748,728 @@ class HybridRadix:
                     break
             return last
 
-        intact = executable({}, {})
+        intact = executable(*(before or ({}, {})))
         cut = executable(removed_full, removed_checkpoints)
         return max(0.0, prefill(intact * self.hash_size) - prefill(cut * self.hash_size))
 
-    def _swa_cliff(self, edge, units, removed, prefill):
-        path = []
-        while edge is not self.root:
-            path.append(edge)
-            edge = edge.parent
-        intact_carry = {w: (1 << (w - 1)) - 1 for w in self.window_groups}
-        cut_carry = intact_carry.copy()
-        intact = cut = 0
-        for edge in reversed(path):
-            stop = min(edge.end, units)
-            reached = self._reachable(edge, stop, edge.full_mixed_mask)
-            base = edge.start // self.stride
-            width = reached // self.stride - base
-            intact |= self._swa_ends(edge, width, intact_carry, mixed=True) << base
-            cut |= self._swa_ends(edge, width, cut_carry, mixed=True, removed=removed) << base
-            if reached < stop:
-                break
-        # Only divergence endpoints in the live W + M ownership band incur a new loss.
+    def _swa_cliff(self, edge, units, removed, prefill, *, full=None, before=None):
+        path = list(reversed(tuple(self._ancestors(edge))))
+
+        def executable(full_holes, swa_holes):
+            carry = {w: (1 << (w - 1)) - 1 for w in self.window_groups}
+            result = 0
+            for node in path:
+                stop = min(node.end, units)
+                reached = self._reachable(node, stop, node.full_mixed_mask & ~full_holes.get(node, 0))
+                base = node.start // self.stride
+                result |= (
+                    self._swa_ends(node, reached // self.stride - base, carry, mixed=True, removed=swa_holes) << base
+                )
+                if reached < stop:
+                    break
+            return result
+
+        intact = executable(*(before or ({}, {})))
+        cut = executable(full or {}, removed)
         first = max(0, units // self.stride - max(self.windows.values()) // 2 - 1)
         lost = (intact & ~cut & (-1 << first)).bit_length()
         previous = (cut & ((1 << lost) - 1)).bit_length()
         return prefill(lost * self.tree.page_size) - prefill(previous * self.tree.page_size)
 
-    def _hit_probability(self, tip, policy):
+    def _hit_probability(self, tip, policy, horizon):
         if tip.waiting:
             return 1.0
         if not self.tree.placement.has_program(tip.program):
             return 0.0
-        prog = policy.index.factors.for_program(tip.program)
-        if prog is None or prog.acting_since is None:
-            return 1.0
-        age = max(0.0, policy.index.now - prog.acting_since)
-        hazard = prog.hazard if prog.turns_observed >= 2 else policy.state.hazard
-        return -expm1(-hazard.rate(age) * policy.h_hbm)
+        epoch = policy, policy.price_epoch, policy.state.revision
+        if epoch != self._price_epoch:
+            self._price_epoch = epoch
+            self._probabilities.clear()
+        key = tip.program, horizon
+        if key not in self._probabilities:
+            prog = policy.index.factors.for_program(tip.program)
+            value = 1.0
+            if prog is not None and prog.acting_since is not None:
+                age = max(0.0, policy.index.now - prog.acting_since)
+                hazard = prog.hazard if prog.turns_observed >= 2 else policy.state.hazard
+                exposure = age if prog.open_tool_gap else 0.0
+                value = -expm1(-hazard.rate(age, live_exposure_s=exposure) * horizon)
+            self._probabilities[key] = value
+        return self._probabilities[key]
 
-    def full_is_live(self, cp):
+    def full_is_live(self, cp, *, tier=None):
         edge = cp.edge
         while edge.parent is not None:
             stop = min(cp.units, edge.end)
-            if self._reachable(edge, stop, edge.full_mixed_mask) != stop:
+            mask = edge.full_device_mask if tier == 0 else edge.full_mixed_mask
+            if self._reachable(edge, stop, mask) != stop:
                 return False
             edge = edge.parent
         return True
 
     def _trim(self, edge):
-        if edge.children:
-            return
-        last = max(edge.full_mixed_mask.bit_length(), *(mask.bit_length() for mask in edge.swa_mixed_mask.values()), 0)
-        end = max((edge.start // self.stride + last) * self.stride, edge.start + edge.checkpoint_mask.bit_length())
-        if end > edge.start:
-            if end < edge.end:
-                edge.length = end - edge.start
-                del edge.keys[edge.length :]
-                for g in (*self.full_groups, *self.windows):
-                    for tier in range(2):
-                        del self._arrays(edge, g, tier)[last:]
-                self.topology_epoch += 1
-            return
-        parent = edge.parent
-        del parent.children[edge.keys[0]]
-        self.topology_epoch += 1
-        for tip in edge.owners:
-            tip.edge = parent
-        if parent is not self.root and len(parent.children) == 1:
-            (child,) = parent.children.values()
-            parent.keys.extend(child.keys)
-            parent.length += child.length
-            self._move(child, parent, child.end)
-            parent.children = child.children
-            for grandchild in parent.children.values():
-                grandchild.parent = parent
-        elif parent is not self.root and not parent.children:
-            self._trim(parent)
+        while edge is not self.root and not edge.children and not self._pending_edges.get(edge):
+            last = max(edge.full_mixed_mask.bit_length(), *(m.bit_length() for m in edge.swa_mixed_mask.values()), 0)
+            end = max((edge.start // self.stride + last) * self.stride, edge.start + edge.checkpoint_mask.bit_length())
+            if end > edge.start:
+                if end < edge.end:
+                    edge.length = end - edge.start
+                    del edge.keys[edge.length :]
+                    for g in (*self.full_groups, *self.windows):
+                        for tier in (0, 1):
+                            del self._arrays(edge, g, tier)[last:]
+                    self.topology_epoch += 1
+                return
+            parent = edge.parent
+            if parent.children.get(edge.keys[0]) is not edge:
+                return
+            del parent.children[edge.keys[0]]
+            self.topology_epoch += 1
+            self._invalidate_tips(edge, edge.start)
+            if parent is not self.root and len(parent.children) == 1:
+                (child,) = parent.children.values()
+                parent.keys.extend(child.keys)
+                parent.length += child.length
+                self._move(child, parent, child.end)
+                parent.children = child.children
+                for grandchild in parent.children.values():
+                    grandchild.parent = parent
+                for tier, index in enumerate(self.indexes):
+                    index.frontier.pop(child, None)
+                    parent.tier_children[tier].discard(child)
+                    parent.tier_children[tier].update(child.tier_children[tier])
+                    self._refresh_presence(parent, tier)
+                return
+            edge = parent
 
-    def _drop_checkpoint(self, cp):
+    def _invalidate_tips(self, edge, cut):
+        for tip in tuple(edge.owners):
+            if tip.units <= cut:
+                continue
+            # An owner at an earlier point in a shared edge is unaffected.
+            if tip.edge is not edge and edge not in self._ancestors(tip.edge):
+                continue
+            self._remove_tip(tip)
+            if self.tips.get(tip.program) is tip:
+                del self.tips[tip.program]
+            if tip.waiting and tip in self.waiting_tips:
+                self.waiting_tips.remove(tip)
+            self._hot_cache = None
+
+    def _ancestors(self, edge):
+        while edge is not self.root:
+            yield edge
+            edge = edge.parent
+
+    def checkpoint_hashes(self, cp):
+        return tuple(
+            chain.from_iterable(
+                edge.keys[: cp.units - edge.start] for edge in reversed(tuple(self._ancestors(cp.edge)))
+            )
+        )
+
+    def full_bindings(self, cp):
+        for node in self._ancestors(cp.edge):
+            for i in range(node.start // self.stride, min(node.end, cp.units) // self.stride):
+                yield node, self.full_group, i
+
+    def _exclusive_trunk(self, cp, dropped):
+        """Find Full slots after the preceding checkpoint, even across edge splits."""
+        stop = cp.units
+        for node in self._ancestors(cp.edge):
+            children = sum(child.checkpoint_count for child in node.children.values())
+            if children > sum(other.edge is not node and node in self._ancestors(other.edge) for other in dropped):
+                break
+            retired = sum(1 << (other.units - node.start - 1) for other in dropped if other.edge is node)
+            live = node.checkpoint_mask & ~retired
+            if node.start + live.bit_length() > stop:
+                break
+            start = node.start + live.bit_length()
+            for i in range(stop // self.stride - 1, start // self.stride - 1, -1):
+                yield node, self.full_group, i
+            if live:
+                break
+            stop = node.start
+
+    def _discard_detached(self, tier, block):
+        index = self.indexes[tier]
+        bid = block.block_id
+        if block.is_null or bid in self.slots[tier]:
+            return
+        if block.ref_cnt or bid in index.pool._reuse_watchers:
+            if bid not in index.invalid:
+                index.invalid.add(bid)
+                index.pool.hide_hybrid_hashes(block)
+                index.revision += 1
+        elif block.block_hash is not None or bid in index.pool.cached_block_hashes_by_block:
+            index.pool.discard_hybrid_hash(block)
+
+    def _unbind(self, tier, binding, block, detached):
+        owner, group, pos = binding
+        if isinstance(owner, HybridCheckpoint):
+            self._sparse(owner, (group, pos), block, tier, remove=True)
+            if tier and not self.copies(tier, binding):
+                self._mark_dirty(owner)
+        else:
+            self._bind(owner, group, pos, block, tier, remove=True)
+            if tier and self.mamba and group == self.full_group and not self.copies(tier, binding):
+                for cp in self._dependent_checkpoints(owner, pos * self.stride):
+                    self._mark_dirty(cp)
+        detached.add((tier, block.block_id, self.indexes[tier].generations[block.block_id]))
+
+    def _dependent_checkpoints(self, edge, cut):
+        stack = [edge]
+        while stack:
+            node = stack.pop()
+            if not node.checkpoint_count:
+                continue
+            yield from (cp for cp in node.sparse_checkpoints.values() if cp.units > cut)
+            stack.extend(node.children.values())
+
+    def _drop_checkpoint(self, cp, *, reap=True, detached=None, trims=None):
+        if cp not in self.checkpoints:
+            return
+        standalone = detached is None
+        if standalone:
+            detached, trims = set(), set()
+        trunk = tuple(self._exclusive_trunk(cp, {cp})) if reap else ()
         edge = cp.edge
         del edge.sparse_checkpoints[cp.units]
-        bit = 1 << (cp.units - edge.start - 1)
-        edge.checkpoint_mask &= ~bit
+        edge.checkpoint_mask &= ~(1 << (cp.units - edge.start - 1))
         self.checkpoints.remove(cp)
-        ancestor = edge
-        while ancestor is not self.root:
-            ancestor.checkpoint_count -= 1
-            ancestor = ancestor.parent
-        # A later checkpoint or a fork still needs the Full span.
-        reap_full = not edge.children and edge.checkpoint_mask < bit
-        previous = edge.start + (edge.checkpoint_mask & (bit - 1)).bit_length()
-        blocks = []
-        for pos, pair in cp.sparse_deps.items():
-            for tier, block in enumerate(pair):
-                if block is not None:
-                    self._sparse(cp, pos, None, tier)
-                    if block.block_id not in self.slots[tier]:
-                        blocks.append((tier, block))
-        if reap_full:
-            for tier, groups in enumerate((edge.full_device, edge.full_host)):
-                for i in range(previous // self.stride, cp.units // self.stride):
-                    if (block := groups[self.full_group][i - edge.start // self.stride]) is not None:
-                        self._bind(edge, self.full_group, i, block, tier, remove=True)
-                        blocks.append((tier, block))
-        self._trim(edge)
-        for tier, block in blocks:
-            pool = self.tree.host.pool if tier else self.tree.device.pool
-            pool.discard_hybrid_hash(block)
+        cp.orphaned = True
+        self._forget_checkpoint_memberships(cp)
+        for node in self._ancestors(edge):
+            node.checkpoint_count -= 1
+        for group, pos in cp.sparse_deps:
+            binding = cp, group, pos
+            for tier in (0, 1):
+                for block in self.copies(tier, binding):
+                    self._sparse(cp, (group, pos), block, tier, remove=True)
+                    detached.add((tier, block.block_id, self.indexes[tier].generations[block.block_id]))
+        self._flags(cp)
+        edge.accessed = next(self._clock)
+        for binding in trunk:
+            for tier in (0, 1):
+                for block in tuple(self.copies(tier, binding)):
+                    self._unbind(tier, binding, block, detached)
+            trims.add(binding[0])
+        trims.add(edge)
+        self.topology_epoch += 1
+        if standalone:
+            self._finish_removal(detached, trims)
+
+    def _orphan_worklist(self, holes, detached, trims):
+        while holes:
+            edge, group, pos = binding = holes.pop()
+            if self.pending_writeback.get(binding) or any(self.copies(tier, binding) for tier in (0, 1)):
+                continue
+            cut = pos * self.stride
+            self._invalidate_tips(edge, cut)
+            stack = [edge]
+            while stack:
+                node = stack.pop()
+                stack.extend(node.children.values())
+                trims.add(node)
+                for cp in tuple(node.sparse_checkpoints.values()):
+                    if cp.units > cut:
+                        self._drop_checkpoint(cp, reap=False, detached=detached, trims=trims)
+                for tier in (0, 1):
+                    for g, live in tuple(node.present[tier].items()):
+                        if g == -1:
+                            continue
+                        mask = live & (-1 << pos)
+                        while mask:
+                            bit = mask & -mask
+                            mask ^= bit
+                            downstream = node, g, bit.bit_length() - 1
+                            for block in tuple(self.copies(tier, downstream)):
+                                self._unbind(tier, downstream, block, detached)
+
+    def _finish_removal(self, detached, trims):
+        for tier, bid, generation in detached:
+            index = self.indexes[tier]
+            if index.generations[bid] == generation:
+                self._discard_detached(tier, index.pool.blocks[bid])
+        # A leaf trim can merge its sibling into its parent. Only trim nodes
+        # still connected to the tree.
+        for edge in sorted(trims, key=lambda edge: edge.start, reverse=True):
+            if edge.parent is not None and edge.parent.children.get(edge.keys[0]) is edge:
+                self._trim(edge)
 
     def remove(self, tier, block):
-        for owner, group, index in tuple(self.slots[tier].get(block.block_id, ())):
-            if isinstance(owner, CompressedHybridNode):
-                self._bind(owner, group, index, block, tier, remove=True)
-                self._trim(owner)
-            elif owner in self.checkpoints:
-                self._sparse(owner, (group, index), None, tier)
-                if owner.mixed_missing and not owner.storing:
-                    self._drop_checkpoint(owner)
+        self.remove_batch(tier, (block,))
+
+    def remove_batch(self, tier, blocks):
+        detached, trims, holes, sparse = set(), set(), set(), set()
+        for block in blocks:
+            if block.is_null:
+                continue
+            detached.add((tier, block.block_id, self.indexes[tier].generations[block.block_id]))
+            for binding in tuple(self.slots[tier].get(block.block_id, ())):
+                owner, group, _ = binding
+                self._unbind(tier, binding, block, detached)
+                if isinstance(owner, HybridCheckpoint):
+                    sparse.add(owner)
+                elif group == self.full_group:
+                    holes.add(binding)
+                    trims.add(owner)
+        self._orphan_worklist(holes, detached, trims)
+        for cp in sparse:
+            if cp.mixed_missing and not cp.storing:
+                self._drop_checkpoint(cp, detached=detached, trims=trims)
+        self._finish_removal(detached, trims)
+
+    def begin_writeback(self, cp, full_positions):
+        token = cp, cp.generation
+        bindings = {binding for binding in self.full_bindings(cp) if binding[2] in full_positions}
+        self._register_writeback(token, bindings)
+        cp.storing = True
+        return token
+
+    def begin_swa_writeback(self, hashes, full_positions):
+        token = None, next(self._clock)
+        node = self.root
+        bindings = set()
+        while node.end < len(hashes):
+            node = node.children[hashes[node.end]]
+            bindings.update(
+                (node, self.full_group, pos)
+                for pos in range(node.start // self.stride, min(node.end, len(hashes)) // self.stride)
+                if pos in full_positions
+            )
+        self._register_writeback(token, bindings)
+        return token
+
+    def _register_writeback(self, token, bindings):
+        self._pending_paths[token] = bindings
+        for binding in bindings:
+            self.pending_writeback[binding].add(token)
+            self._pending_edges[binding[0]].add(binding)
+        self.topology_epoch += 1
+
+    def can_publish_swa_writeback(self, hashes):
+        node = self.root
+        while node.end < len(hashes):
+            node = node.children.get(hashes[node.end])
+            if node is None or self._match(hashes, node, len(hashes)) != min(node.end, len(hashes)):
+                return False
+            stop = min(node.end, len(hashes))
+            base = node.start // self.stride
+            pending = sum(1 << (binding[2] - base) for binding in self._pending_edges.get(node, ()))
+            if self._reachable(node, stop, node.full_mixed_mask | pending) != stop:
+                return False
+        return True
+
+    def _move_pending(self, old, new):
+        tokens = self.pending_writeback.pop(old)
+        self.pending_writeback[new].update(tokens)
+        refs = self._pending_edges[old[0]]
+        refs.remove(old)
+        if not refs:
+            del self._pending_edges[old[0]]
+        self._pending_edges[new[0]].add(new)
+        for token in tokens:
+            paths = self._pending_paths[token]
+            paths.remove(old)
+            paths.add(new)
+
+    def end_writeback(self, token, *, drained=True):
+        cp, generation = token
+        holes, detached, trims = set(), set(), set()
+        for binding in self._pending_paths.pop(token, ()):
+            guards = self.pending_writeback[binding]
+            guards.remove(token)
+            if not guards:
+                del self.pending_writeback[binding]
+                self._pending_edges[binding[0]].remove(binding)
+                if not self._pending_edges[binding[0]]:
+                    del self._pending_edges[binding[0]]
+                holes.add(binding)
+        if drained and cp is not None and cp.generation == generation:
+            cp.storing = False
+        self._orphan_worklist(holes, detached, trims)
+        if cp is not None and cp in self.checkpoints and cp.mixed_missing:
+            self._drop_checkpoint(cp, detached=detached, trims=trims)
+        self._finish_removal(detached, trims)
+        self.topology_epoch += 1
+
+    def _mark_dirty(self, cp):
+        if cp not in self.checkpoints:
+            return
+        cp.dirty_host = True
+        cp.backup_generation += 1
+        for owner in cp.owners:
+            self._repair[owner].add(cp)
+
+    def _backup_complete(self, cp):
+        cp.dirty_host = not all(pair[1] is not None for pair in cp.sparse_deps.values()) or any(
+            not self.copies(1, binding) for binding in self.full_bindings(cp)
+        )
+        if not cp.dirty_host:
+            for owner in cp.owners:
+                if owner in self._repair:
+                    self._repair[owner].discard(cp)
+                    if not self._repair[owner]:
+                        del self._repair[owner]
 
     def reset_tier(self, tier):
         self.sync_waiting_tips(())
         self._waiter_hot.clear()
-        pool = self.tree.host.pool if tier else self.tree.device.pool
-        for slot in tuple(self.slots[tier]):
-            self.remove(tier, pool.blocks[slot])
+        pool = self.indexes[tier].pool
+        self.remove_batch(tier, (pool.blocks[slot] for slot in tuple(self.slots[tier])))
         self._changed(tier)
+
+
+class _HybridEvictionSearch:
+    """Shadow the tier's leaf frontier and evaluate the same closures the pool commits."""
+
+    def __init__(self, tree, tier, protected, repins, policy):
+        self.tree, self.tier = tree, tier
+        self.index = tree.indexes[tier]
+        self.protected = protected | repins
+        self.policy = policy
+        self.selected = []
+        self.bundles = []
+        self.removed = set()
+        self.dropped = set()
+        self.frontier = dict(self.index.frontier)
+        self.masks = {}
+        self.pruned = set()
+        self.full_holes = {}
+        self.swa_holes = {}
+        self.sparse_holes = {}
+        self.price = 0.0
+
+    def available(self, block, *, watched=False):
+        bid = block.block_id
+        return (
+            (bid in self.index.ready or watched and bid in self.index.watched)
+            and bid not in self.protected
+            and bid not in self.removed
+        )
+
+    def copies(self, tier, binding):
+        return tuple(
+            block
+            for block in self.tree.copies(tier, binding)
+            if (tier, binding, block.block_id) not in self.removed_copies
+        )
+
+    def available_ids(self, ids, count):
+        return tuple(islice((bid for bid in ids if bid not in self.protected and bid not in self.removed), count))
+
+    def bind_loss(self, tier, binding, removed):
+        return all((tier, binding, block.block_id) in removed for block in self.copies(tier, binding))
+
+    def closure(self, block):
+        tree, tier = self.tree, self.tier
+        dependencies = list(tree.slots[tier].get(block.block_id, ()))
+        lost = {(tier, ref, block.block_id) for ref in dependencies}
+        dropped = set()
+        visited = set()
+
+        def add(binding):
+            for side in (tier, 1 - tier):
+                for copy in self.copies(side, binding):
+                    key = side, binding, copy.block_id
+                    if key not in lost:
+                        lost.add(key)
+                        dependencies.append(binding)
+
+        while dependencies:
+            binding = dependencies.pop()
+            if binding in visited or not all(self.bind_loss(side, binding, lost) for side in (0, 1)):
+                continue
+            visited.add(binding)
+            owner, group, pos = binding
+            if isinstance(owner, HybridCheckpoint):
+                if owner.storing or owner in dropped or owner in self.dropped:
+                    continue
+                dropped.add(owner)
+                for g, i in owner.sparse_deps:
+                    add((owner, g, i))
+                for full in tree._exclusive_trunk(owner, self.dropped | dropped):
+                    add(full)
+            elif group == tree.full_group and binding not in tree.pending_writeback:
+                stack = [owner]
+                while stack:
+                    edge = stack.pop()
+                    stack.extend(edge.children.values())
+                    for cp in edge.sparse_checkpoints.values():
+                        if cp.units > pos * tree.stride and cp not in self.dropped:
+                            dropped.add(cp)
+                            for g, i in cp.sparse_deps:
+                                add((cp, g, i))
+                    for side in (0, 1):
+                        for g, mask in edge.present[side].items():
+                            if g == -1:
+                                continue
+                            mask &= -1 << pos
+                            while mask:
+                                bit = mask & -mask
+                                mask ^= bit
+                                add((edge, g, bit.bit_length() - 1))
+        for side, _, bid in lost:
+            index = tree.indexes[side]
+            if index.pool.blocks[bid].ref_cnt or (side == tier and bid in self.protected):
+                return None
+            if side != tier and bid in index.pool.hybrid_protected:
+                return None
+        return lost, dropped
+
+    def changes(self, lost):
+        tree, tier = self.tree, self.tier
+        touched = {ref for side, ref, _ in lost if self.bind_loss(side, ref, lost)}
+        full, swa, sparse = self.full_holes.copy(), self.swa_holes.copy(), self.sparse_holes.copy()
+        owners, backed = set(), set()
+        for binding in touched:
+            owner, group, pos = binding
+            if isinstance(owner, HybridCheckpoint):
+                edge, end = owner.edge, owner.units
+            else:
+                edge, end = owner, (pos + 1) * tree.stride
+            tips = {
+                tip
+                for tip in edge.owners
+                if end <= tip.units
+                and (not isinstance(owner, HybridCheckpoint) or tip.units == end)
+                and (group not in tree.bands or pos >= tip.units // tree.stride - tree.bands[group])
+            }
+            if not self.bind_loss(tier, binding, lost):
+                continue
+            if not self.bind_loss(1 - tier, binding, lost):
+                backed.update(tips)
+                continue
+            owners.update(tips)
+            if isinstance(owner, HybridCheckpoint):
+                sparse[edge] = sparse.get(edge, 0) | (1 << (end - edge.start - 1))
+            elif group in tree.windows:
+                key = edge, group
+                swa[key] = swa.get(key, 0) | (1 << (pos - edge.start // tree.stride))
+            else:
+                full[edge] = full.get(edge, 0) | (1 << (pos - edge.start // tree.stride))
+        return full, swa, sparse, owners, backed
+
+    def price_change(self, changes):
+        tree, policy = self.tree, self.policy
+        if policy is None:
+            return 0.0
+        full, swa, sparse, owners, backed = changes
+        transfer = policy.physical.transfer(1, tree.tree.page_size, "h2d")
+        prefill = policy.physical.prefill
+        horizon = policy.h_hbm
+        price = max((tree._hit_probability(tip, policy, horizon) for tip in backed), default=0.0)
+        price *= 1.0 if self.tier else transfer
+        if owners:
+            horizon = policy.h_as
+            largest = 0.0
+            for tip in owners:
+                hit = tree._hit_probability(tip, policy, horizon)
+                if not hit:
+                    continue
+                if tree.mamba:
+                    loss = tree._mamba_cliff(
+                        tip.edge, tip.units, full, sparse, prefill, before=(self.full_holes, self.sparse_holes)
+                    )
+                else:
+                    loss = tree._swa_cliff(
+                        tip.edge, tip.units, swa, prefill, full=full, before=(self.full_holes, self.swa_holes)
+                    )
+                largest = max(largest, hit * max(0.0, loss - (transfer if self.tier else 0.0)))
+            price += largest
+        return price
+
+    def rank(self, block, priority=None):
+        tree, tier = self.tree, self.tier
+        refs = tree.slots[tier].get(block.block_id, ())
+        if priority is None:
+            priority = 1 if all(self.copies(1 - tier, binding) for binding in refs) else 2
+        result = self.closure(block)
+        if result is None:
+            return None
+        lost, dropped = result
+        collateral = {
+            bid
+            for side, _, bid in lost
+            if side == tier
+            and bid in self.index.ready
+            and bid != block.block_id
+            and all(
+                (tier, ref, bid) in lost or (tier, ref, bid) in self.removed_copies for ref in tree.slots[tier][bid]
+            )
+        }
+        ids = (block.block_id, *sorted(collateral))
+        changes = self.changes(lost)
+        price = self.price_change(changes) if priority in (1, 2, 3) else 0.0
+        edge, depth = min(
+            (
+                (owner.edge, owner.units) if isinstance(owner, HybridCheckpoint) else (owner, (pos + 1) * tree.stride)
+                for owner, _, pos in refs
+            ),
+            key=lambda item: (item[0].accessed, -item[1]),
+            default=(tree.root, 0),
+        )
+        return (priority, price / len(ids), edge.accessed, -depth, block.block_id), price, ids, lost, dropped, changes
+
+    def redundant(self):
+        tree, tier = self.tree, self.tier
+        for bid in self.index.redundant:
+            block = self.index.pool.blocks[bid]
+            if self.available(block) and all(
+                binding in tree.replicas[tier]
+                and any(
+                    other is not block
+                    and other.block_hash == block.block_hash
+                    and other.block_hash_num_tokens == block.block_hash_num_tokens
+                    for other in self.copies(tier, binding)
+                )
+                for binding in tree.slots[tier][bid]
+            ):
+                yield block
+
+    def expired_swa(self):
+        tree = self.tree
+        if not tree.windows:
+            return
+        for (edge, group), mask in self.index.ready_masks.items():
+            if group not in tree.windows:
+                continue
+            # Ownerless paths still retain a band at their published endpoint.
+            band = tree.bands[group]
+            for tip in edge.owners:
+                end = tip.units // tree.stride
+                if tip.edge is edge or edge in tree._ancestors(tip.edge):
+                    mask &= ~(((1 << min(band, end)) - 1) << max(0, end - band))
+            if not edge.owners:
+                mask &= (1 << max(0, edge.end // tree.stride - band)) - 1
+            mask &= self.masks.get(edge, edge.present[self.tier]).get(group, 0)
+            while mask:
+                bit = mask & -mask
+                mask ^= bit
+                binding = edge, group, bit.bit_length() - 1
+                block = next((b for b in self.copies(self.tier, binding) if self.available(b)), None)
+                if block is not None and all(ref == binding for ref in tree.slots[self.tier][block.block_id]):
+                    yield block
+                    break
+
+    def trailing(self, edge):
+        tree, tier = self.tree, self.tier
+        masks = self.masks.get(edge, edge.present[tier])
+        if not masks:
+            return
+        depth = max(mask.bit_length() if g == -1 else mask.bit_length() * tree.stride for g, mask in masks.items())
+        for group in (-1, *tree.windows, tree.full_group):
+            mask = masks.get(group, 0)
+            if not mask or mask.bit_length() * (1 if group == -1 else tree.stride) != depth:
+                continue
+            if group == -1:
+                cp = edge.sparse_checkpoints[depth]
+                yield from ((cp, g, pos) for g, pos in cp.sparse_deps)
+            else:
+                yield edge, group, mask.bit_length() - 1
+
+    def unowned_full(self):
+        tree = self.tree
+        if not tree.mamba:
+            return
+        for edge in self.frontier:
+            for binding in self.trailing(edge):
+                if binding[1] != tree.full_group:
+                    continue
+                for block in self.copies(self.tier, binding):
+                    if self.available(block) and all(
+                        isinstance(node, CompressedHybridNode)
+                        and group == tree.full_group
+                        and ref not in tree.pending_writeback
+                        and not (node.checkpoint_mask >> max(0, (pos + 1) * tree.stride - node.start - 1))
+                        and not any(child.checkpoint_count for child in node.children.values())
+                        for ref in tree.slots[self.tier][block.block_id]
+                        for node, group, pos in (ref,)
+                    ):
+                        yield block
+
+    def choose(self):
+        for candidates in (self.unowned_full(), self.expired_swa(), self.redundant()):
+            for block in candidates:
+                if (row := self.rank(block, 0)) is not None:
+                    return row
+        best = None
+        for edge in self.frontier:
+            edge_best = None
+            for binding in self.trailing(edge):
+                sparse = binding[1] != self.tree.full_group
+                if not sparse and edge_best is not None and edge_best[0][0] == 1:
+                    break
+                for block in self.copies(self.tier, binding):
+                    if not self.available(block):
+                        continue
+                    row = self.rank(block)
+                    if row is not None and (edge_best is None or row[0] < edge_best[0]):
+                        edge_best = row
+            if edge_best is not None and (best is None or edge_best[0] < best[0]):
+                best = edge_best
+        if best is None:
+            for bid in self.index.watched:
+                block = self.index.pool.blocks[bid]
+                if self.available(block, watched=True) and (row := self.rank(block, 3)) is not None:
+                    return row
+        return best
+
+    def remove_from_frontier(self, lost):
+        tree, tier = self.tree, self.tier
+        for binding in {binding for side, binding, _ in lost if side == tier}:
+            if self.copies(tier, binding):
+                continue
+            owner, group, pos = binding
+            if isinstance(owner, HybridCheckpoint):
+                if any(self.copies(tier, (owner, g, i)) for g, i in owner.sparse_deps):
+                    continue
+                edge, group, pos = owner.edge, -1, owner.units - 1
+            else:
+                edge = owner
+            masks = self.masks.setdefault(edge, edge.present[tier].copy())
+            mask = masks.get(group, 0) & ~(1 << pos)
+            if mask:
+                masks[group] = mask
+            else:
+                masks.pop(group, None)
+            while edge is not tree.root and not (edge.tier_children[tier] - self.pruned):
+                if self.masks.get(edge, edge.present[tier]):
+                    self.frontier[edge] = None
+                    break
+                self.frontier.pop(edge, None)
+                self.pruned.add(edge)
+                edge = edge.parent
+
+    def run(self, count):
+        self.removed_copies = set()
+        for slots in (self.index.unused, self.index.unindexed_hashed):
+            self.selected.extend(self.available_ids(slots, count - len(self.selected)))
+            if len(self.selected) == count:
+                return True
+        while len(self.selected) < count:
+            candidate = self.choose()
+            if candidate is None:
+                return False
+            _, price, ids, lost, dropped, changes = candidate
+            remote = self.tree.indexes[1 - self.tier]
+            self.bundles.append(
+                _HybridEvictionBundle(
+                    len(self.selected),
+                    ids,
+                    frozenset(bid for side, _, bid in lost if side == self.tier),
+                    tuple({(bid, remote.generations[bid]) for side, _, bid in lost if side != self.tier}),
+                )
+            )
+            self.selected.extend(ids[: count - len(self.selected)])
+            self.price += price
+            self.removed.update(ids)
+            self.removed_copies.update(lost)
+            self.dropped.update(dropped)
+            self.full_holes, self.swa_holes, self.sparse_holes = changes[:3]
+            self.remove_from_frontier(lost)
+        return True
 
 
 class HiRadix:

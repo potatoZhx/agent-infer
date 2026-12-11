@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING
 
+from vllm.distributed.kv_events import AllBlocksCleared
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -17,6 +18,8 @@ from vllm.v1.core.kv_cache_utils import (
     make_block_hash_with_group_id,
 )
 
+from agentinfer.agentcache.mori.hiradix import HybridTierIndex
+
 if TYPE_CHECKING:
     from agentinfer.agentcache.mori.hiradix import _TierIndex
 
@@ -24,11 +27,13 @@ if TYPE_CHECKING:
 class MoriBlockPool(BlockPool):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._tier_index: _TierIndex | None = None
+        self._tier_index: _TierIndex | HybridTierIndex | None = None
         self._hiradix_owns_prefix_index = False
-        self.hybrid_index = None
-        self.hybrid_tier = 0
         self.hybrid_protected = frozenset()
+
+    @property
+    def hybrid_tier_index(self) -> HybridTierIndex | None:
+        return self._tier_index if isinstance(self._tier_index, HybridTierIndex) else None
 
     @property
     def hiradix_index(self) -> _TierIndex | None:
@@ -38,7 +43,15 @@ class MoriBlockPool(BlockPool):
         """Use HiRadix even when a dense native path asks for an exact page."""
         index = self.hiradix_index
         if index is None:
-            return super().get_cached_block(block_hash, kv_cache_group_ids)
+            if self.hybrid_tier_index is None:
+                return super().get_cached_block(block_hash, kv_cache_group_ids)
+            blocks = []
+            for group in kv_cache_group_ids:
+                block = self._hybrid_cached_copy(make_block_hash_with_group_id(block_hash, group), published=True)
+                if block is None:
+                    return None
+                blocks.append(block)
+            return blocks
         page = index.tree.pages.get(block_hash)
         if page is None:
             return None
@@ -53,6 +66,8 @@ class MoriBlockPool(BlockPool):
         return blocks
 
     def get_exact_cached_block(self, block_hash: BlockHash, group: int, tokens: int) -> KVCacheBlock | None:
+        if self.hybrid_tier_index is not None:
+            return self._hybrid_cached_copy(make_block_hash_with_group_id(block_hash, group), tokens=tokens)
         blocks = self.get_cached_block(block_hash, [group])
         if blocks:
             (block,) = blocks
@@ -67,7 +82,12 @@ class MoriBlockPool(BlockPool):
         self, block_hash_with_group_id: BlockHashWithGroupId, block: KVCacheBlock, num_tokens: int | None
     ) -> None:
         if self.hiradix_index is None:
+            hybrid = self.hybrid_tier_index
+            if hybrid is not None and block.is_null:
+                return
             super()._insert_block_hash(block_hash_with_group_id, block, num_tokens)
+            if hybrid is not None:
+                hybrid.classify(block)
             return
         # Native allocation and DMA use the identity attached to each page.
         # Only HiRadix exposes the identity to shared prefix lookups.
@@ -78,7 +98,16 @@ class MoriBlockPool(BlockPool):
 
     def _remove_cached_block_hashes(self, block: KVCacheBlock) -> list[BlockHashWithGroupId]:
         if self.hiradix_index is None:
-            return super()._remove_cached_block_hashes(block)
+            index = self.hybrid_tier_index
+            if index is not None and block.block_id in self._reuse_watchers:
+                self._notify_reuse([block])
+            removed = super()._remove_cached_block_hashes(block)
+            if index is not None and removed:
+                if block.block_id in index.tree.slots[index.tier]:
+                    index.tree.remove(index.tier, block)
+                index.invalid.discard(block.block_id)
+                index.identity_changed(block)
+            return removed
         hashes = [block.block_hash] if block.block_hash is not None else []
         hashes.extend(self.cached_block_hashes_by_block.pop(block.block_id, ()))
         block.reset_hash()
@@ -87,11 +116,50 @@ class MoriBlockPool(BlockPool):
     def get_indexed_copy(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
         index = self.hiradix_index
         if index is None:
+            if self.hybrid_tier_index is not None:
+                return self._hybrid_cached_copy(key)
             return self.cached_block_hash_to_block.get_one_block(key)
         page = index.tree.pages.get(get_block_hash(key))
         if page is None:
             return None
         return next((block for block in index.replicas(page).values() if block.block_hash == key), None)
+
+    def _hybrid_cached_copy(self, key, *, published=False, tokens=None):
+        index = self.hybrid_tier_index
+        copies = self.cached_block_hash_to_block._cache.get(key)
+        if copies is None:
+            return None
+        candidates = copies.values() if isinstance(copies, dict) else (copies,)
+        return next(
+            (
+                block
+                for block in candidates
+                if block.block_id not in index.invalid
+                and (tokens is None or block.block_hash == key and block.block_hash_num_tokens == tokens)
+                and (
+                    not published
+                    and block.block_id not in index.tree.slots[index.tier]
+                    or index.tree.visible_identity(index.tier, block, key)
+                )
+            ),
+            None,
+        )
+
+    def move_block_hashes(self, src_block: KVCacheBlock, dst_block: KVCacheBlock) -> None:
+        index = self.hybrid_tier_index
+        if index is None:
+            super().move_block_hashes(src_block, dst_block)
+            return
+        assert src_block.pool is self and dst_block.pool is self
+        assert dst_block.block_id not in index.tree.slots[index.tier]
+        self._notify_reuse([src_block, dst_block])
+        assert dst_block.block_hash is None and dst_block.block_id not in self.cached_block_hashes_by_block
+        tokens = src_block.block_hash_num_tokens
+        for key in super()._remove_cached_block_hashes(src_block):
+            super()._insert_block_hash(key, dst_block, num_tokens=tokens)
+        index.identity_changed(dst_block)
+        index.tree.move_bindings(index.tier, src_block, dst_block)
+        index.identity_changed(src_block)
 
     def get_usage(self) -> float:
         index = self.hiradix_index
@@ -101,37 +169,71 @@ class MoriBlockPool(BlockPool):
         # HiCache reports capacity less both unused and evictable KV.
         return (capacity - len(index.ready)) / capacity
 
+    def hide_hybrid_hashes(self, block: KVCacheBlock) -> None:
+        """Unpublish a detached identity while its physical lease is still live."""
+        keys = list(self.cached_block_hashes_by_block.get(block.block_id, ()))
+        if block.block_hash is not None:
+            keys.insert(0, block.block_hash)
+        removed = [key for key in keys if self.cached_block_hash_to_block.pop(key, block.block_id) is not None]
+        self._emit_block_removed_events(removed)
+
     def discard_hybrid_hash(self, block: KVCacheBlock) -> None:
+        index = self.hybrid_tier_index
+        assert not block.ref_cnt and block.block_id not in self._reuse_watchers
         super()._maybe_evict_cached_block(block)
+        if index is not None:
+            index.invalid.discard(block.block_id)
+            index.identity_changed(block)
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
-        evicted = super()._maybe_evict_cached_block(block)
-        if self.hybrid_index is not None:
-            self.hybrid_index.remove(self.hybrid_tier, block)
-        return evicted
+        index = self.hybrid_tier_index
+        if index is None:
+            return super()._maybe_evict_cached_block(block)
+        bid = block.block_id
+        if (
+            block.ref_cnt == 1
+            and bid not in index.tree.slots[index.tier]
+            and bid not in index.invalid
+            and bid not in self._reuse_watchers
+        ):
+            # vLLM reuses private align-mode Mamba scratch after dropping its
+            # transient native hash. Public evict_blocks uses the tree path.
+            return super()._maybe_evict_cached_block(block)
+        had_hash = block.block_hash is not None
+        index.tree.remove(index.tier, block)
+        return had_hash and block.block_hash is None
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         index = self._tier_index
         if index is None:
-            if not self.hybrid_protected or not num_blocks:
-                return super().get_new_blocks(num_blocks)
-            selected = []
-            cursor = self.free_block_queue.fake_free_list_head.next_free_block
-            while len(selected) < num_blocks and cursor is not None and cursor.next_free_block is not None:
-                if cursor.block_id not in self.hybrid_protected:
-                    selected.append(cursor)
-                cursor = cursor.next_free_block
-            if len(selected) != num_blocks:
-                raise ValueError("MORI hybrid allocation exceeds unprotected free slots")
-            for block in selected:
+            return super().get_new_blocks(num_blocks)
+        if isinstance(index, HybridTierIndex):
+            if not num_blocks:
+                return []
+            if not 0 < num_blocks <= self.get_num_free_blocks():
+                index.clear()
+                raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
+            try:
+                ids = index.allocation_ids(num_blocks)
+            except ValueError:
+                index.clear()
+                raise
+            blocks = [self.blocks[bid] for bid in ids]
+            for block in blocks:
+                assert index.physical_free(block)
                 self.free_block_queue.remove(block)
-            self._notify_reuse(selected)
-            for block in selected:
-                self._maybe_evict_cached_block(block)
-                block.ref_cnt += 1
+                index.classify(block)
+            if self._reuse_watchers:
+                self._notify_reuse(blocks)
+            for block in blocks:
+                if block.block_hash is not None or block.block_id in index.invalid:
+                    self.discard_hybrid_hash(block)
+                block.ref_cnt = 1
+                index.identity_changed(block)
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
-            return selected
+            index.allocation_finished()
+            return blocks
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
@@ -176,6 +278,17 @@ class MoriBlockPool(BlockPool):
         if index is None:
             super().unpin_blocks(blocks, on_reuse)
             return
+        if isinstance(index, HybridTierIndex):
+            for block in blocks:
+                if block.is_null:
+                    continue
+                if block.pool is not self:
+                    block.pool.unpin_blocks([block], on_reuse)
+                    continue
+                assert block.ref_cnt > 0
+                self._reuse_watchers.setdefault(block.block_id, on_reuse)
+                self.free_blocks([block])
+            return
         released: list[KVCacheBlock] = []
         for block in blocks:
             assert block.ref_cnt > 0 and not block.is_null
@@ -202,13 +315,23 @@ class MoriBlockPool(BlockPool):
         """
         index = self._tier_index
         if index is None:
-            if self.hybrid_index is not None:
-                # Native managers can pad skipped positions without touching the null sentinel.
-                blocks = [block for block in blocks if not block.is_null]
-                for block in blocks:
-                    if not block.ref_cnt:
-                        self.hybrid_index.pin_changed(self.hybrid_tier, block, ready=False)
             super().touch(blocks)
+            return
+        if isinstance(index, HybridTierIndex):
+            for block in blocks:
+                if block.is_null:
+                    continue
+                if block.pool is not self:
+                    block.pool.touch([block])
+                    continue
+                if block.ref_cnt == 0:
+                    self.free_block_queue.remove(block)
+                    block.ref_cnt = 1
+                    index.tree.pin_changed(index.tier, block, ready=False)
+                else:
+                    block.ref_cnt += 1
+                if self.metrics_collector:
+                    self.metrics_collector.on_block_accessed(block)
             return
         for block in blocks:
             # ref_cnt=0 means this block is in the free list (i.e. eviction
@@ -231,14 +354,27 @@ class MoriBlockPool(BlockPool):
         """
         index = self._tier_index
         if index is None:
-            if self.hybrid_index is None:
-                super().free_blocks(ordered_blocks)
-                return
-            blocks = [block for block in ordered_blocks if not block.is_null]
-            super().free_blocks(blocks)
-            for block in blocks:
-                if not block.ref_cnt and block.pool is self:
-                    self.hybrid_index.pin_changed(self.hybrid_tier, block, ready=True)
+            super().free_blocks(ordered_blocks)
+            return
+        if isinstance(index, HybridTierIndex):
+            released = []
+            for block in ordered_blocks:
+                if block.is_null:
+                    continue
+                if block.pool is not self:
+                    block.pool.free_blocks([block])
+                    continue
+                assert block.ref_cnt > 0
+                block.ref_cnt -= 1
+                if block.ref_cnt == 0:
+                    released.append(block)
+            if released:
+                self.free_block_queue.append_n(released)
+                for block in released:
+                    if block.block_id in index.invalid and block.block_id not in self._reuse_watchers:
+                        self.discard_hybrid_hash(block)
+                    else:
+                        index.tree.pin_changed(index.tier, block, ready=True)
             return
         # Identify blocks with hash (LRU cache) and without it (never match APC)
         blocks_to_evict_last = []
@@ -269,6 +405,9 @@ class MoriBlockPool(BlockPool):
             pool.free_blocks(blocks)
 
     def evict_blocks(self, block_ids: set[int], *, order: Iterable[int] | None = None) -> None:
+        if (hybrid := self.hybrid_tier_index) is not None:
+            hybrid.tree.remove_batch(hybrid.tier, (self.blocks[bid] for bid in block_ids))
+            return
         super().evict_blocks(block_ids)
         if (index := self._tier_index) is not None:
             for block_id in block_ids if order is None else order:
@@ -276,13 +415,36 @@ class MoriBlockPool(BlockPool):
                     index.on_block_removed(block_id)
 
     def reset_prefix_cache(self) -> bool:
+        if (hybrid := self.hybrid_tier_index) is not None:
+            if self.get_num_free_blocks() != len(self.blocks) - 1:
+                return super().reset_prefix_cache()
+            self._notify_reuse([self.blocks[bid] for bid in self._reuse_watchers])
+            hybrid.clear()
+            event_start = len(self.kv_event_queue) if self.enable_kv_cache_events else 0
+            hybrid.tree.reset_tier(hybrid.tier)
+            for bid in (*hybrid.unindexed_hashed, *hybrid.watched):
+                self.discard_hybrid_hash(self.blocks[bid])
+            if self.metrics_collector:
+                self.metrics_collector.reset()
+            if self.enable_kv_cache_events:
+                del self.kv_event_queue[event_start:]
+                self.kv_event_queue.append(AllBlocksCleared())
+            return True
         if not super().reset_prefix_cache():
             return False
         if (index := self._tier_index) is not None:
             index.on_cache_reset()
-        if self.hybrid_index is not None:
-            self.hybrid_index.reset_tier(self.hybrid_tier)
         return True
+
+    def bind_hybrid_index(self, index: HybridTierIndex) -> None:
+        if self._tier_index is not None or index.pool is not self:
+            raise RuntimeError("invalid Hybrid tier binding for the physical block pool")
+        self._tier_index = index
+
+    def unbind_hybrid_index(self, index: HybridTierIndex) -> None:
+        if self._tier_index is index:
+            index.clear()
+            self._tier_index = None
 
     def bind_hiradix_index(self, index: _TierIndex, *, authoritative: bool = False) -> None:
         if self._tier_index is index:

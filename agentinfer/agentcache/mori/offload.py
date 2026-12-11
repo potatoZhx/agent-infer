@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.logger import init_logger
-from vllm.v1.core.kv_cache_utils import BlockHashWithGroupId, make_block_hash_with_group_id
+from vllm.v1.core.kv_cache_utils import BlockHashWithGroupId
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
@@ -81,6 +81,8 @@ class HybridWriteback:
     destination: list[KVCacheBlock]
     retained: list[KVCacheBlock]
     keys: list[tuple[BlockHashWithGroupId, int]]
+    guard: tuple[HybridCheckpoint, int]
+    backup_generation: int
     cursor: int = 0
     pending: int = 0
     failed: bool = False
@@ -93,6 +95,7 @@ class SWAWriteback:
     positions: tuple[tuple[int, int, BlockHashWithGroupId, int], ...]
     source: list[KVCacheBlock]
     destination: list[KVCacheBlock]
+    guard: tuple[None, int]
     cursor: int = 0
     pending: int = 0
     failed: bool = False
@@ -148,63 +151,71 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         state = self._reqs_to_load.get(request_id)
         return () if state is None else state.transfer_meta.gpu_block_ids
 
-    def hybrid_inflight_loads(self) -> tuple[int, int]:
-        pending, abandoned = self._reqs_to_load, self._abandoned_reqs_to_load
-        slots = sum(
-            len(state.transfer_meta.gpu_block_ids) for loads in (pending, abandoned) for state in loads.values()
-        )
-        return len(pending) + len(abandoned), slots
-
     def queue_hybrid_checkpoint(self, request, checkpoint, tables) -> bool:
         hybrid = self.hybrid
+        if checkpoint not in hybrid.checkpoints or checkpoint.orphaned:
+            return False
         if checkpoint.storing:
             return True
-        if checkpoint.program in hybrid.tree.forced_cold_programs:
+        if request_program(request) in hybrid.tree.forced_cold_programs:
             return False
         pool, gpu = self.cpu_block_pool, self._gpu_block_pool
         keys, locate, source, retained = [], [], [], []
+        hashes = hybrid.checkpoint_hashes(checkpoint)
         host_tables = tuple([None] * len(group) for group in tables)
         for g in (*hybrid.sparse_groups, *hybrid.full_groups):
-            size = hybrid.managers[g].block_size
             for i, block in enumerate(tables[g]):
-                if block.is_null:
+                if block is None or block.is_null:
                     continue
-                tokens = (i + 1) * size
-                key = make_block_hash_with_group_id(request.block_hashes[tokens // hybrid.hash_size - 1], g)
-                if (copy := pool.get_indexed_copy(key)) is not None:
+                key, tokens = hybrid.block_key(hashes, g, i)
+                copy = (
+                    block
+                    if block.pool is pool
+                    else pool.get_exact_cached_block(hashes[tokens // hybrid.hash_size - 1], g, tokens)
+                )
+                if copy is not None:
                     host_tables[g][i] = copy
                     retained.append(copy)
-                else:
+                elif block.pool is gpu and block.block_id not in gpu.hybrid_tier_index.invalid:
                     keys.append((key, tokens))
                     locate.append((g, i))
                     source.append(block)
+                else:
+                    return False
         if not source:
-            hybrid.publish(request, checkpoint.units * hybrid.hash_size, host_tables, tier=1, cp=checkpoint)
+            hybrid.publish(request, checkpoint.covered_tokens, host_tables, tier=1, cp=checkpoint)
             return True
         if self.slot_bytes > self.writeback_bytes:
             return False
         retained_refs = {block.block_id: (block, block.ref_cnt) for block in retained}
         source_refs = {block.block_id: (block, block.ref_cnt) for block in source}
+        guard = None
+        destination = None
         try:
             pool.touch(retained)
-            if len(source) > pool.get_num_free_blocks():
-                pool.free_blocks(retained)
-                return False
-            checkpoint.storing = True
             gpu.touch(source)
+            guard = hybrid.begin_writeback(checkpoint, {pos for group, pos in locate if group == hybrid.full_group})
+            plan = hybrid.plan_eviction(1, len(source), protected=pool.hybrid_protected)
+            if plan is None:
+                return False
+            hybrid.prepare(plan)
             destination = pool.get_new_blocks(len(source))
-        except BaseException:
-            pool.free_blocks(
-                block for block, refs in reversed(retained_refs.values()) for _ in range(block.ref_cnt - refs)
-            )
-            gpu.free_blocks(
-                block for block, refs in reversed(source_refs.values()) for _ in range(block.ref_cnt - refs)
-            )
-            checkpoint.storing = False
-            raise
+        finally:
+            pool.hybrid_tier_index.clear()
+            if destination is None:
+                pool.free_blocks(
+                    block for block, refs in reversed(retained_refs.values()) for _ in range(block.ref_cnt - refs)
+                )
+                gpu.free_blocks(
+                    block for block, refs in reversed(source_refs.values()) for _ in range(block.ref_cnt - refs)
+                )
+                if guard is not None:
+                    hybrid.end_writeback(guard)
         for (g, i), block in zip(locate, destination, strict=True):
             host_tables[g][i] = block
-        job = HybridWriteback(request, checkpoint, host_tables, source, destination, retained, keys)
+        job = HybridWriteback(
+            request, checkpoint, host_tables, source, destination, retained, keys, guard, checkpoint.backup_generation
+        )
         self._hybrid_writes.append(job)
         self._hybrid_jobs.add(checkpoint)
         return True
@@ -223,14 +234,21 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         if not source or len(source) > pool.get_num_free_blocks():
             return
         gpu.touch(source)
+        destination = None
         try:
+            plan = hybrid.plan_eviction(1, len(source), protected=pool.hybrid_protected)
+            if plan is None:
+                return
+            hybrid.prepare(plan)
             destination = pool.get_new_blocks(len(source))
-        except BaseException:
-            gpu.free_blocks(reversed(source))
-            raise
+        finally:
+            pool.hybrid_tier_index.clear()
+            if destination is None:
+                gpu.free_blocks(reversed(source))
         positions = tuple(positions)
         hashes = tuple(request.block_hashes[: endpoint // hybrid.hash_size])
-        job = SWAWriteback(endpoint, hashes, positions, source, destination)
+        guard = hybrid.begin_swa_writeback(hashes, {pos for g, pos, _, _ in positions if g == hybrid.full_group})
+        job = SWAWriteback(endpoint, hashes, positions, source, destination, guard)
         self._hybrid_pending_keys.update(key for _, _, key, _ in positions)
         self._hybrid_writes.append(job)
         self._hybrid_jobs.add(job)
@@ -273,14 +291,18 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         return batch, gpu_ids
 
     def _cancel_hybrid_writeback(self, job):
+        if job.failed:
+            return
         job.failed = True
         self._gpu_block_pool.free_blocks(reversed(job.source[job.cursor :]))
         job.cursor = len(job.source)
+        self.hybrid.end_writeback(job.guard, drained=False)
 
     def _finish_hybrid_writeback(self, job):
         pool = self.cpu_block_pool
         try:
             if isinstance(job, SWAWriteback):
+                job.failed = job.failed or not self.hybrid.can_publish_swa_writeback(job.hashes)
                 if not job.failed:
                     entries = []
                     for (g, i, key, tokens), block in zip(job.positions, job.destination, strict=True):
@@ -288,24 +310,29 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
                         entries.append((g, i, block))
                     entries.sort(key=lambda item: item[1])
                     self.hybrid.publish_swa(job.hashes, job.endpoint, entries, tier=1)
-            elif not job.failed:
+            elif (
+                not job.failed
+                and not job.checkpoint.orphaned
+                and job.checkpoint.generation == job.guard[1]
+                and job.checkpoint.backup_generation == job.backup_generation
+                and not any(block.block_id in pool.hybrid_tier_index.invalid for block in job.retained)
+            ):
                 for block, (key, tokens) in zip(job.destination, job.keys, strict=True):
                     pool._insert_block_hash(key, block, tokens)
-                self.hybrid.publish(
-                    job.request, job.checkpoint.units * self.hybrid.hash_size, job.tables, tier=1, cp=job.checkpoint
-                )
+                self.hybrid.publish(job.request, job.checkpoint.covered_tokens, job.tables, tier=1, cp=job.checkpoint)
+            else:
+                job.failed = True
             if not job.failed:
                 self.hybrid_d2h_blocks += len(job.destination)
         finally:
             if isinstance(job, SWAWriteback):
                 self._hybrid_pending_keys.difference_update(key for _, _, key, _ in job.positions)
                 self._hybrid_jobs.remove(job)
+                self.hybrid.end_writeback(job.guard)
             else:
-                job.checkpoint.storing = False
                 self._hybrid_jobs.remove(job.checkpoint)
                 pool.free_blocks(reversed(job.retained))
-                if job.failed and job.checkpoint.mixed_missing:
-                    self.hybrid._drop_checkpoint(job.checkpoint)
+                self.hybrid.end_writeback(job.guard)
             pool.free_blocks(reversed(job.destination))
 
     def hybrid_pending(self):

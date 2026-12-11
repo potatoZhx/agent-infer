@@ -34,6 +34,7 @@ from agentinfer.agentcache.mori.connector import HybridWorkerMetadata, MoriCPUOf
 from agentinfer.agentcache.mori.hiradix import HybridPrefix
 from agentinfer.agentcache.mori.kv_cache_manager import MoriKVCacheManager
 from agentinfer.agentcache.mori.program_cache import HiRadixProgramCache
+from agentinfer.agentcache.mori.programs import request_program
 from agentinfer.agentcache.mori.schedule_batch import ScheduleBatch
 from agentinfer.agentcache.mori.scheduler import PrefillBatch
 from agentinfer.agentcache.mori.vllm_compat import _require_kv_layout, mori_block_pool_constructor
@@ -469,23 +470,23 @@ def test_hybrid_49k_lookup_and_decode_microbenchmark():
     assert pure_decode_p50 <= 300
 
 
-def test_hybrid_60k_waiters_decode_across_swa_boundaries(monkeypatch):
-    manager, connector = hybrid_engine("gemma", capacity=49000, host_pages=1)
+def test_astra_gate_5_occupied_60k_waiters_decode_across_swa_boundaries(monkeypatch):
+    manager, connector = hybrid_engine("gemma", capacity=62000, host_pages=8)
     owner = configure_owner(manager, connector)
     hybrid, pool = manager.hiradix.hybrid, manager.block_pool
     waiters = []
     for i in range(8):
         offset = 1 + 10000 * i
-        source = hybrid_request(f"history-{i}", 60001, offset=offset)
+        source = hybrid_request(f"history-{i}", 16001, offset=offset)
         # Seed the full-attention chain and retained SWA tail of each history.
-        pages = 60000 // 16
+        pages = 16000 // 16
         entries = []
         for g in range(len(hybrid.managers)):
             first = pages - hybrid.bands.get(g, pages)
             blocks = [pool.null_block] * first + pool.get_new_blocks(pages - first)
             pool.cache_full_blocks(source, blocks, first, pages, 16, g)
             entries.extend((g, pos, blocks[pos]) for pos in range(first, pages))
-        hybrid.publish_swa(source.block_hashes, 60000, iter(sorted(entries, key=lambda entry: entry[1])))
+        hybrid.publish_swa(source.block_hashes, 16000, iter(sorted(entries, key=lambda entry: entry[1])))
         pool.free_blocks(block for _, _, block in entries)
         waiter = hybrid_request(f"waiter-{i}", source.num_tokens, offset=offset)
         waiters.append(waiter)
@@ -496,9 +497,27 @@ def test_hybrid_60k_waiters_decode_across_swa_boundaries(monkeypatch):
         start_hybrid_resident(owner, runner, runner.num_prompt_tokens)
         manager.cache_blocks(runner, runner.num_computed_tokens)
         manager.remove_skipped_blocks(runner.request_id, runner.num_computed_tokens)
+    # Occupy the remaining slots with independently hashed Full histories.
+    # Alternating pinned/cache-resident positions make the free queue fragmented.
+    occupied = sum(not b.is_null and (b.ref_cnt or b.block_hash is not None) > 0 for b in pool.blocks)
+    pages = 60_000 - occupied
+    for i, first in enumerate(range(0, pages, 7000)):
+        n = min(7000, pages - first)
+        filler = hybrid_request(f"fragment-{i}", n * 16 + 1, offset=500_000 + 10_000 * i)
+        physical = pool.get_new_blocks(n)
+        pool.cache_full_blocks(filler, physical, 0, n, 16, 0)
+        hybrid.publish_swa(filler.block_hashes, n * 16, ((0, j, b) for j, b in enumerate(physical)))
+        pool.free_blocks(physical[::2])
+    host = hybrid.indexes[1].pool
+    backing = [
+        next(iter(seed_hybrid_swa(hybrid, waiter, 16000, 1, from_pos=999, only_full=True).values()))
+        for waiter in waiters[:4]
+    ]
+    assert sum(not b.is_null and bool(b.ref_cnt or b.block_hash is not None) for b in pool.blocks) == 60_000
+    forbid_hybrid_scans(monkeypatch, pool, host)
     # Leave decode room while the full waiting prefill commitment cannot fit.
-    manager.watermark_blocks = pool.get_num_free_blocks() - 2000
-    assert all(hybrid.lookup(waiter).L == 60000 for waiter in waiters)
+    manager.watermark_blocks = pool.get_num_free_blocks() - 120
+    assert all(hybrid.lookup(waiter).L == 16000 for waiter in waiters)
 
     native = KVCacheManager.get_computed_blocks
     native_calls = []
@@ -532,16 +551,33 @@ def test_hybrid_60k_waiters_decode_across_swa_boundaries(monkeypatch):
     assert (hybrid.revision, hybrid.pin_epoch) == (revision, pins)
     assert all(r.num_computed_tokens == r.num_prompt_tokens + 32 for r in owner.running)
     assert all(hybrid.confirmed[r.request_id] == 1600 for r in owner.running)
-    hybrid.topology_epoch += 1
-    ranking_us = step()
+    rankings = []
+    for block in backing:
+        host.evict_blocks({block.block_id})
+        rankings.append(step())
+    ranking_us = median(rankings)
     print(
         f"Gemma 60K / 8 waiters: 32-step decode median {median(decode_us):.2f} us, "
-        f"post-bump ranking {ranking_us:.2f} us, rejected native lookups {len(native_calls)}"
+        f"backing-loss ranking median {ranking_us:.2f} us, max {max(rankings):.2f} us, "
+        f"rejected native lookups {len(native_calls)}"
     )
     assert not native_calls
     assert list(owner.waiting) == waiters
     assert median(decode_us) <= 200
-    assert ranking_us <= 3000
+    assert max(rankings) <= 2000
+
+    index = hybrid.indexes[0]
+    hybrid.sync_waiting_tips((r, hybrid.lookup(r), False) for r in waiters)
+    protected = frozenset(index.unused)
+    quote_us = []
+    for _ in range(12):
+        started = perf_counter_ns()
+        plan = hybrid.plan_eviction(0, 3, protected=protected)
+        quote_us.append((perf_counter_ns() - started) / 1000)
+        assert plan is not None and len(plan.bundles) == 3
+    print(f"Gemma 60K / fragmented reclaim: three-victim plan median {median(quote_us):.2f} us")
+    assert median(quote_us) <= 2000
+    hybrid.sync_waiting_tips(())
 
     manager.watermark_blocks = 0
     owner.max_num_active_reqs = 5
@@ -629,17 +665,16 @@ def test_breakout_guards_hold_cell_b_width():
         owner.waiting.add_request(request)
     parked = owner.schedule()
     loading = parked.kv_connector_metadata.load_event_to_reqs[parked.kv_connector_metadata.load_event]
-    assert len(loading) == 4
-    assert controller.hybrid_inflight_loads() == (4, 20)
-    assert 5 * 5 <= capacity // 6  # The fifth restore fits the slot budget.
+    assert len(loading) == 10
+    assert sum(len(state.transfer_meta.gpu_block_ids) for state in controller._reqs_to_load.values()) == 50
     owner._update_from_kv_xfer_finished(KVConnectorOutput(finished_recving=set(loading)))
     assert len(owner.schedule().num_scheduled_tokens) == len(loading)
-    assert 4 <= len(owner.running) <= 6
+    assert len(owner.running) == len(loading)
     for request in owner.running:
         request.num_in_flight_tokens = 0
         request.append_output_token_ids([1])
-    assert 4 <= len(owner.schedule().num_scheduled_tokens) <= 6
-    assert 4 <= len(owner.running) <= 6
+    assert len(owner.schedule().num_scheduled_tokens) == len(loading)
+    assert len(owner.running) == len(loading)
 
 
 def test_worker_queries_events_and_reports_request_failures():
@@ -840,6 +875,7 @@ def seed_qwen_acting(owner, pages):
     ref = bind_program(tree, source, "acting")
     finish_checkpoint(manager, source)
     drain_writes(tree.cache_controller)
+    source.status = RequestStatus.FINISHED_STOPPED
     manager.free(source)
     tree.v8.changed(ref, SimpleNamespace(acting_since=monotonic(), native_acting=True, hold_s=10.0, turns_observed=2))
     return tree.hybrid.acting_hot_slots(tree.v8)
@@ -902,15 +938,15 @@ def test_hybrid_preempts_lowest_progress_decode_at_full_hbm():
     assert waiter.status == RequestStatus.WAITING and waiter in owner.waiting
     assert pool.get_num_free_blocks() == 6 * (pages[2] - len(survivors))
 
-    assert owner.schedule().num_scheduled_tokens == {waiter.request_id: 1}
-    for runner in (*survivors, waiter):
+    assert owner.schedule().preempted_req_ids == set()
+    for runner in survivors:
         runner.num_in_flight_tokens = 0
-    owner.finish_requests([r.request_id for r in (*survivors, waiter)], RequestStatus.FINISHED_ABORTED)
+    owner.finish_requests([r.request_id for r in survivors], RequestStatus.FINISHED_ABORTED)
     assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
 
     resumed = owner.schedule()
     assert resumed.num_scheduled_tokens[victim.request_id] > 0
-    assert [r.req_id for r in resumed.scheduled_new_reqs] == [victim.request_id]
+    assert victim.request_id in {r.req_id for r in resumed.scheduled_new_reqs}
     assert victim.status == RequestStatus.RUNNING and victim in owner.running and victim not in owner.waiting
     assert not resumed.preempted_req_ids and victim.num_preemptions == 1
 
@@ -983,9 +1019,10 @@ def test_cell_b_02_running_chunk_and_holding_progress_under_waiter_pressure():
     owner._update_from_kv_xfer_finished(KVConnectorOutput(finished_recving={holding.request_id}))
 
     tokens = owner.schedule().num_scheduled_tokens
-    assert list(tokens)[:3] == [chunk.request_id, holding.request_id, first.request_id]
+    assert list(tokens)[:2] == [chunk.request_id, holding.request_id]
     assert tokens[chunk.request_id] == 784
-    assert tokens[holding.request_id] == tokens[first.request_id] == 2
+    assert tokens[holding.request_id] == 2
+    assert any(tokens.get(waiter.request_id) == 2 for waiter in waiters)
     assert holding.status == RequestStatus.RUNNING
     assert holding not in owner.kv_holding_waiting
 
@@ -1004,8 +1041,8 @@ def test_highest_ranked_waiters_admit_when_waiter_prefixes_fill_hbm():
     manager.watermark_blocks = 8
 
     tokens = owner.schedule().num_scheduled_tokens
-    assert list(tokens)[:2] == [first.request_id, second.request_id]
-    assert tokens[first.request_id] == tokens[second.request_id] == 2
+    assert next(iter(tokens)) == first.request_id
+    assert tokens[first.request_id] == 2
 
 
 def test_skipped_hbm_waiter_protected_from_cold_waiter_until_idle():
@@ -1551,23 +1588,25 @@ def test_split_full_quote_and_swa_owner_retirement():
     (physical_owner,) = HiRadixProgramCache(owner.tree_cache).snapshot()["owners"]
     assert physical_owner["hbm_pages"] == len(full) + 5 * 96
 
-    def quote(blocks, *, repins=frozenset()):
-        ids = {b.block_id for b in blocks}
-        return hybrid.eviction_quote(len(ids), hybrid.ready[0] - ids, index.v9, repins)
-
-    assert quote([full[10]]) > 0
-    assert quote([swa[0][63]]) == 0.0
-    assert quote([swa[0][64]]) > 0
-    cliff = quote([swa[0][120]])
-    assert cliff > 0 and quote([group[120] for group in swa]) == cliff
-    assert quote([full[10]], repins={full[10].block_id}) == float("inf")
+    full_index = hybrid.indexes[0]
+    full_index.pool.get_new_blocks(len(full_index.unused))
+    ids = {swa[0][63].block_id}
+    assert hybrid.eviction_quote(1, hybrid.ready[0] - ids, index.v9) == 0.0
+    ids = {full[10].block_id}
+    assert hybrid.eviction_quote(1, hybrid.ready[0] - ids, index.v9) == float("inf")
+    tip = hybrid.tips[ref]
+    edge = tip.edge
+    removed = {(edge, 1): 1 << (120 - edge.start)}
+    joint = dict.fromkeys(((edge, g) for g in hybrid.windows), 1 << (120 - edge.start))
+    cliff = hybrid._swa_cliff(edge, tip.units, removed, index.v9.physical.prefill)
+    assert cliff > 0 and hybrid._swa_cliff(edge, tip.units, joint, index.v9.physical.prefill) == cliff
     hybrid._trim(leaf)
-    assert quote([full[10]]) > 0
+    assert hybrid.tips[ref].units == 160
     index.retire(ref)
-    assert quote([full[10], swa[0][120]]) == 0.0
+    assert ref not in hybrid.tips
 
 
-def test_waiting_order_prioritizes_drain_holding_hbm_host_then_cold():
+def test_waiting_order_prioritizes_drain_holding_hbm_then_turns():
     manager, connector = hybrid_engine("gemma")
     owner = configure_owner(manager, connector)
     index = owner.tree_cache.v8
@@ -1604,9 +1643,9 @@ def test_waiting_order_prioritizes_drain_holding_hbm_host_then_cold():
         "mature",
         "earlier",
         "later",
-        "host-deep",
-        "host-short",
         "cold",
+        "host-short",
+        "host-deep",
     ]
 
 
@@ -1717,7 +1756,7 @@ def test_bind_rejects_mixed_swa_mamba_layout():
         _require_kv_layout(SimpleNamespace(), config)
 
 
-def test_aged_cold_gets_one_opportunity_ahead_of_hbm():
+def test_aged_cold_does_not_change_hbm_rank():
     manager, connector = hybrid_engine("qwen", capacity=40)
     owner = configure_owner(manager, connector)
     (warm,) = seed_qwen_waiters(owner, 1, prefix_pages=1)
@@ -1728,61 +1767,16 @@ def test_aged_cold_gets_one_opportunity_ahead_of_hbm():
         request.arrival_time = now - (i + 1)
         enqueue_hybrid_waiter(owner, request)
         index.factors.global_factors.enqueue(request.request_id, now - index.config.swap_wait_s - i - 1, None)
-    assert list(owner.schedule().num_scheduled_tokens) == [cold[1].request_id, warm.request_id, cold[0].request_id]
+    assert list(owner.schedule().num_scheduled_tokens) == [warm.request_id, cold[1].request_id, cold[0].request_id]
     assert index.drain is None
 
 
-@pytest.mark.parametrize("release_program", [True, False], ids=["program-release", "idle"])
-def test_cold_active_set_deduplicates_and_keeps_hbm_continuations_moving(release_program):
-    manager, connector = hybrid_engine("qwen", capacity=32, host_pages=32)
-    owner = configure_owner(manager, connector)
-    tree = owner.tree_cache
-    hybrid, index = tree.hybrid, tree.v8
-    source = hybrid_request("live-program", 21 * 784 + 2, output=1)
-    ref = bind_program(tree, source, "live")
-    finish_checkpoint(manager, source)
-    drain_writes(tree.cache_controller)
-    tip = hybrid.tips[ref]
-    assert all(len(list(hybrid.owned_blocks(tip, tier))) == 24 for tier in (0, 1))
-    assert hybrid.active_set_slots([source, source]) == 24
-    manager.free(source)
-    assert hybrid.active_set_slots([], exclude_program=ref) == 0
-
-    runner = hybrid_request("resident", 17, offset=6000, output=2 * 784)
-    start_hybrid_resident(owner, runner, 17)
-    (warm,) = seed_qwen_waiters(owner, 1, prefix_pages=1)
-    cold = hybrid_request("cold", 17, offset=7000, output=1)
-    enqueue_hybrid_waiter(owner, cold)
-    index.factors.global_factors.enqueue(cold.request_id, monotonic() - index.config.swap_wait_s - 1, None)
-    _, outstanding, *_ = owner._hybrid_budget(index.v9)
-    assert outstanding == 2
-    assert hybrid.active_set_slots([runner]) + outstanding == 30
-    assert list(owner.schedule().num_scheduled_tokens) == [warm.request_id]
-    assert cold in owner.waiting and index.drain is None
-
-    owner.running.remove(warm)
-    owner._inflight_prefills.discard(warm)
-    manager.free(warm)
-    assert not owner.schedule().num_scheduled_tokens
-    assert hybrid.admission_miss is not None
-    if release_program:
-        # Placement can release a program without changing radix topology or pins.
-        revision = hybrid.revision, hybrid.pin_epoch
-        tree.placement.release(ref)
-        assert (hybrid.revision, hybrid.pin_epoch) == revision
-    else:
-        owner.running.remove(runner)
-        manager.free(runner)
-        assert tree.placement.has_program(ref)
-    assert list(owner.schedule().num_scheduled_tokens) == [cold.request_id]
-
-
-def test_downgraded_dram_offer_rechecks_cold_active_set(monkeypatch):
+def test_downgraded_dram_offer_can_prefill_with_free_capacity(monkeypatch):
     manager, connector = hybrid_engine("qwen", capacity=32, host_pages=32)
     owner = configure_owner(manager, connector)
     tree = owner.tree_cache
     history = hybrid_request("history", 20 * 784 + 2)
-    ref = bind_program(tree, history, "history")
+    bind_program(tree, history, "history")
     finish_checkpoint(manager, history)
     drain_writes(tree.cache_controller)
     manager.free(history)
@@ -1800,13 +1794,10 @@ def test_downgraded_dram_offer_rechecks_cold_active_set(monkeypatch):
     assert (prefix.L, prefix.T) == (0, 5 * 784)
 
     monkeypatch.setattr(manager, "_valid_mixed_tables", lambda *_: False)
-    assert not owner.schedule().num_scheduled_tokens
-    assert waiter.request_id in tree.hybrid.restore_mismatches
-    assert not tree.cache_controller.hybrid_inflight_loads()[0]
-    assert not any(manager.get_blocks(waiter.request_id).blocks)
-    assert tree.v8.drain is None
-    tree.placement.release(ref)
     assert waiter.request_id in owner.schedule().num_scheduled_tokens
+    assert waiter.request_id in tree.hybrid.restore_mismatches
+    assert not tree.cache_controller._reqs_to_load
+    assert tree.v8.drain is None
 
 
 def test_aged_physically_blocked_waiter_arms_drain_and_removed_child_retires_it():
@@ -1824,6 +1815,7 @@ def test_aged_physically_blocked_waiter_arms_drain_and_removed_child_retires_it(
     assert not owner.schedule().num_scheduled_tokens
     assert index.drain == DrainWitness(head.request_id, frozenset({resident.request_id}))
     owner.waiting.remove_request(head)
+    owner.tree_cache.forget_v8_child(head.request_id)
     cold = hybrid_request("next", 17, offset=4000, output=1)
     enqueue_hybrid_waiter(owner, cold)
     assert list(owner.schedule().num_scheduled_tokens) == [cold.request_id]
@@ -1831,7 +1823,7 @@ def test_aged_physically_blocked_waiter_arms_drain_and_removed_child_retires_it(
 
 
 @pytest.mark.parametrize("free_slots", [9, 5])
-def test_drain_reserves_actual_head_need_and_bounds_hbm_bypass(monkeypatch, free_slots):
+def test_drain_reserves_head_commitment_without_bypass(monkeypatch, free_slots):
     manager, connector = hybrid_engine("qwen", capacity=40, host_pages=1)
     owner = configure_owner(manager, connector)
     tree, pool = owner.tree_cache, manager.block_pool
@@ -1865,12 +1857,7 @@ def test_drain_reserves_actual_head_need_and_bounds_hbm_bypass(monkeypatch, free
     selected = ScheduleBatch(owner, False)
     monkeypatch.setattr(selected, "_admit", admit)
     owner._hybrid_prefills(selected, PrefillBatch(), [], owner.waiting, (), tree.v8.v9)
-    # The head needs 12 - 7 = 5 slots. With five free slots, even the
-    # one-slot continuations need to use the bypass.
-    if free_slots == 9:
-        assert admitted == [*warm, cold]
-    else:
-        assert admitted == warm[:2]
+    assert not admitted
 
 
 def test_mamba_quote_prices_sparse_cliffs_and_unbacked_full_holes_across_splits(monkeypatch):
@@ -1883,87 +1870,39 @@ def test_mamba_quote_prices_sparse_cliffs_and_unbacked_full_holes_across_splits(
     checkpoints = {}
     for pages in (1, 2, 4):
         source = hybrid_request(f"source-{pages}", pages * page + 2)
-        if pages == 4:
-            bind_program(tree, source, "quote-owner")
         finish_checkpoint(manager, source)
         prefix = hybrid.lookup(source)
         checkpoints[pages] = prefix.local
         manager.free(source)
     end = checkpoints[4]
-    full = hybrid.tables(hybrid.lookup(source))[0]
-    short_sparse = next(iter(checkpoints[2].sparse_deps.values()))[0]
-    long_sparse = next(iter(end.sparse_deps.values()))[0]
     policy = tree.v8.v9
     monkeypatch.setattr(type(policy.physical), "prefill", lambda _, tokens: (tokens / page) ** 2)
 
-    def quote(*blocks):
-        victims = {b.block_id for b in blocks}
-        assert victims <= hybrid.ready[0]
-        return hybrid.eviction_quote(len(victims), hybrid.ready[0] - victims, policy)
+    def check_cliffs():
+        def cut(*, full_pos=None, cp=None):
+            removed_full, dropped = {}, {}
+            if full_pos is not None:
+                edge = next(
+                    edge
+                    for edge in hybrid._ancestors(end.edge)
+                    if edge.start <= full_pos * hybrid.stride < edge.end or edge.start // hybrid.stride == full_pos
+                )
+                removed_full[edge] = 1 << (full_pos - edge.start // hybrid.stride)
+            if cp is not None:
+                dropped[cp.edge] = 1 << (cp.units - cp.edge.start - 1)
+            return hybrid._mamba_cliff(end.edge, end.units, removed_full, dropped, policy.physical.prefill)
 
-    def check_quotes():
-        assert quote(long_sparse) == 16 - 4
-        assert quote(short_sparse, long_sparse) == 16 - 1
-        assert quote(full[2]) == 16 - 4
-        assert quote(full[1]) == 16 - 1
-        assert quote(short_sparse, full[2]) == 16 - 1
-        assert quote(full[0]) == 16
+        assert cut(cp=end) == 16 - 4
+        assert cut(full_pos=2) == 16 - 4
+        assert cut(full_pos=1) == 16 - 1
+        assert cut(full_pos=0) == 16
 
-    check_quotes()
-    # Split after checkpoint 2, inside the third Full block, without adding a
-    # checkpoint at the split position.
+    check_cliffs()
     split = 2 * hybrid.stride + 10
     hashes = source.block_hashes[:split] + hybrid_request("fork", 5 * 16, offset=7000).block_hashes
     hybrid.insert(hashes, len(hashes))
     assert end.edge.start == split
-    check_quotes()
-
-    host = tree.host.pool
-    (copy,) = host.get_new_blocks(1)
-    hybrid._bind(end.edge, 0, 2, copy, 1)
-    assert quote(full[2]) == pytest.approx(policy.physical.transfer(1, page, "h2d"))
-    assert quote(long_sparse) == 16 - 4
-
-
-def test_hot_eviction_quote_matches_native_allocation(monkeypatch):
-    manager, connector = hybrid_engine("qwen", capacity=24, host_pages=1)
-    owner = configure_owner(manager, connector, budget=784)
-    tree, pool = owner.tree_cache, manager.block_pool
-    hybrid, index = tree.hybrid, tree.v8
-    hot = seed_qwen_acting(owner, 5)
-    warm_source = hybrid_request("warm-source", 786, offset=6000)
-    finish_checkpoint(manager, warm_source)
-    waiter = hybrid_request("returner", 4 * 784 + 2, offset=6000, output=1)
-    enqueue_hybrid_waiter(owner, waiter)
-    cold = hybrid_request("cold", 17, offset=8000, output=1)
-    enqueue_hybrid_waiter(owner, cold)
-    index.factors.global_factors.enqueue(cold.request_id, monotonic() - index.config.swap_wait_s - 1, None)
-    runner = hybrid_request("resident", 17, offset=7000, output=1)
-    start_hybrid_resident(owner, runner, 17)
-    pool.get_new_blocks(hybrid.free_uncached(0))
-    assert pool.get_num_free_blocks() == len(hot) == 8
-    assert manager.hybrid_offer(waiter).local == 784
-    policy = index.v9
-    monkeypatch.setattr(type(policy.physical), "admission_gain", lambda *_: float("inf"))
-    assert hybrid.eviction_quote_plan(4, hot, policy) == (float("inf"), frozenset())
-    non_hot = {max(hot)}
-    assert hybrid.eviction_quote_plan(1, hot - non_hot, policy, allow_hot=True)[1] == frozenset()
-    quote, victims = hybrid.eviction_quote_plan(4, hot, policy, allow_hot=True)
-    assert quote > 0 and len(victims) == 4
-    allocations = []
-    allocate = pool.get_new_blocks
-
-    def observe(count):
-        if count:
-            assert pool.hybrid_protected == hot - victims
-        blocks = allocate(count)
-        allocations.extend(b.block_id for b in blocks)
-        return blocks
-
-    monkeypatch.setattr(pool, "get_new_blocks", observe)
-    assert owner.schedule().num_scheduled_tokens == {waiter.request_id: 784}
-    assert set(allocations) == victims
-    assert index.drain is None and cold in owner.waiting
+    check_cliffs()
 
 
 def test_breakout_counts_evictable_host_blocks(monkeypatch):
@@ -1994,11 +1933,11 @@ def test_breakout_counts_evictable_host_blocks(monkeypatch):
     monkeypatch.setattr(type(policy.physical), "admission_gain", lambda *_: 0.0)
     assert not owner.schedule().num_scheduled_tokens
     assert waiter.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    assert controller.hybrid_inflight_loads() == (1, 4)
+    assert len(controller.hybrid_load_ids(waiter.request_id)) == 4
     assert policy.breakout_used
 
 
-def test_abandoned_hybrid_load_counts_toward_slot_cap_until_worker_ack():
+def test_abandoned_hybrid_load_keeps_physical_leases_until_worker_ack():
     manager, connector = hybrid_engine("qwen", capacity=36)
     owner = configure_owner(manager, connector)
     tree, pool = owner.tree_cache, manager.block_pool
@@ -2020,23 +1959,22 @@ def test_abandoned_hybrid_load_counts_toward_slot_cap_until_worker_ack():
     start_hybrid_resident(owner, runner, 17)
     tree.v8.v9.state.enqueue(second.request_id, monotonic() - tree.v8.config.swap_wait_s - 1, None)
 
+    owner.max_num_active_reqs = 2
     owner.schedule()
-    assert controller.hybrid_inflight_loads() == (1, 10)
+    first_ids = controller.hybrid_load_ids(first.request_id)
+    assert len(first_ids) == 10
     assert first.status == RequestStatus.WAITING_FOR_REMOTE_KVS and second.status == RequestStatus.WAITING
     assert not controller.reset()
     assert first.request_id in controller._abandoned_reqs_to_load and not controller._reqs_to_load
-    assert controller.hybrid_inflight_loads() == (1, 10)
     owner.waiting.remove_request(first)
     owner._inflight_prefills.remove(first)
     manager.free(first)
-    owner.schedule()
-    assert second.status == RequestStatus.WAITING
-    assert tree.v8.drain is None and tree.hybrid.admission_miss is not None
+    assert all(pool.blocks[bid].ref_cnt == 1 for bid in first_ids)
     controller.update_connector_output(KVConnectorOutput(finished_recving={first.request_id}))
-    assert controller.hybrid_inflight_loads() == (0, 0)
+    assert all(pool.blocks[bid].ref_cnt == 0 for bid in first_ids)
     owner.schedule()
     assert second.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    assert controller.hybrid_inflight_loads() == (1, 4)
+    assert len(controller.hybrid_load_ids(second.request_id)) == 4
 
 
 @pytest.mark.parametrize("cancel", ["failed", "reset"])
@@ -2112,7 +2050,7 @@ def test_checkpoint_writeback_rollback_and_retry(monkeypatch, fault):
     assert all(pair[1] is not None for pair in cp.sparse_deps.values())
 
 
-def test_acting_heat_keeps_recent_whole_tips_under_ready_budget():
+def test_acting_heat_keeps_all_ready_tips_and_tracks_pins():
     manager, connector = hybrid_engine("qwen", capacity=18, host_pages=1)
     owner = configure_owner(manager, connector)
     tree, pool = owner.tree_cache, manager.block_pool
@@ -2123,19 +2061,517 @@ def test_acting_heat_keeps_recent_whole_tips_under_ready_budget():
         source = hybrid_request(f"source-{i}", 3 * 784 + 2, offset=10000 + i * 3000)
         ref = bind_program(tree, source, f"program-{i}")
         finish_checkpoint(manager, source)
+        source.status = RequestStatus.FINISHED_STOPPED
         manager.free(source)
         program = SimpleNamespace(acting_since=now + i, native_acting=True, hold_s=10.0, turns_observed=2)
         index.factors.set_program_factors(ref, program)
         index.changed(ref, program)
         tips.append((ref, list(hybrid.owned_blocks(hybrid.tips[ref], 0))))
     (_, older), (new_ref, newer) = tips
-    newest = frozenset(b.block_id for b in newer)
     hot = hybrid.acting_hot_slots(index)
-    assert hot == newest and hybrid.acting_hot_slots(index) is hot
+    assert hot == {b.block_id for b in (*older, *newer)} and hybrid.acting_hot_slots(index) is hot
     pool.touch(older[:3])
     assert hybrid.acting_hot_slots(index) == {b.block_id for b in (*older, *newer)}
     assert hybrid.hot_ready_count(index, hybrid.acting_hot_slots(index)) == 9
     pool.free_blocks(older[:3])
-    assert hybrid.acting_hot_slots(index) == newest
+    assert hybrid.acting_hot_slots(index) is hot
+    assert hybrid.hot_ready_count(index, hot) == 12
     tree.placement.release(new_ref)
     assert hybrid.acting_hot_slots(index) == {b.block_id for b in older}
+
+
+class ScanForbidden:
+    def __init__(self, queue):
+        self.queue = queue
+
+    def __getattr__(self, name):
+        if name in {"fake_free_list_head", "fake_free_list_tail", "get_all_free_blocks", "popleft", "popleft_n"}:
+            pytest.fail(f"Hybrid allocation entered physical free queue traversal: {name}")
+        return getattr(self.queue, name)
+
+
+def forbid_hybrid_scans(monkeypatch, *pools):
+    class Blocks(list):
+        def __iter__(self):
+            pytest.fail("Hybrid planning scanned the physical block array")
+
+    for pool in pools:
+        monkeypatch.setattr(pool, "free_block_queue", ScanForbidden(pool.free_block_queue))
+        monkeypatch.setattr(pool, "blocks", Blocks(pool.blocks))
+
+
+def assert_hybrid_accounting(index):
+    pool = index.pool
+    free = {b.block_id for b in pool.free_block_queue.get_all_free_blocks()}
+    members = [set(index.unused), index.ready, set(index.unindexed_hashed), set(index.watched)]
+    assert set.union(*members) == free
+    assert sum(map(len, members)) == len(free) == pool.get_num_free_blocks()
+    assert pool.null_block.block_id not in free
+    for bid in free:
+        block = pool.blocks[bid]
+        assert block.ref_cnt == 0 and block.prev_free_block is not None and block.next_free_block is not None
+        if bid in pool._reuse_watchers:
+            assert bid in index.watched
+        elif bid in index.tree.slots[index.tier]:
+            assert bid in index.ready and index.bound_generations[bid] == index.generations[bid]
+        elif block.block_hash is not None:
+            assert bid in index.unindexed_hashed
+        else:
+            assert bid in index.unused
+
+
+@pytest.mark.parametrize("seed", [61, 281, 903])
+def test_astra_gate_1_vllm_pool_transitions(monkeypatch, seed):
+    manager, _ = hybrid_engine("gemma", capacity=36, host_pages=28)
+    hybrid = manager.hiradix.hybrid
+    rng = Random(seed)
+    watched = {}
+    callbacks = []
+    request = hybrid_request("hashes", 16 * 25 + 1)
+    edge = hybrid.insert(request.block_hashes, len(request.block_hashes))[-1]
+    # Keep an anchored Full position on both tiers. Randomized sparse changes
+    # can exercise duplicate replicas without changing the compressed edge.
+    for index in hybrid.indexes:
+        pool = index.pool
+        (block,) = pool.get_new_blocks(1)
+        key, tokens = hybrid.block_key(request.block_hashes, 0, 0)
+        pool._insert_block_hash(key, block, tokens)
+        hybrid._bind(edge, 0, 0, block, index.tier)
+        pool.touch([pool.null_block])
+        pool.free_blocks([pool.null_block])
+        assert pool.null_block.ref_cnt == 0
+
+        (scratch,) = pool.get_new_blocks(1)
+        key, tokens = hybrid.block_key(request.block_hashes, 1, 0)
+        pool._insert_block_hash(key, scratch, tokens)
+        assert pool._maybe_evict_cached_block(scratch)
+        assert scratch.ref_cnt == 1 and pool.is_block_writable(scratch)
+        pool.free_blocks([scratch])
+
+    def on_reuse(block):
+        key = block.pool.hybrid_tier_index.tier, block.block_id
+        original_hash, generation = watched.pop(key)
+        assert block.block_hash == original_hash
+        assert block.pool.hybrid_tier_index.generations[block.block_id] == generation
+        callbacks.append(key)
+
+    for _ in range(550):
+        tier = rng.randrange(2)
+        index = hybrid.indexes[tier]
+        pool = index.pool
+        candidates = pool.blocks[2:]
+        active = [b for b in candidates if b.ref_cnt]
+        block = rng.choice(candidates)
+        other = hybrid.indexes[1 - tier].pool
+        action = rng.randrange(8)
+        generations = index.generations.copy()
+        if action == 0 and pool.get_num_free_blocks():
+            plan = hybrid.plan_eviction(tier, 1)
+            if plan is not None:
+                hybrid.prepare(plan)
+                (allocated,) = pool.get_new_blocks(1)
+                assert allocated.block_id == plan.allocation[0]
+                assert index.generations[allocated.block_id] > generations[allocated.block_id]
+        elif action == 1 and block.ref_cnt < 4:
+            pool.touch([block])
+        elif action == 2 and active:
+            other.free_blocks([rng.choice(active)])
+        elif action == 3 and block.ref_cnt and (tier, block.block_id) not in watched:
+            watched[tier, block.block_id] = block.block_hash, generations[block.block_id]
+            pool.unpin_blocks([block], on_reuse)
+        elif action in (4, 5) and block.block_hash is None and block.block_id not in pool._reuse_watchers:
+            pos = rng.randrange(1, 7)
+            key, tokens = hybrid.block_key(request.block_hashes, 1, pos)
+            pool._insert_block_hash(key, block, tokens)
+            if action == 4:
+                alias, _ = hybrid.block_key(request.block_hashes, 2, pos)
+                pool._insert_block_hash(alias, block, tokens)
+                hybrid._bind(edge, 1, pos, block, tier)
+        elif action == 6 and block.block_id not in pool._reuse_watchers:
+            pool.evict_blocks({block.block_id})
+        elif action == 7 and block.block_hash is not None and block.block_id not in index.invalid:
+            unused = next(iter(index.unused), None)
+            if unused is not None:
+                dest = pool.blocks[unused]
+                key = block.block_hash
+                pool.move_block_hashes(block, dest)
+                assert dest.block_hash == key and block.block_hash is None
+                assert index.generations[block.block_id] > generations[block.block_id]
+        for current in hybrid.indexes:
+            assert_hybrid_accounting(current)
+
+    for index in hybrid.indexes:
+        pool = index.pool
+        pool.free_blocks(b for block in pool.blocks[1:] for b in [block] * block.ref_cnt)
+        with monkeypatch.context() as patch:
+            forbid_hybrid_scans(patch, pool)
+            assert pool.reset_prefix_cache()
+        assert len(index.unused) == len(pool.blocks) - 1
+        assert_hybrid_accounting(index)
+    assert callbacks and not watched
+
+
+def seed_hybrid_swa(hybrid, request, endpoint, tier, *, from_pos=0, only_full=False):
+    index = hybrid.indexes[tier]
+    pool, size = index.pool, hybrid.tree.page_size
+    groups = (hybrid.full_group,) if only_full else range(len(hybrid.managers))
+    entries = []
+    for pos in range(from_pos, endpoint // size):
+        for group in groups:
+            (block,) = pool.get_new_blocks(1)
+            key, tokens = hybrid.block_key(request.block_hashes, group, pos)
+            pool._insert_block_hash(key, block, tokens)
+            entries.append((group, pos, block))
+    hybrid.publish_swa(request.block_hashes, endpoint, entries, tier=tier, program=request_program(request))
+    pool.free_blocks(block for _, _, block in entries)
+    return {(g, pos): block for g, pos, block in entries}
+
+
+@pytest.mark.parametrize("tier", [0, 1], ids=["hbm", "dram"])
+def test_astra_gate_2_shadow_fork_quote_and_stale_plan(monkeypatch, tier):
+    manager, connector = hybrid_engine("gemma", capacity=80, host_pages=80, window=3)
+    owner = configure_owner(manager, connector)
+    hybrid = manager.hiradix.hybrid
+    size = hybrid.tree.page_size
+    left = hybrid_request("left", 7 * size + 1)
+    right = hybrid_request("right", 7 * size + 1, offset=3000)
+    right.block_hashes[:3] = left.block_hashes[:3]
+    both = [hybrid.indexes[t].pool for t in (0, 1)]
+    index = hybrid.indexes[tier]
+    pool = index.pool
+    primary = seed_hybrid_swa(hybrid, left, 7 * size, tier, only_full=True)
+    branch = seed_hybrid_swa(hybrid, right, 7 * size, tier, from_pos=3, only_full=True)
+    seed_hybrid_swa(hybrid, left, 7 * size, 1 - tier, only_full=True)
+    seed_hybrid_swa(hybrid, right, 4 * size, 1 - tier, from_pos=3, only_full=True)
+    hybrid.sync_waiting_tips(
+        (
+            (left, HybridPrefix(7 * size, 7 * size, 7 * size, hybrid.insert(left.block_hashes, 7)), False),
+            (right, HybridPrefix(7 * size, 7 * size, 7 * size, hybrid.insert(right.block_hashes, 7)), False),
+        )
+    )
+    (root_edge,) = hybrid.root.children.values()
+    assert len(root_edge.children) == 2
+    pool.get_new_blocks(len(index.unused))
+    forbid_hybrid_scans(monkeypatch, *both)
+    policy = owner.tree_cache.v8.v9
+    horizons = []
+    hit = hybrid._hit_probability
+
+    def observe(tip, active_policy, horizon):
+        horizons.append(horizon)
+        return hit(tip, active_policy, horizon)
+
+    monkeypatch.setattr(hybrid, "_hit_probability", observe)
+    plan = hybrid.plan_eviction(tier, 5, policy=policy)
+    assert {policy.h_hbm, policy.h_as} <= set(horizons)
+    assert plan.allocation[:4] == tuple(primary[0, pos].block_id for pos in (6, 5, 4, 3))
+    assert plan.allocation[4] == branch[0, 6].block_id
+    assert hybrid.eviction_quote(5, frozenset(), policy, tier=tier) == plan.price > 0
+
+    hybrid.prepare(plan)
+    pin = primary[0, 6]
+    pool.touch([pin])
+    before = hybrid.revision, tuple(block.block_hash for block in (pin, primary[0, 5]))
+    with pytest.raises(ValueError, match="stale"):
+        pool.get_new_blocks(1)
+    assert (hybrid.revision, (pin.block_hash, primary[0, 5].block_hash)) == before
+    pool.free_blocks([pin])
+    with pytest.raises(ValueError, match="stale"):
+        hybrid.prepare(plan)
+    plan = hybrid.plan_eviction(tier, 5, policy=policy)
+    hybrid.prepare(plan)
+    actual = pool.get_new_blocks(2) + pool.get_new_blocks(3)
+    assert tuple(block.block_id for block in actual) == plan.allocation
+    assert all(block.block_hash is None for block in actual)
+    assert all(primary[0, pos].block_id in hybrid.slots[tier] for pos in range(3))
+    assert all(branch[0, pos].block_id in hybrid.slots[tier] for pos in (3, 4, 5))
+    implicit = hybrid.plan_eviction(tier, 1, policy=policy)
+    assert tuple(block.block_id for block in pool.get_new_blocks(1)) == implicit.allocation
+
+
+@pytest.mark.parametrize("tier", [0, 1], ids=["hbm", "dram"])
+def test_astra_gate_2_indivisible_sparse_bundle_prices_surplus(monkeypatch, tier):
+    manager, connector = hybrid_engine("qwen", capacity=20, host_pages=20)
+    owner = configure_owner(manager, connector)
+    hybrid, controller = owner.tree_cache.hybrid, connector.scheduler_manager
+    source = hybrid_request("source", 4 * 784 + 2)
+    finish_checkpoint(manager, source)
+    drain_writes(controller)
+    manager.free(source)
+    index = hybrid.indexes[tier]
+    other = hybrid.indexes[1 - tier]
+    other.pool.evict_blocks(set(hybrid.slots[1 - tier]))
+    pool = index.pool
+    pool.get_new_blocks(len(index.unused))
+    split = 2 * hybrid.stride + 5
+    fork = source.block_hashes[:split] + hybrid_request("fork", 5 * 16, offset=8000).block_hashes
+    hybrid.insert(fork, len(fork))
+    prefix = hybrid.lookup(source)
+    assert len(prefix.path) == 2
+    hybrid.sync_waiting_tips(((source, prefix, tier == 1),))
+    if tier == 1:
+        assert prefix.L == 0 and prefix.T == 4 * 784
+    else:
+        assert prefix.L == prefix.T == 4 * 784
+    forbid_hybrid_scans(monkeypatch, pool, other.pool)
+    policy = owner.tree_cache.v8.v9
+    monkeypatch.setattr(type(policy.physical), "prefill", lambda _, tokens: float(tokens))
+    monkeypatch.setattr(type(policy.physical), "transfer", lambda *_: 1.0)
+    plan = hybrid.plan_eviction(tier, 1, policy=policy)
+    assert len(plan.bundles) == 1 and len(plan.bundles[0].ids) == 7
+    assert plan.price == 4 * 784 - int(tier == 1)
+    assert hybrid.eviction_quote(1, frozenset(), policy, tier=tier) == plan.price
+    hybrid.prepare(plan)
+    assert tuple(block.block_id for block in pool.get_new_blocks(1)) == plan.allocation
+    assert len(index.unused) == 6 and not hybrid.checkpoints
+
+
+def test_astra_gate_3_middle_hole_preserves_pins_and_watched_identity():
+    manager, connector = hybrid_engine("qwen", capacity=28, host_pages=1, retention_interval=0)
+    hybrid, pool = manager.hiradix.hybrid, manager.block_pool
+    connector.scheduler_manager.writeback_bytes = 0
+    source = hybrid_request("source", 4 * 784 + 2)
+    finish_checkpoint(manager, source)
+    (cp,) = hybrid.checkpoints
+    groups = manager.get_blocks(source.request_id).blocks
+    middle, old_tail = groups[0][1], groups[0][3]
+    dma = groups[1][-1]
+    watched = groups[2][-1]
+    (new_tail,) = pool.get_new_blocks(1)
+    pool.move_block_hashes(old_tail, new_tail)
+    assert cp in hybrid.checkpoints and old_tail.block_hash is None
+    assert hybrid.tables(hybrid.lookup(source))[0][3] is new_tail
+    hashes = {b.block_id: b.block_hash for b in (new_tail, dma, watched)}
+    callback = []
+    pool.touch([dma, watched])
+    pool.unpin_blocks([watched], lambda block: callback.append(block.block_hash))
+    manager.free(source)
+    pool.evict_blocks({middle.block_id})
+    assert cp.orphaned and cp not in hybrid.checkpoints and hybrid.lookup(source).T == 0
+    assert new_tail.ref_cnt == dma.ref_cnt == 1 and watched.ref_cnt == 0
+    for block, group, pos in ((new_tail, 0, 3), (dma, 1, 3), (watched, 2, 3)):
+        assert block.block_hash == hashes[block.block_id]
+        digest = source.block_hashes[(pos + 1) * hybrid.stride - 1]
+        assert pool.get_cached_block(digest, [group]) is None
+        assert pool.get_exact_cached_block(digest, group, (pos + 1) * 784) is None
+        assert pool.cached_block_hash_to_block.get_one_block(block.block_hash) is None
+    assert not callback
+    pool.free_blocks([new_tail, dma])
+    assert new_tail.block_hash is dma.block_hash is None
+    index = hybrid.indexes[0]
+    plan = hybrid.plan_eviction(0, 1, protected=frozenset(index.unused) | index.ready)
+    assert plan.allocation == (watched.block_id,)
+    hybrid.prepare(plan)
+    assert pool.get_new_blocks(1) == [watched]
+    assert callback == [hashes[watched.block_id]] and watched.block_hash is None
+    assert_hybrid_accounting(index)
+
+
+def test_astra_gate_3_swa_tombstone_leaves_both_full_branches_intact():
+    manager, _ = hybrid_engine("gemma", capacity=160, host_pages=1, window=3)
+    hybrid = manager.hiradix.hybrid
+    left, right = hybrid_request("left", 145), hybrid_request("right", 145, offset=1000)
+    right.block_hashes[:4] = left.block_hashes[:4]
+    left_slots = seed_hybrid_swa(hybrid, left, 144, 0)
+    right_slots = seed_hybrid_swa(hybrid, right, 144, 0, from_pos=4)
+    pool = hybrid.indexes[0].pool
+    left_tail = left_slots[1, 8]
+    pool.evict_blocks({left_tail.block_id})
+    assert hybrid.lookup(left).L == 128 and hybrid.lookup(right).L == 144
+    assert all(block.block_hash is not None for (g, _), block in (left_slots | right_slots).items() if g == 0)
+    pool.evict_blocks({left_slots[0, 5].block_id})
+    assert hybrid.lookup(left).L == 80 and hybrid.lookup(right).L == 144
+    assert all(left_slots[0, i].block_hash is None for i in (5, 6, 7, 8))
+    assert all(right_slots[0, i].block_hash is not None for i in (5, 6, 7, 8))
+
+
+@pytest.mark.parametrize("failed", [False, True], ids=["publish", "final-failure"])
+def test_astra_gate_4_acknowledged_full_source_can_reuse_before_writeback_finishes(failed):
+    manager, connector = hybrid_engine("qwen", capacity=30, host_pages=20, allowance=48 << 20)
+    hybrid, controller = manager.hiradix.hybrid, connector.scheduler_manager
+    source = hybrid_request("source", 4 * 784 + 2)
+    finish_checkpoint(manager, source)
+    (job,) = controller._hybrid_writes
+    cp = job.checkpoint
+    manager.free(source)
+    tickets = [announce(controller) for _ in job.source]
+    # D2H visits sparse dependencies first. Acknowledging a Full source
+    # while the final ticket is still outstanding must keep the checkpoint.
+    for ticket in tickets[:-1]:
+        ack(controller, ticket.store_event)
+    middle_id = tickets[4].store_gpu_blocks[0]
+    manager.block_pool.evict_blocks({middle_id})
+    assert cp in hybrid.checkpoints and cp.storing and not cp.orphaned
+    assert hybrid.lookup(source).T == 0 and hybrid.pending_writeback
+    ack(controller, tickets[-1].store_event, failed=failed)
+    ack(controller, tickets[-1].store_event)
+    assert not hybrid.pending_writeback and not cp.storing
+    assert (cp in hybrid.checkpoints) is not failed
+    assert hybrid.lookup(source).T == (0 if failed else 4 * 784)
+    assert all((b.block_hash is None) == failed and b.ref_cnt == 0 for b in job.destination)
+
+
+def qwen_growth_turn(manager, ref, name, pages, *, ancestor=None, shared=None, offset=1, status=None):
+    request = hybrid_request(name, pages * 784 + 2, offset=offset)
+    request._mori_program_ref = ref
+    if ancestor is not None:
+        keys = ancestor.block_hashes if shared is None else ancestor.block_hashes[: shared * 49]
+        request.block_hashes[: len(keys)] = keys
+    finish_checkpoint(manager, request)
+    cp = manager.hiradix.hybrid.lookup(request).local
+    if status is not None:
+        request.status = status
+        manager.free(request)
+    return request, cp
+
+
+def test_astra_gate_4_branch_local_last_two_forks_abort_and_preemption():
+    manager, connector = hybrid_engine("qwen", capacity=110, host_pages=1, retention_interval=0)
+    hybrid = manager.hiradix.hybrid
+    connector.scheduler_manager.writeback_bytes = 0
+    ref = manager.hiradix.placement.register("session")
+    normal = RequestStatus.FINISHED_STOPPED
+    root, root_cp = qwen_growth_turn(manager, ref, "turn-1", 1, status=normal)
+    left, left_cp = qwen_growth_turn(manager, ref, "left-2", 2, ancestor=root, status=normal)
+    right, right_cp = qwen_growth_turn(manager, ref, "right-2", 2, ancestor=root, offset=8000, status=normal)
+    assert {"fork", "turn_prompt", "turn_end"} <= root_cp.roles
+    assert left_cp.owners == right_cp.owners == {ref}
+    left_sparse = [pair[0] for pair in left_cp.sparse_deps.values()]
+    tail, third = qwen_growth_turn(manager, ref, "left-3", 3, ancestor=left, status=normal)
+    newest, fourth = qwen_growth_turn(manager, ref, "left-4", 4, ancestor=tail, status=normal)
+    assert root_cp in hybrid.checkpoints and root_cp.roles == {"fork", "turn_prompt", "turn_end"}
+    assert left_cp.orphaned and not left_cp.owners
+    assert third in hybrid.checkpoints and fourth in hybrid.checkpoints and right_cp in hybrid.checkpoints
+    assert all(block.block_id in hybrid.indexes[0].unused for block in left_sparse)
+    assert hybrid.lookup(newest).L == 4 * 784 and hybrid.lookup(right).L == 2 * 784
+    assert root_cp.generation < left_cp.generation < right_cp.generation < third.generation < fourth.generation
+
+    before = tuple(hybrid._turns[ref])
+    for outcome in (RequestStatus.FINISHED_ABORTED, RequestStatus.PREEMPTED):
+        attempt, temporary = qwen_growth_turn(manager, ref, f"cancel-{outcome}", 5, ancestor=newest)
+        assert temporary.owners == {ref} and temporary.roles == {"turn_prompt"}
+        attempt.status = outcome
+        manager.free(attempt)
+        assert temporary.orphaned and not temporary.owners
+        assert tuple(hybrid._turns[ref]) == before
+    assert_hybrid_accounting(hybrid.indexes[0])
+
+
+@pytest.mark.parametrize("case", ["off-grid-without-cut", "off-grid-after-cut", "aligned-finish"])
+def test_astra_gate_4_only_certified_decode_state_becomes_turn_end(case):
+    manager, connector = hybrid_engine("qwen", host_pages=1, retention_interval=0)
+    hybrid, pool = manager.hiradix.hybrid, manager.block_pool
+    connector.scheduler_manager.writeback_bytes = 0
+    request = hybrid_request("dialogue", 786, output=2200)
+    ref = bind_program(manager.hiradix, request, "dialogue")
+    finish_checkpoint(manager, request)
+    prompt = hybrid.lookup(request).local
+    request.status = RequestStatus.RUNNING
+
+    def advance(endpoint):
+        request.append_output_token_ids([1] * (endpoint - request.num_tokens))
+        keys = hybrid_request("decode-keys", endpoint, offset=5000).block_hashes
+        request.block_hashes.extend(keys[len(request.block_hashes) :])
+        assert manager.allocate_slots(request, endpoint - request.num_computed_tokens) is not None
+        request.num_computed_tokens = endpoint
+        manager.confirm_hiradix(request, endpoint)
+
+    aligned = 2 * 784
+    advance(aligned + 7 if case == "off-grid-without-cut" else aligned)
+    assert {cp.covered_tokens for cp in hybrid.checkpoints} == {784}
+    if case == "off-grid-after-cut":
+        # Simulate the exact native identity of an already completed and
+        # materialized aligned boundary, then advance the running state.
+        for g in hybrid.sparse_groups:
+            block = manager.get_blocks(request.request_id).blocks[g][1]
+            key, tokens = hybrid.block_key(request.block_hashes, g, 1)
+            pool._insert_block_hash(key, block, tokens)
+        manager.confirm_hiradix(request, aligned)
+        assert {cp.covered_tokens for cp in hybrid.checkpoints} == {784, aligned}
+        advance(aligned + 7)
+    request.status = RequestStatus.FINISHED_STOPPED
+    manager.free(request)
+    (end,) = [cp for cp in hybrid.checkpoints if "turn_end" in cp.roles]
+    expected = 784 if case == "off-grid-without-cut" else aligned
+    assert end.covered_tokens == expected and end.owners == {ref}
+    assert (end is prompt) == (expected == 784)
+    assert all(pair[0].block_hash_num_tokens == expected for pair in end.sparse_deps.values())
+
+
+def test_astra_gate_4_lost_dram_repair_only_copies_missing_dependency():
+    manager, connector = hybrid_engine("qwen", capacity=30, host_pages=9, retention_interval=0)
+    controller, hybrid = connector.scheduler_manager, manager.hiradix.hybrid
+    ref = manager.hiradix.placement.register("repair")
+    request, cp = qwen_growth_turn(manager, ref, "base", 3, status=RequestStatus.FINISHED_STOPPED)
+    drain_writes(controller)
+    assert not cp.dirty_host
+    host = hybrid.indexes[1].pool
+    host_copies = {pos: hybrid.copies(1, binding)[0] for binding in hybrid.full_bindings(cp) for pos in [binding[2]]}
+    old_generation = cp.backup_generation
+    victim = host_copies[1]
+    # Leave no unused destination; repair must reclaim the resulting slot
+    # without evicting the already-backed dependencies of this checkpoint.
+    filler = host.get_new_blocks(len(hybrid.indexes[1].unused))
+    (fresh,) = host.get_new_blocks(1)
+    assert fresh is victim or cp.dirty_host
+    host.free_blocks([fresh])
+    if not cp.dirty_host:
+        host.evict_blocks({victim.block_id})
+    assert cp.dirty_host and cp.backup_generation > old_generation
+    hybrid.retry_backups(request, controller)
+    (repair,) = controller._hybrid_writes
+    assert repair.checkpoint is cp and len(repair.source) == 1
+    assert len(repair.retained) == 5 and all(block.ref_cnt for block in repair.retained)
+    drain_writes(controller)
+    assert cp.generation == repair.guard[1] and not cp.dirty_host
+    assert all(hybrid.copies(1, binding) for binding in hybrid.full_bindings(cp))
+    host.free_blocks(filler)
+    assert_hybrid_accounting(hybrid.indexes[1])
+
+
+def test_astra_gate_2_redundant_mamba_copy_keeps_every_live_binding(monkeypatch):
+    manager, connector = hybrid_engine("qwen", capacity=20, host_pages=1)
+    controller, hybrid = connector.scheduler_manager, manager.hiradix.hybrid
+    controller.writeback_bytes = 0
+    source = hybrid_request("source", 786)
+    finish_checkpoint(manager, source)
+    (cp,) = hybrid.checkpoints
+    pool, index = manager.block_pool, hybrid.indexes[0]
+    original = cp.sparse_deps[1, 0][0]
+    (duplicate,) = pool.get_new_blocks(1)
+    key, tokens = original.block_hash, original.block_hash_num_tokens
+    pool._insert_block_hash(key, duplicate, tokens)
+    hybrid._sparse(cp, (1, 0), duplicate, 0)
+    pool.free_blocks([duplicate])
+    pool.get_new_blocks(len(index.unused))
+    forbid_hybrid_scans(monkeypatch, pool)
+    assert original.ref_cnt == 1
+    plan = hybrid.plan_eviction(0, 1)
+    assert plan.price == 0 and plan.allocation == (duplicate.block_id,)
+    hybrid.prepare(plan)
+    assert pool.get_new_blocks(1) == [duplicate]
+    assert cp in hybrid.checkpoints and cp.sparse_deps[1, 0][0] is original
+    assert hybrid.lookup(source).L == 784
+
+
+def test_astra_gate_4_late_success_does_not_publish_retired_checkpoint():
+    manager, connector = hybrid_engine("qwen", capacity=24, host_pages=10, allowance=48 << 20)
+    hybrid, controller = manager.hiradix.hybrid, connector.scheduler_manager
+    source = hybrid_request("old", 786)
+    finish_checkpoint(manager, source)
+    (old_job,) = controller._hybrid_writes
+    tickets = [announce(controller) for _ in old_job.source]
+    manager.free(source)
+    hybrid._drop_checkpoint(old_job.checkpoint, reap=False)
+    assert old_job.checkpoint.orphaned
+    controller.writeback_bytes = 0
+    replacement = hybrid_request("new", 786)
+    finish_checkpoint(manager, replacement)
+    (new,) = hybrid.checkpoints
+    assert new.generation > old_job.checkpoint.generation
+    assert new.covered_tokens == old_job.checkpoint.covered_tokens
+    for ticket in tickets:
+        ack(controller, ticket.store_event)
+    assert not hybrid.pending_writeback and hybrid.checkpoints == {new}
+    assert all(b.ref_cnt == 0 and b.block_hash is None for b in old_job.destination)
+    assert all(pair[1] is None for pair in new.sparse_deps.values())

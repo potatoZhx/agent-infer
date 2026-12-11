@@ -67,6 +67,7 @@ class MoriKVCacheManager(KVCacheManager):
         self._native_capacity_check = None
         self._hybrid_offers = OrderedDict()
         self._hybrid_checkpoint_retries: set[str] = set()
+        self.hybrid_admission_quote = None
         self._swa_leases = {}
         self._swa_milestones = {}
         self._swa_retirement = []
@@ -108,8 +109,8 @@ class MoriKVCacheManager(KVCacheManager):
                 _require_kv_layout(vllm_config, kv_cache_config)
                 tree.hybrid = HybridRadix(tree, self.coordinator.single_type_managers, gpu.hash_block_size)
                 self._guard_short_swa_windows(tree.hybrid)
-                gpu.hybrid_index = tree.host.pool.hybrid_index = tree.hybrid
-                tree.host.pool.hybrid_tier = 1
+                for tier in tree.hybrid.indexes:
+                    tier.pool.bind_hybrid_index(tier)
                 controller.bind_hybrid(tree.hybrid, connector.slot_bytes, connector.writeback_bytes, self.hybrid_offer)
                 self._install_hiradix_capacity_check()
             # MRV2 consumes native block-table updates before attention.
@@ -135,7 +136,9 @@ class MoriKVCacheManager(KVCacheManager):
         try:
             tree.close_transfers()
         finally:
-            tree.device.pool.hybrid_index = tree.host.pool.hybrid_index = None
+            if tree.hybrid is not None:
+                for tier in tree.hybrid.indexes:
+                    tier.pool.unbind_hybrid_index(tier)
             tree.device.pool.unbind_hiradix_index(tree.device)
             tree.host.pool.unbind_hiradix_index(tree.host)
             if self._native_capacity_check is not None:
@@ -174,29 +177,40 @@ class MoriKVCacheManager(KVCacheManager):
                 hybrid = self.hiradix.hybrid
                 if hybrid is not None:
                     pool = self.block_pool
-                    hot = pool.hybrid_protected
-                    if hot and count + reserved:
-                        free = pool.get_num_free_blocks()
-                        # Only the current acting set has a cached ready count.
-                        protected = hybrid.hot_ready_count(self.hiradix.v8, hot)
-                        if count + reserved + protected > free:
-                            hits = {
-                                b.block_id
-                                for group in kwargs["new_computed_blocks"]
-                                for b in group
-                                if b is not None
-                                and b.pool is pool
-                                and b.block_id in hot
-                                and b.block_id in hybrid.ready[0]
-                            }
-                            if count + reserved + protected - len(hits) > free:
-                                return free + 1
+                    if count:
+                        hot, free = pool.hybrid_protected, pool.get_num_free_blocks()
+                        if count + reserved > free:
+                            return count
+                        hits = frozenset(
+                            b.block_id
+                            for group in kwargs["new_computed_blocks"]
+                            for b in group
+                            if b is not None and b.pool is pool and not b.is_null and not b.ref_cnt
+                        )
+                        protected = hybrid.hot_ready_count(self.hiradix.v8, hot) if hot else 0
+                        if count + reserved + protected - len(hits & hot & hybrid.ready[0]) > free:
+                            return free + 1
+                        if pool.hybrid_tier_index.prepared is None and not self._prepare_hybrid(
+                            max(0, count - len(hits)), hits
+                        ):
+                            return free + 1
                 elif self._preserve_evictions(request_id, count, kwargs["new_computed_blocks"], reserved):
                     return self.block_pool.get_num_free_blocks() + 1
             return count
 
         self._native_capacity_check = original
         self.coordinator.get_num_blocks_to_allocate = check_capacity
+
+    def _prepare_hybrid(self, count, repins=frozenset()):
+        if not count:
+            return True
+        hybrid = self.hiradix.hybrid
+        policy, credit = self.hybrid_admission_quote or (None, None)
+        plan = hybrid.plan_eviction(0, count, protected=self.block_pool.hybrid_protected, policy=policy, repins=repins)
+        if plan is None or (credit is not None and credit <= plan.price):
+            return False
+        hybrid.prepare(plan)
+        return True
 
     def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int, int]:
         tree = self.hiradix
@@ -313,13 +327,17 @@ class MoriKVCacheManager(KVCacheManager):
         issue = len(host_pages) + sum(b.ref_cnt == 0 for b in local_pages) + reserved + watermark + len(preserved)
         if issue > pool.get_num_free_blocks():
             return None
-
+        repins = frozenset(b.block_id for b in local_pages if not b.ref_cnt)
+        host_protection = host.hybrid_protected
+        host.hybrid_protected = host_protection.union(b.block_id for b in host_pages)
         destinations = []
         host_refs = [(block, block.ref_cnt) for block in host_pages]
         local_refs = [(block, block.ref_cnt) for block in local_pages]
         new_id_counts = [len(manager.new_block_ids) for manager in hybrid.managers]
         committed = False
         try:
+            if not self._prepare_hybrid(len(host_pages), repins):
+                return None
             host.touch(host_pages)
             pool.touch(local_pages)
             destinations = pool.get_new_blocks(len(host_pages))
@@ -354,6 +372,8 @@ class MoriKVCacheManager(KVCacheManager):
             committed = True
             return result
         finally:
+            host.hybrid_protected = host_protection
+            pool.hybrid_tier_index.clear()
             self._observed_allocation = None
             try:
                 if not committed:
@@ -504,10 +524,7 @@ class MoriKVCacheManager(KVCacheManager):
             return
         stride = tree.page_size
         prompt_endpoint = request.num_prompt_tokens // stride * stride
-        if restored:
-            endpoint = processed
-        else:
-            endpoint = min(processed // stride * stride, prompt_endpoint)
+        endpoint = processed if restored else processed // stride * stride
         rid = request.request_id
         confirmed = hybrid.confirmed.get(rid, 0)
         retries = self._hybrid_checkpoint_retries
@@ -520,43 +537,64 @@ class MoriKVCacheManager(KVCacheManager):
                 ):
                     retries.discard(rid)
             return
+        if endpoint > len(request.block_hashes) * hybrid.hash_size:
+            return
+        tables = self.get_blocks(rid).blocks
+        exact_finish = processed == endpoint == request.num_tokens and request.status in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+        )
+        if not restored and endpoint > prompt_endpoint and not exact_finish:
+            # Inspect the recorded identity before native cache_blocks can add
+            # a hash. The running state can include tokens past this boundary.
+            for g in hybrid.sparse_groups:
+                n = endpoint // hybrid.managers[g].block_size
+                key, tokens = hybrid.block_key(request.block_hashes, g, n - 1)
+                if len(tables[g]) < n or (
+                    tables[g][n - 1].block_hash != key or tables[g][n - 1].block_hash_num_tokens != tokens
+                ):
+                    return
         super().cache_blocks(request, endpoint)
-        tables = self.get_blocks(request.request_id).blocks
-        for g, manager in enumerate(hybrid.managers):
-            n = endpoint // manager.block_size
-            if len(tables[g]) < n:
-                return
         required = []
         for g, manager in enumerate(hybrid.managers):
             n = endpoint // manager.block_size
-            if g in hybrid.full_groups:
-                start = 0
-            else:
-                start = n - 1
+            start = 0 if g in hybrid.full_groups else n - 1
             group = tables[g][start:n]
-            if not group or any(block.is_null for block in group):
+            invalid = self.block_pool.hybrid_tier_index.invalid
+            if len(tables[g]) < n or not group or any(block.is_null or block.block_id in invalid for block in group):
                 return
             required.append([self.block_pool.null_block] * start + group)
-        if not restored and endpoint < prompt_endpoint:
-            if any(not block.is_null and block.block_hash is None for group in required for block in group):
-                return
-        if restored or endpoint == prompt_endpoint:
+        if (
+            not restored
+            and endpoint < prompt_endpoint
+            and any(not block.is_null and block.block_hash is None for group in required for block in group)
+        ):
+            return
+        if restored or endpoint >= prompt_endpoint:
             for g, group in enumerate(required):
-                manager = hybrid.managers[g]
-                size = manager.block_size
                 for i, block in enumerate(group):
                     if not block.is_null and block.block_hash is None:
-                        key = request.block_hashes[(i + 1) * size // hybrid.hash_size - 1]
-                        self.block_pool._insert_block_hash(make_block_hash_with_group_id(key, g), block, (i + 1) * size)
-                manager.num_cached_block[request.request_id] = max(
-                    manager.num_cached_block.get(request.request_id, 0), len(group)
-                )
+                        key, tokens = hybrid.block_key(request.block_hashes, g, i)
+                        self.block_pool._insert_block_hash(key, block, tokens)
+                manager = hybrid.managers[g]
+                manager.num_cached_block[rid] = max(manager.num_cached_block.get(rid, 0), len(group))
         cp = hybrid.publish(request, endpoint, required)
         hybrid.confirmed[rid] = endpoint
+        hybrid.note_checkpoint(request, cp, prompt=endpoint == prompt_endpoint)
         if endpoint == prompt_endpoint and not restored:
             retries.add(rid)
             if controller.queue_hybrid_checkpoint(request, cp, required):
                 retries.discard(rid)
+        elif cp.owners and not restored:
+            hybrid.retry_backups(request, controller)
+
+    def finish_hybrid(self, request: Request) -> None:
+        hybrid = self.hiradix.hybrid
+        processed = request.num_computed_tokens - request.num_in_flight_tokens
+        self._confirm_hybrid(request, processed)
+        if hybrid.mamba:
+            hybrid.finish_turn(request, completed=True)
+            hybrid.retry_backups(request, self.hiradix.cache_controller)
 
     def allocate_slots(self, request: Request, num_new_tokens: int, *args, **kwargs) -> KVCacheBlocks | None:
         if (tree := self.hiradix) is not None and getattr(tree, "hybrid", None) is not None:
@@ -575,6 +613,7 @@ class MoriKVCacheManager(KVCacheManager):
                 return super().allocate_slots(request, num_new_tokens, *args, **kwargs)
             finally:
                 self._observed_allocation = None
+                self.block_pool.hybrid_tier_index.clear()
         if (
             self.mori_batch_loads
             and request.status == RequestStatus.RUNNING
@@ -949,7 +988,9 @@ class MoriKVCacheManager(KVCacheManager):
     def _retire_hiradix(self, request: Request) -> None:
         if self.hiradix is not None and (hybrid := getattr(self.hiradix, "hybrid", None)) is not None:
             if request.status in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED):
-                self._confirm_hybrid(request, request.num_computed_tokens - request.num_in_flight_tokens)
+                self.finish_hybrid(request)
+            elif hybrid.mamba:
+                hybrid.finish_turn(request, completed=False)
             self._release_swa_lease(request.request_id)
             self._hybrid_offers.pop(request.request_id, None)
             self._hybrid_checkpoint_retries.discard(request.request_id)
