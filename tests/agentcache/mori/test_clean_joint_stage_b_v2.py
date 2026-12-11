@@ -2957,7 +2957,7 @@ def test_astra_gate_6_randomized_eviction_oracle(kind):
     check_randomized_eviction(kind, range(18))
 
 
-def check_randomized_eviction(kind, seeds, *, extended=False):
+def check_randomized_eviction(kind, seeds, *, extended=False, quotes=False):
     pages = 18 if extended else 9
     capacity = 480 if extended else 216
     for seed in seeds:
@@ -3047,6 +3047,14 @@ def check_randomized_eviction(kind, seeds, *, extended=False):
                     context
                 )
                 assert actual.price == pytest.approx(reference.price, abs=1e-12, rel=0), context
+            if quotes:
+                quote = hybrid.plan_eviction(
+                    tier, count, protected=protected, repins=repins, policy=policy, max_price=credit, quote_only=True
+                )
+                assert (quote is not None) == expected, context
+                if quote is not None:
+                    assert quote.price == pytest.approx(actual.price, abs=1e-12, rel=0), context
+                    assert quote.allocation == quote.bundles == quote.generations == (), context
             remote.pool.free_blocks(pinned)
 
 
@@ -3823,3 +3831,178 @@ def test_clean_joint_stage_b_gate_9d_expired_swa_order():
     plan = hybrid.plan_eviction(0, len(expected))
     assert plan.allocation == tuple(block.block_id for block in expected)
     assert not plan.price and all(len(bundle.ids) == 1 for bundle in plan.bundles)
+
+
+def check_gate_9e_swa_tail_order():
+    manager, connector = hybrid_engine("gemma", capacity=1300, host_pages=1300)
+    tree = configure_owner(manager, connector).tree_cache
+    hybrid, policy = tree.hybrid, tree.v8.v9
+    pool = manager.block_pool
+    unused = iter(hybrid.indexes[0].unused)
+    protected, repins = frozenset((next(unused),)), frozenset((next(unused),))
+    quote = hybrid.plan_eviction(0, 3, protected=protected, repins=repins, max_price=0.0, quote_only=True)
+    assert quote is not None and quote.price == 0
+    assert quote.allocation == quote.bundles == quote.generations == ()
+    assert (quote.protected, quote.repins) == (protected, repins)
+
+    pages = 110
+    left, right = (
+        hybrid_request(name, pages * tree.page_size + 1, offset=offset)
+        for name, offset in (("left-tail", 1), ("right-tail", 1000))
+    )
+    top = [(g, pages - 1) for g in range(6)]
+    left_blocks = gate_6_seed(hybrid, left, 0, top[:2])
+    right_blocks = gate_6_seed(hybrid, right, 0, top)
+    left_blocks.update(gate_6_seed(hybrid, left, 0, top[2:]))
+    entries = swa_band_entries(hybrid, pages)
+    for request, blocks in ((left, left_blocks), (right, right_blocks)):
+        present = [entry for entry in entries if request is left or entry != (4, pages - 9)]
+        blocks.update(gate_6_seed(hybrid, request, 0, (entry for entry in present if entry not in top)))
+        gate_6_seed(hybrid, request, 1, present)
+        gate_6_tip(hybrid, request)
+        hybrid.insert(request.block_hashes, pages)[-1].accessed = 10
+    gate_6_tip(hybrid, left, units=pages - 20)
+    pool.get_new_blocks(len(hybrid.indexes[0].unused))
+
+    def check(count, protected=frozenset(), credit=None):
+        reference = BruteHybridEvictionSearch(hybrid, 0, protected, frozenset(), policy)
+        search = _HybridEvictionSearch(hybrid, 0, protected, frozenset(), policy)
+        expected = reference.run(count, credit)
+        assert search.run(count, credit) == expected
+        assert (search.selected, search.bundles, search.price) == (
+            reference.selected,
+            reference.bundles,
+            reference.price,
+        )
+        quote = hybrid.plan_eviction(0, count, protected=protected, policy=policy, max_price=credit, quote_only=True)
+        assert (quote is not None) == expected
+        if quote is not None:
+            assert quote.price == search.price
+            assert quote.allocation == quote.bundles == quote.generations == ()
+        return search
+
+    tie = check(27)
+    assert tie.selected[:12] == [
+        block.block_id
+        for block in (
+            *(left_blocks[key] for key in top[:2]),
+            *(right_blocks[key] for key in top),
+            *(left_blocks[key] for key in top[2:]),
+        )
+    ]
+    assert check(27, credit=tie.price).selected_count == 27
+    assert check(28, credit=tie.price).selected_count == 27
+    bid = left_blocks[3, pages - 45].block_id
+    protected_search = check(800, frozenset((bid,)))
+    assert len(protected_search.selected) == 800 and bid not in protected_search.selected
+
+
+def test_clean_joint_stage_b_gate_9e_multigroup_swa_tail_batch_and_quote_only(monkeypatch):
+    check_gate_9e_swa_tail_order()
+    for kind in ("gemma", "qwen"):
+        check_randomized_eviction(kind, range(18, 22), extended=True, quotes=True)
+
+    manager, connector = hybrid_engine("gemma", capacity=49151, host_pages=106093)
+    owner = configure_owner(manager, connector)
+    tree, controller = owner.tree_cache, connector.scheduler_manager
+    hybrid, pool, policy = tree.hybrid, manager.block_pool, tree.v8.v9
+    index, host = hybrid.indexes
+    pages, runner_pages, local_pages, size = 3500, 3400, 140, tree.page_size
+    assert (len(hybrid.managers), pool.num_gpu_blocks - 1, host.pool.num_gpu_blocks - 1) == (6, 49151, 106093)
+    assert set(hybrid.bands.values()) == {96}
+    policy.physical.page_bytes = connector.slot_bytes
+    for i in range(10):
+        runner = hybrid_request(f"gate-9e-runner-{i}", runner_pages * size, offset=1 + i * 10000, output=128)
+        bind_program(tree, runner, runner.request_id)
+        run_chunked(manager, runner)
+        append_swa_tokens(runner, 1)
+        process_swa(manager, runner, runner.num_tokens)
+        owner.running.append(runner)
+        owner.requests[runner.request_id] = runner
+        drain_writes(controller)
+    pool.evict_blocks(index.ready.copy())
+    assert len(owner.running) == 10
+    assert all(
+        block.ref_cnt
+        for runner in owner.running
+        for group in manager.get_blocks(runner.request_id).blocks
+        for block in group
+        if not block.is_null
+    )
+
+    history = hybrid_request("gate-9e-backed-history", (pages + 1) * size, offset=300001)
+    history_entries = swa_band_entries(hybrid, pages + 1)
+    victims = gate_6_seed(hybrid, history, 0, history_entries)
+    gate_6_seed(hybrid, history, 1, history_entries)
+    gate_6_tip(hybrid, history)
+
+    waiters, matches = [], []
+    prefix = swa_band_entries(hybrid, local_pages)
+    host_entries = swa_band_entries(hybrid, pages)
+    backed = sorted(host_entries + [entry for entry in prefix if entry[0]], key=lambda entry: entry[1])
+    for i in range(10):
+        waiter = hybrid_request(f"gate-9e-waiter-{i}", pages * size + 1, offset=100001 + i * 10000, output=1)
+        gate_6_seed(hybrid, waiter, 1, backed)
+        local = gate_6_seed(hybrid, waiter, 0, prefix)
+        tail = local[0, local_pages - 1]
+        pool.touch([tail])
+        pool.free_blocks([tail])
+        ref = bind_program(tree, waiter, waiter.request_id)
+        match = hybrid.lookup(waiter)
+        assert (match.L, match.T) == (local_pages * size, pages * size)
+        hybrid.claim(ref, match.path[-1], pages * hybrid.stride)
+        enqueue_hybrid_waiter(owner, waiter)
+        waiters.append(waiter)
+        matches.append((waiter, match, True))
+    assert len({(request_program(waiter), waiter.block_hashes[0]) for waiter in waiters}) == 10
+    for i in range(10):
+        length = len(host.unused) // (10 - i)
+        cold = hybrid_request(f"gate-9e-host-{i}", length * size, offset=400001 + i * 10000)
+        gate_6_seed(hybrid, cold, 1, ((0, p) for p in range(length)))
+    pool.get_new_blocks(len(index.unused) + len(index.unindexed_hashed))
+    assert not index.unused and not index.unindexed_hashed and not host.unused
+    hybrid.sync_waiting_tips(matches)
+
+    def timed(action):
+        started = perf_counter_ns()
+        result = action()
+        return result, (perf_counter_ns() - started) / 1e6
+
+    collect()
+    plan, plan_ms = timed(lambda: hybrid.plan_eviction(0, pages, policy=policy, max_price=1.0))
+    quote, quote_ms = timed(lambda: hybrid.plan_eviction(0, pages, policy=policy, max_price=1.0, quote_only=True))
+    print(f"Gate 9e HBM 3500 victims: plan {plan_ms:.3f} ms, quote-only {quote_ms:.3f} ms")
+    assert plan is not None and quote is not None and 0 < plan.price == quote.price < 1.0
+    assert quote.allocation == quote.bundles == quote.generations == ()
+    expected = [
+        bid for pos in range(pages, pages - 96, -1) for bid in sorted(victims[g, pos].block_id for g in range(6))
+    ]
+    assert plan.allocation[: len(expected)] == tuple(expected) and len(plan.allocation) == pages
+
+    plan_eviction, observed = hybrid.plan_eviction, []
+
+    def observe(tier, count, **kwargs):
+        result = plan_eviction(tier, count, **kwargs)
+        if tier == 0 and kwargs.get("max_price") is not None:
+            assert kwargs["quote_only"]
+            assert result is None or result.price >= kwargs["max_price"]
+            observed.append(kwargs["repins"])
+        return result
+
+    monkeypatch.setattr(hybrid, "plan_eviction", observe)
+    tokens = {request.request_id: 1 for request in owner.running}
+    elapsed = []
+    for _ in range(8):
+        hybrid.topology_epoch += 1
+        observed.clear()
+        for runner in owner.running:
+            runner.num_in_flight_tokens = 0
+            append_swa_tokens(runner, 1)
+        step, ms = timed(owner.schedule)
+        elapsed.append(ms)
+        assert step.num_scheduled_tokens == tokens and list(owner.waiting) == waiters
+        assert len(observed) == len(set(observed)) == 10
+    print("Gate 9e decode with 10 distinct waiters (ms/step): " + ", ".join(f"{ms:.3f}" for ms in elapsed))
+    assert plan_ms < 10
+    assert quote_ms < 2
+    assert max(elapsed) < 15

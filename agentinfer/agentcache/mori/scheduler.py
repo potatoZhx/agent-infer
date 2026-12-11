@@ -1708,7 +1708,13 @@ class MoriScheduler(Scheduler):
                                 break
                             # The planner already counts unused slots at zero price.
                             pre_plan = hybrid.plan_eviction(
-                                0, demand, protected=higher_hot, policy=policy, repins=repins, max_price=credit
+                                0,
+                                demand,
+                                protected=higher_hot,
+                                policy=policy,
+                                repins=repins,
+                                max_price=credit,
+                                quote_only=True,
                             )
                             if pre_plan is None or credit <= pre_plan.price:
                                 rejected.append((demand, credit))

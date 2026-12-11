@@ -1780,7 +1780,9 @@ class HybridRadix:
         policy: NativeV9 | None = None,
         repins: frozenset[int] = frozenset(),
         max_price: float | None = None,
+        quote_only: bool = False,
     ) -> HybridEvictionPlan | None:
+        """Plan an allocation, or return its price with an empty allocation for a quote."""
         if tier not in (0, 1):
             raise ValueError("Hybrid eviction tier must be 0 or 1")
         index = self.indexes[tier]
@@ -1789,25 +1791,31 @@ class HybridRadix:
             return None
         if count <= len(index.unused):
             excluded = protected | repins
-            source = (bid for bid in index.unused if bid not in excluded) if excluded else iter(index.unused)
-            ids = tuple(islice(source, count))
-            if len(ids) == count:
-                return HybridEvictionPlan(
-                    tier,
-                    index.pool,
-                    ids,
-                    (),
-                    0.0,
-                    index.version,
-                    tuple((bid, index.generations[bid]) for bid in ids),
-                    protected,
-                    repins,
-                )
+            if quote_only:
+                if not excluded or _count_unprotected(index.unused, excluded, count) == count:
+                    return HybridEvictionPlan(tier, index.pool, (), (), 0.0, index.version, (), protected, repins)
+            else:
+                source = (bid for bid in index.unused if bid not in excluded) if excluded else iter(index.unused)
+                ids = tuple(islice(source, count))
+                if len(ids) == count:
+                    return HybridEvictionPlan(
+                        tier,
+                        index.pool,
+                        ids,
+                        (),
+                        0.0,
+                        index.version,
+                        tuple((bid, index.generations[bid]) for bid in ids),
+                        protected,
+                        repins,
+                    )
         if policy is None and self.tree.v8 is not None:
             policy = self.tree.v8.v9
-        search = _HybridEvictionSearch(self, tier, protected, repins, policy)
+        search = _HybridEvictionSearch(self, tier, protected, repins, policy, quote_only=quote_only)
         if not search.run(count, max_price):
             return None
+        if quote_only:
+            return HybridEvictionPlan(tier, index.pool, (), (), search.price, index.version, (), protected, repins)
         return HybridEvictionPlan(
             tier,
             index.pool,
@@ -2303,16 +2311,30 @@ class HybridRadix:
         self._changed(tier)
 
 
+def _count_unprotected(ids, excluded, need):
+    if not excluded:
+        return min(len(ids), need)
+    found = 0
+    for bid in ids:
+        if found == need:
+            break
+        if bid not in excluded:
+            found += 1
+    return found
+
+
 class _HybridEvictionSearch:
     """Shadow the tier's leaf frontier and evaluate the same closures the pool commits."""
 
-    def __init__(self, tree, tier, protected, repins, policy):
+    def __init__(self, tree, tier, protected, repins, policy, *, quote_only: bool = False):
         self.tree, self.tier = tree, tier
         self.index = tree.indexes[tier]
         self.protected = protected | repins
         self.policy = policy
+        self.quote_only = quote_only
         self._transfer = None
         self.selected = []
+        self.selected_count = 0
         self.bundles = []
         self.removed = set()
         self.removed_copies = set()
@@ -2362,6 +2384,12 @@ class _HybridEvictionSearch:
         )
 
     def copies(self, tier, binding):
+        if self.quote_only and tier == self.tier:
+            owner, group, pos = binding
+            masks = self.masks.get(owner)
+            # A quote records batched single-copy removals only in the local masks.
+            if masks is not None and not (masks.get(group, 0) >> pos & 1):
+                return ()
         copies = self.tree.copies(tier, binding)
         if len(copies) == 1:
             return () if (tier, binding, copies[0].block_id) in self.removed_copies else copies
@@ -3108,6 +3136,113 @@ class _HybridEvictionSearch:
             lo = max(lo, (-other[4]) // stride)
         return lo
 
+    def _record_batch_slot(self, start, binding, bid):
+        self.bundles.append(_HybridEvictionBundle(start, (bid,), frozenset((bid,)), ()))
+        self.selected.append(bid)
+        self.removed.add(bid)
+        self.removed_copies.add((self.tier, binding, bid))
+
+    def _batch_backed_tail(self, edge, group, hi, key, count, max_price, local, remote, entered):
+        tree, tier = self.tree, self.tier
+        stride = tree.stride
+        depth = (hi + 1) * stride
+        other = self._peek_frontier()
+        if other is not None and key[:4] > other[:4]:
+            return
+        base = edge.start // stride
+        lo = max(base + 1, cdiv(edge.start + edge.checkpoint_mask.bit_length(), stride))
+        bid_limit = None
+        if other is not None and key[:4] == other[:4]:
+            other_depth = -other[4]
+            if other_depth > depth:
+                return
+            if other_depth == depth:
+                lo, bid_limit = max(lo, hi), other[5]
+            else:
+                lo = max(lo, other_depth // stride)
+
+        groups = {}
+        below = (1 << hi) - 1
+        for g, mask in local.items():
+            if g == -1:
+                continue
+            backed_ready = remote.get(g, 0) & self.index.ready_masks.get((edge, g), 0)
+            blocks = tree._arrays(edge, g, tier)
+            if g != group:
+                block = blocks[hi - base] if (mask & backed_ready) >> hi & 1 else None
+                if block is None or self._rank_backed(block, (edge, g, hi))[0][:3] != key[:3]:
+                    lo = max(lo, mask.bit_length())
+                    continue
+            groups[g] = mask, blocks
+            lo = max(lo, (mask & ~backed_ready & below).bit_length())
+
+        # Keep the owners and the expiry status of every participating group fixed.
+        bands = {tree.bands[g] for g in groups if g in tree.bands}
+        for tip in edge.owners:
+            end = tip.units // stride
+            if tip.units < depth:
+                lo = max(lo, end)
+            for band in bands:
+                if end - band <= hi:
+                    lo = max(lo, end - band)
+        if bands and not edge.owners:
+            lo = max(lo, edge.end // stride - min(bands))
+
+        if lo > hi:
+            return
+        ready, slots, replicas = self.index.ready, tree.slots[tier], tree.replicas[tier]
+        price = key[1]
+        selected, spent = self.selected_count, self.price
+        taken = {}
+        for pos in range(hi, lo - 1, -1):
+            bit = 1 << pos
+            candidates = []
+            for g, (mask, blocks) in groups.items():
+                # The initial pop already cleared its binding from local.
+                if mask & bit:
+                    block = blocks[pos - base]
+                    if block is None:
+                        break
+                    bid = block.block_id
+                    if len(slots[bid]) != 1 or (replicas and (edge, g, pos) in replicas):
+                        # Their closure can rank ahead of a simpler peer at this depth.
+                        break
+                    candidates.append((bid, g))
+            else:
+                candidates.sort()
+                for bid, g in candidates:
+                    if (
+                        (bid_limit is not None and bid >= bid_limit)
+                        or bid not in ready
+                        or bid in self.protected
+                        or bid in self.removed
+                        or bid in self._blocked_blocks
+                    ):
+                        break
+                    total_price = spent + price
+                    if max_price is not None and total_price >= max_price:
+                        break
+                    if not self.quote_only:
+                        self._record_batch_slot(selected, (edge, g, pos), bid)
+                    selected += 1
+                    spent = total_price
+                    taken[g] = pos
+                    if selected == count:
+                        break
+                else:
+                    continue
+            break
+
+        self.selected_count, self.price = selected, spent
+        for g, pos in taken.items():
+            mask = local[g] & ((1 << pos) - 1)
+            if mask:
+                local[g] = mask
+            else:
+                del local[g]
+        if not local:
+            self._shrink_frontier(edge, entered)
+
     def _batch_run(self, key, price, lost, count, max_price, full, swa, entered):
         tree, tier = self.tree, self.tier
         ((_, binding, bid),) = lost
@@ -3121,12 +3256,20 @@ class _HybridEvictionSearch:
             return
         base = edge.start // tree.stride
         local = self.masks[edge]
-        remote_mask = self.remote_masks.get(edge, edge.present[1 - tier]).get(group, 0)
+        remote = self.remote_masks.get(edge, edge.present[1 - tier])
+        remote_mask = remote.get(group, 0)
         if expired:
             mask = self._expiry_masks[expiry_key] & local.get(group, 0) & (-1 << (hi + 1))
             positions = self._low_positions(mask)
         else:
-            lo = self._frontier_run_floor(edge, group, hi, key, bool(remote_mask & (1 << hi)))
+            backed = bool(remote_mask & (1 << hi))
+            if backed and not tree.mamba and (len(local) > 1 or group not in local):
+                self._batch_backed_tail(edge, group, hi, key, count, max_price, local, remote, entered)
+                return
+            lo = self._frontier_run_floor(edge, group, hi, key, backed)
+            if self.quote_only:
+                # A previously batched slot can still have a physical block in its array.
+                lo = max(lo, (((1 << hi) - 1) & ~local.get(group, 0)).bit_length())
             positions = range(hi - 1, lo - 1, -1)
 
         taken = 0
@@ -3135,8 +3278,8 @@ class _HybridEvictionSearch:
         replicas = tree.replicas[tier]
         slots = tree.slots[tier]
         ready = self.index.ready
+        selected, spent = self.selected_count, self.price
         for pos in positions:
-            ref = edge, group, pos
             block = blocks[pos - base]
             if (
                 block is None
@@ -3145,25 +3288,25 @@ class _HybridEvictionSearch:
                 or bid in self.removed
                 or bid in self._blocked_blocks
             ):
-                if expired and ref not in replicas:
+                if expired and (edge, group, pos) not in replicas:
                     continue
                 break
-            if len(slots[bid]) != 1 or ref in replicas:
+            if len(slots[bid]) != 1 or (replicas and (edge, group, pos) in replicas):
                 break
-            total_price = self.price + price
+            total_price = spent + price
             if max_price is not None and total_price >= max_price:
                 break
-            self.bundles.append(_HybridEvictionBundle(len(self.selected), (bid,), frozenset((bid,)), ()))
-            self.selected.append(bid)
-            self.removed.add(bid)
-            self.removed_copies.add((tier, ref, bid))
-            self.price = total_price
+            if not self.quote_only:
+                self._record_batch_slot(selected, (edge, group, pos), bid)
+            selected += 1
+            spent = total_price
             if expired:
                 taken |= 1 << pos
             length += 1
-            if len(self.selected) == count:
+            if selected == count:
                 break
         if length:
+            self.selected_count, self.price = selected, spent
             if not expired:
                 taken = ((1 << length) - 1) << (hi - length)
             mask = local[group] & ~taken
@@ -3188,10 +3331,15 @@ class _HybridEvictionSearch:
 
     def run(self, count, max_price: float | None = None):
         for slots in (self.index.unused, self.index.unindexed_hashed):
-            self.selected.extend(self.available_ids(slots, count - len(self.selected)))
-            if len(self.selected) == count:
+            need = count - self.selected_count
+            if self.quote_only:
+                self.selected_count += _count_unprotected(slots, self.protected, need)
+            else:
+                self.selected.extend(self.available_ids(slots, need))
+                self.selected_count = len(self.selected)
+            if self.selected_count == count:
                 return True
-        while len(self.selected) < count:
+        while self.selected_count < count:
             if max_price is not None and self.price >= max_price:
                 return False
             candidate = self.choose()
@@ -3199,35 +3347,33 @@ class _HybridEvictionSearch:
                 return False
             key, price, ids, lost, dropped, changes = candidate
             tier = self.tier
-            if len(lost) == 1:
-                local = frozenset(ids)
-                remote = ()
+            need = count - self.selected_count
+            if self.quote_only:
+                self.selected_count += min(len(ids), need)
             else:
-                other = self.tree.indexes[1 - tier]
-                local = frozenset(bid for side, _, bid in lost if side == tier)
-                remote = tuple({(bid, other.generations[bid]) for side, _, bid in lost if side != tier})
-            self.bundles.append(
-                _HybridEvictionBundle(
-                    len(self.selected),
-                    ids,
-                    local,
-                    remote,
-                )
-            )
-            self.selected.extend(ids[: count - len(self.selected)])
+                if len(lost) == 1:
+                    local = frozenset(ids)
+                    remote = ()
+                else:
+                    other = self.tree.indexes[1 - tier]
+                    local = frozenset(bid for side, _, bid in lost if side == tier)
+                    remote = tuple({(bid, other.generations[bid]) for side, _, bid in lost if side != tier})
+                self.bundles.append(_HybridEvictionBundle(self.selected_count, ids, local, remote))
+                self.selected.extend(ids[:need])
+                self.selected_count = len(self.selected)
             self.price += price
             self.removed.update(ids)
             self.removed_copies.update(lost)
             self.dropped.update(dropped)
             full, swa, sparse, owners, _ = changes
             entered = self.remove_from_frontier(lost)
-            if self._interior is None and len(lost) == 1 and not dropped and len(self.selected) < count:
+            if self._interior is None and len(lost) == 1 and not dropped and self.selected_count < count:
                 self._batch_run(key, price, lost, count, max_price, full, swa, entered)
             for base, delta in ((self.full_holes, full), (self.swa_holes, swa), (self.sparse_holes, sparse)):
                 for key, mask in delta.items():
                     base[key] = base.get(key, 0) | mask
             affected = self._invalidate_tip_prices(swa, sparse, owners) if owners or swa or sparse else owners
-            if len(self.selected) < count and not (max_price is not None and self.price >= max_price):
+            if self.selected_count < count and not (max_price is not None and self.price >= max_price):
                 self._refresh_candidates(lost, dropped, entered, affected)
                 if self._interior is not None:
                     self._interior.invalidate(lost, dropped, affected, swa, sparse)
