@@ -589,6 +589,7 @@ class HybridRadix:
         self.tips = {}
         self.waiting_tips = []
         self._hot_ready = 0
+        self._hot_skipped = False
         self.admission_miss = None
         self.checkpoints = set()
         self.restore_disabled = set()
@@ -1042,8 +1043,11 @@ class HybridRadix:
             action = self.ready[tier].add if ready else self.ready[tier].discard
             action(block.block_id)
             self.pin_epoch += 1
-            if tier == 0 and self._hot_cache is not None and block.block_id in self._hot_cache[1]:
-                self._hot_ready += 1 if ready else -1
+            if tier == 0 and self._hot_cache is not None:
+                if block.block_id in self._hot_cache[1]:
+                    self._hot_ready += 1 if ready else -1
+                if self._hot_skipped or self._hot_ready > (self.tree.device.pool.num_gpu_blocks - 1) // 2:
+                    self._hot_cache = None
 
     def free_uncached(self, tier):
         pool = self.tree.host.pool if tier else self.tree.device.pool
@@ -1061,20 +1065,56 @@ class HybridRadix:
                 yield from (pair[tier] for pair in cp.sparse_deps.values() if pair[tier] is not None)
             edge = edge.parent
 
+    def active_set_slots(self, residents, *, exclude_program=None) -> int:
+        ids = {r.request_id for r in residents}
+        attached = (block for manager in self.managers for rid in ids for block in manager.req_to_blocks.get(rid, ()))
+        owned = (
+            block
+            for ref, tip in self.tips.items()
+            if ref != exclude_program and self.tree.placement.has_program(ref)
+            for tier in (0, 1)
+            for block in self.owned_blocks(tip, tier)
+        )
+        return len(
+            {
+                (block.block_hash, block.block_hash_num_tokens)
+                if block.block_hash is not None
+                else (id(block.pool), block.block_id)
+                for block in chain(attached, owned)
+                if block is not None and not block.is_null
+            }
+        )
+
     def acting_hot_slots(self, index):
         scale = index.scale if index is not None else 0
-        key = self.revision, index, scale, index.heat_revision[scale - 1] if scale else 0
+        refs = (
+            frozenset(ref for ref in index.hot[scale - 1] if ref in self.tips and self.tree.placement.has_program(ref))
+            if scale
+            else frozenset()
+        )
+        key = self.revision, index, scale, index.heat_revision[scale - 1] if scale else 0, refs
         if self._hot_cache is not None and self._hot_cache[0] == key:
             return self._hot_cache[1]
-        refs = index.hot[scale - 1] if scale else ()
-        result = frozenset(
-            block.block_id
-            for ref in refs
-            if (tip := self.tips.get(ref)) is not None and self.tree.placement.has_program(ref)
-            for block in self.owned_blocks(tip, 0)
-        )
+
+        def recency(ref):
+            program = index.factors.for_program(ref)
+            since = program.acting_since if program is not None else None
+            return (since if since is not None else -float("inf")), ref
+
+        budget = max(0, (self.tree.device.pool.num_gpu_blocks - 1) // 2)
+        protected, protected_ready = set(), set()
+        self._hot_skipped = False
+        for ref in sorted(refs, key=recency, reverse=True):
+            blocks = {block.block_id for block in self.owned_blocks(self.tips[ref], 0)}
+            new_ready = (blocks & self.ready[0]) - protected_ready
+            if len(protected_ready) + len(new_ready) > budget:
+                self._hot_skipped = True
+                continue
+            protected.update(blocks)
+            protected_ready.update(new_ready)
+        result = frozenset(protected)
         self._hot_cache = key, result
-        self._hot_ready = len(result & self.ready[0])
+        self._hot_ready = len(protected_ready)
         return result
 
     def waiter_hot(self, request, prefix, use_mixed=False):
@@ -1165,19 +1205,28 @@ class HybridRadix:
             return self._hot_ready
         return len(hot & self.ready[0])
 
-    def eviction_quote(self, needed, hot, policy, repins=frozenset()):
-        pool = self.tree.device.pool
-        victims = set()
-        cursor = pool.free_block_queue.fake_free_list_head.next_free_block
-        while cursor is not None and cursor.next_free_block is not None and len(victims) < needed:
-            bid = cursor.block_id
-            if bid in self.ready[0] and bid not in hot and bid not in repins:
-                victims.add(bid)
-            cursor = cursor.next_free_block
-        if len(victims) < needed:
-            return float("inf")
+    def eviction_quote(self, needed, hot, policy, repins=frozenset(), *, allow_hot=False) -> float:
+        return self.eviction_quote_plan(needed, hot, policy, repins, allow_hot=allow_hot)[0]
 
-        probabilities, cliffs, swa_cliffs, removed = {}, {}, {}, {}
+    def eviction_quote_plan(
+        self, needed, hot, policy, repins=frozenset(), *, allow_hot=False
+    ) -> tuple[float, frozenset[int]]:
+        pool = self.tree.device.pool
+        victims, hot_victims = set(), set()
+        for select_hot in (False, True) if allow_hot else (False,):
+            cursor = pool.free_block_queue.fake_free_list_head.next_free_block
+            while cursor is not None and cursor.next_free_block is not None and len(victims) < needed:
+                bid = cursor.block_id
+                if bid in self.ready[0] and (bid in hot) == select_hot and bid not in repins:
+                    victims.add(bid)
+                    if select_hot:
+                        hot_victims.add(bid)
+                cursor = cursor.next_free_block
+        if len(victims) < needed:
+            return float("inf"), frozenset()
+
+        probabilities, swa_cliffs, removed = {}, {}, {}
+        mamba_tips, removed_checkpoints, removed_full = {}, {}, {}
         price = 0.0
         transfer = policy.physical.transfer(1, self.tree.page_size, "h2d")
         bindings = {ref for bid in victims for ref in self.slots[0][bid]}
@@ -1188,6 +1237,8 @@ class HybridRadix:
                 edge = owner.edge
                 backed = owner.sparse_deps[g, pos][1] is not None
                 end = owner.units
+                if not backed:
+                    removed_checkpoints[edge] = removed_checkpoints.get(edge, 0) | (1 << (end - edge.start - 1))
             else:
                 copies = self.replicas[0].get(binding)
                 if copies is not None and not victims.issuperset(copies):
@@ -1195,12 +1246,16 @@ class HybridRadix:
                 edge = owner
                 backed = self._arrays(edge, g, 1)[pos - edge.start // self.stride] is not None
                 end = (pos + 1) * self.stride
-                if sparse and not backed:
-                    slot = edge, g
-                    removed[slot] = removed.get(slot, 0) | (1 << (pos - edge.start // self.stride))
+                if not backed:
+                    bit = 1 << (pos - edge.start // self.stride)
+                    if self.mamba:
+                        removed_full[edge] = removed_full.get(edge, 0) | bit
+                    elif sparse:
+                        slot = edge, g
+                        removed[slot] = removed.get(slot, 0) | bit
             unit_cost = 0.0
             for tip in edge.owners:
-                if end > tip.units or (self.mamba and sparse and end != tip.units):
+                if end > tip.units or (self.mamba and sparse and backed and end != tip.units):
                     continue
                 if not self.mamba and sparse and pos < tip.units // self.stride - self.bands[g]:
                     continue
@@ -1211,18 +1266,12 @@ class HybridRadix:
                     continue
                 if backed:
                     unit_cost = max(unit_cost, hit * transfer)
+                elif self.mamba:
+                    key = tip.edge, tip.units
+                    mamba_tips[key] = max(mamba_tips.get(key, 0.0), hit)
                 elif sparse:
                     key = tip.edge, tip.units
-                    if self.mamba:
-                        if not self.full_is_live(owner):
-                            continue
-                        previous = max((u for u in edge.sparse_checkpoints if u < end), default=edge.start)
-                        delta = policy.physical.prefill(end * self.hash_size) - policy.physical.prefill(
-                            previous * self.hash_size
-                        )
-                        cliffs[key] = max(cliffs.get(key, 0.0), hit * delta)
-                    else:
-                        swa_cliffs[key] = max(swa_cliffs.get(key, 0.0), hit)
+                    swa_cliffs[key] = max(swa_cliffs.get(key, 0.0), hit)
                 else:
                     tokens = end * self.hash_size
                     recompute = policy.physical.prefill(tokens) - policy.physical.prefill(tokens - self.tree.page_size)
@@ -1230,12 +1279,40 @@ class HybridRadix:
             price += unit_cost
         return (
             price
-            + sum(cliffs.values())
+            + sum(
+                hit * self._mamba_cliff(edge, units, removed_full, removed_checkpoints, policy.physical.prefill)
+                for (edge, units), hit in mamba_tips.items()
+            )
             + sum(
                 hit * self._swa_cliff(edge, units, removed, policy.physical.prefill)
                 for (edge, units), hit in swa_cliffs.items()
-            )
+            ),
+            frozenset(hot_victims),
         )
+
+    def _mamba_cliff(self, edge, units, removed_full, removed_checkpoints, prefill):
+        # Replay the mixed-prefix reachability masks on the tip's path. A split
+        # boundary has no replayable state unless it carries a live checkpoint.
+        path = []
+        while edge is not self.root:
+            path.append(edge)
+            edge = edge.parent
+
+        def executable(full_holes, dropped):
+            last = 0
+            for node in reversed(path):
+                stop = min(node.end, units)
+                reached = self._reachable(node, stop, node.full_mixed_mask & ~full_holes.get(node, 0))
+                live = node.mixed_mask & ~dropped.get(node, 0) & ((1 << max(0, reached - node.start)) - 1)
+                if live:
+                    last = node.start + live.bit_length()
+                if reached < stop:
+                    break
+            return last
+
+        intact = executable({}, {})
+        cut = executable(removed_full, removed_checkpoints)
+        return max(0.0, prefill(intact * self.hash_size) - prefill(cut * self.hash_size))
 
     def _swa_cliff(self, edge, units, removed, prefill):
         path = []

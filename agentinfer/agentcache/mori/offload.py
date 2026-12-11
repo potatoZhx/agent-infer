@@ -126,7 +126,9 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         self.slot_bytes = slot_bytes
         self.writeback_bytes = allowance
         self._hybrid_writes = deque()
-        self._hybrid_tickets = {}
+        self._hybrid_tickets: dict[
+            int, tuple[list[tuple[HybridWriteback | SWAWriteback, list[KVCacheBlock]]], list[int]]
+        ] = {}
         self._hybrid_jobs = set()
         self._failed_hybrid_tickets = set()
         self._hybrid_worker_acks = {}
@@ -146,10 +148,19 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         state = self._reqs_to_load.get(request_id)
         return () if state is None else state.transfer_meta.gpu_block_ids
 
-    def queue_hybrid_checkpoint(self, request, checkpoint, tables):
+    def hybrid_inflight_loads(self) -> tuple[int, int]:
+        pending, abandoned = self._reqs_to_load, self._abandoned_reqs_to_load
+        slots = sum(
+            len(state.transfer_meta.gpu_block_ids) for loads in (pending, abandoned) for state in loads.values()
+        )
+        return len(pending) + len(abandoned), slots
+
+    def queue_hybrid_checkpoint(self, request, checkpoint, tables) -> bool:
         hybrid = self.hybrid
-        if checkpoint.storing or checkpoint.program in hybrid.tree.forced_cold_programs:
-            return
+        if checkpoint.storing:
+            return True
+        if checkpoint.program in hybrid.tree.forced_cold_programs:
+            return False
         pool, gpu = self.cpu_block_pool, self._gpu_block_pool
         keys, locate, source, retained = [], [], [], []
         host_tables = tuple([None] * len(group) for group in tables)
@@ -169,19 +180,34 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
                     source.append(block)
         if not source:
             hybrid.publish(request, checkpoint.units * hybrid.hash_size, host_tables, tier=1, cp=checkpoint)
-            return
-        pool.touch(retained)
-        if len(source) > pool.get_num_free_blocks() or self.slot_bytes > self.writeback_bytes:
-            pool.free_blocks(retained)
-            return
-        checkpoint.storing = True
-        gpu.touch(source)
-        destination = pool.get_new_blocks(len(source))
+            return True
+        if self.slot_bytes > self.writeback_bytes:
+            return False
+        retained_refs = {block.block_id: (block, block.ref_cnt) for block in retained}
+        source_refs = {block.block_id: (block, block.ref_cnt) for block in source}
+        try:
+            pool.touch(retained)
+            if len(source) > pool.get_num_free_blocks():
+                pool.free_blocks(retained)
+                return False
+            checkpoint.storing = True
+            gpu.touch(source)
+            destination = pool.get_new_blocks(len(source))
+        except BaseException:
+            pool.free_blocks(
+                block for block, refs in reversed(retained_refs.values()) for _ in range(block.ref_cnt - refs)
+            )
+            gpu.free_blocks(
+                block for block, refs in reversed(source_refs.values()) for _ in range(block.ref_cnt - refs)
+            )
+            checkpoint.storing = False
+            raise
         for (g, i), block in zip(locate, destination, strict=True):
             host_tables[g][i] = block
         job = HybridWriteback(request, checkpoint, host_tables, source, destination, retained, keys)
         self._hybrid_writes.append(job)
         self._hybrid_jobs.add(checkpoint)
+        return True
 
     def queue_swa_writeback(self, request, endpoint, entries):
         hybrid = self.hybrid
@@ -220,9 +246,10 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
             job.cursor = stop
             job.pending += 1
             allowance -= count
-            metadata.store_gpu_blocks.extend(block.block_id for block in job.source[start:stop])
+            chunk_src = job.source[start:stop]
+            metadata.store_gpu_blocks.extend(block.block_id for block in chunk_src)
             metadata.store_cpu_blocks.extend(block.block_id for block in job.destination[start:stop])
-            batch.append(job)
+            batch.append((job, chunk_src))
             if stop == len(job.source):
                 self._hybrid_writes.popleft()
         if batch:
@@ -234,15 +261,21 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         batch, gpu_ids = self._hybrid_tickets.pop(ticket, ((), ()))
         if gpu_ids and self.policy_trace is not None:
             self.policy_trace.ack_store(gpu_ids)
-        for job in batch:
+        for job, chunk_src in batch:
+            self._gpu_block_pool.free_blocks(reversed(chunk_src))
             job.pending -= 1
             if failed and not job.failed:
-                job.failed = True
                 if job.cursor < len(job.source):
                     self._hybrid_writes.remove(job)
-                    job.cursor = len(job.source)
+                self._cancel_hybrid_writeback(job)
             if not job.pending and job.cursor == len(job.source):
                 self._finish_hybrid_writeback(job)
+        return batch, gpu_ids
+
+    def _cancel_hybrid_writeback(self, job):
+        job.failed = True
+        self._gpu_block_pool.free_blocks(reversed(job.source[job.cursor :]))
+        job.cursor = len(job.source)
 
     def _finish_hybrid_writeback(self, job):
         pool = self.cpu_block_pool
@@ -273,7 +306,6 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
                 pool.free_blocks(reversed(job.retained))
                 if job.failed and job.checkpoint.mixed_missing:
                     self.hybrid._drop_checkpoint(job.checkpoint)
-            self._gpu_block_pool.free_blocks(reversed(job.source))
             pool.free_blocks(reversed(job.destination))
 
     def hybrid_pending(self):
@@ -615,11 +647,10 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         if self.hybrid_pending():
             pending = {id(job): job for job in self._hybrid_writes}
             for batch, _ in self._hybrid_tickets.values():
-                pending.update((id(job), job) for job in batch)
+                pending.update((id(job), job) for job, _ in batch)
             self._hybrid_writes.clear()
             for job in pending.values():
-                job.failed = True
-                job.cursor = len(job.source)
+                self._cancel_hybrid_writeback(job)
                 if not job.pending:
                     self._finish_hybrid_writeback(job)
         if self._tree is not None:

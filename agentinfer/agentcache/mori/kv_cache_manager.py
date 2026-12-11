@@ -66,6 +66,7 @@ class MoriKVCacheManager(KVCacheManager):
         self._observed_allocation: tuple[str, int] | None = None
         self._native_capacity_check = None
         self._hybrid_offers = OrderedDict()
+        self._hybrid_checkpoint_retries: set[str] = set()
         self._swa_leases = {}
         self._swa_milestones = {}
         self._swa_retirement = []
@@ -146,6 +147,7 @@ class MoriKVCacheManager(KVCacheManager):
             self._observed_allocation = None
             self._eviction_stores.clear()
             self._hybrid_offers.clear()
+            self._hybrid_checkpoint_retries.clear()
             for manager, retire in self._swa_retirement:
                 manager.remove_skipped_blocks = retire
             self._swa_retirement.clear()
@@ -506,7 +508,17 @@ class MoriKVCacheManager(KVCacheManager):
             endpoint = processed
         else:
             endpoint = min(processed // stride * stride, prompt_endpoint)
-        if endpoint <= hybrid.confirmed.get(request.request_id, 0):
+        rid = request.request_id
+        confirmed = hybrid.confirmed.get(rid, 0)
+        retries = self._hybrid_checkpoint_retries
+        controller = tree.cache_controller
+        if endpoint <= confirmed:
+            if not restored and endpoint == confirmed == prompt_endpoint and rid in retries:
+                prefix = hybrid.probe(request.block_hashes, endpoint)
+                if prefix.T != endpoint or controller.queue_hybrid_checkpoint(
+                    request, prefix.mixed, hybrid.tables(prefix, mixed=True)
+                ):
+                    retries.discard(rid)
             return
         super().cache_blocks(request, endpoint)
         tables = self.get_blocks(request.request_id).blocks
@@ -540,9 +552,11 @@ class MoriKVCacheManager(KVCacheManager):
                     manager.num_cached_block.get(request.request_id, 0), len(group)
                 )
         cp = hybrid.publish(request, endpoint, required)
-        hybrid.confirmed[request.request_id] = endpoint
+        hybrid.confirmed[rid] = endpoint
         if endpoint == prompt_endpoint and not restored:
-            tree.cache_controller.queue_hybrid_checkpoint(request, cp, required)
+            retries.add(rid)
+            if controller.queue_hybrid_checkpoint(request, cp, required):
+                retries.discard(rid)
 
     def allocate_slots(self, request: Request, num_new_tokens: int, *args, **kwargs) -> KVCacheBlocks | None:
         if (tree := self.hiradix) is not None and getattr(tree, "hybrid", None) is not None:
@@ -938,6 +952,7 @@ class MoriKVCacheManager(KVCacheManager):
                 self._confirm_hybrid(request, request.num_computed_tokens - request.num_in_flight_tokens)
             self._release_swa_lease(request.request_id)
             self._hybrid_offers.pop(request.request_id, None)
+            self._hybrid_checkpoint_retries.discard(request.request_id)
             hybrid.confirmed.pop(request.request_id, None)
             hybrid.forget_request(request.request_id)
             if request.is_finished():
