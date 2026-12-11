@@ -1243,7 +1243,7 @@ class HybridRadix:
             branches.append((*inherited[-1:], turn))
         self._sync_memberships(owner)
 
-    def _sync_memberships(self, owner):
+    def _sync_memberships(self, owner, *, drop_unowned: bool = True):
         roles = defaultdict(set)
         for branch in self._turns.get(owner, ()):
             for turn in branch:
@@ -1279,7 +1279,7 @@ class HybridRadix:
                 self._repair[owner].add(cp)
         for cp in previous.keys() - roles.keys():
             self._release_checkpoint_owner(cp, owner)
-            if cp in self.checkpoints and not cp.owners:
+            if drop_unowned and cp in self.checkpoints and not cp.owners:
                 self._drop_checkpoint(cp, reap=False)
 
     def _release_checkpoint_owner(self, cp, owner):
@@ -1336,7 +1336,7 @@ class HybridRadix:
         for rid, (owner, _) in tuple(self._unfinished.items()):
             if owner == program:
                 del self._unfinished[rid]
-        self._sync_memberships(program)
+        self._sync_memberships(program, drop_unowned=False)
         for tips in (self.tips, self.prompt_tips):
             if (tip := tips.pop(program, None)) is not None:
                 self._remove_tip(tip)

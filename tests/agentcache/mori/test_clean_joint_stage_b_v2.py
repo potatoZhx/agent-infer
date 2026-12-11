@@ -4006,3 +4006,108 @@ def test_clean_joint_stage_b_gate_9e_multigroup_swa_tail_batch_and_quote_only(mo
     assert plan_ms < 10
     assert quote_ms < 2
     assert max(elapsed) < 15
+
+
+def test_clean_joint_stage_b_gate_9f_mamba_release_preserves_host_restore():
+    # A two-page boundary needs two Full pages and three Mamba states.
+    manager, connector = hybrid_engine("qwen", capacity=10, host_pages=20, retention_interval=0)
+    tree = configure_owner(manager, connector).tree_cache
+    hybrid, controller = tree.hybrid, connector.scheduler_manager
+    programs = HiRadixProgramCache(tree)
+    boundary = 2 * tree.page_size
+    normal = RequestStatus.FINISHED_STOPPED
+
+    def prefill(name, offset, *, program=None):
+        request = hybrid_request(name, boundary + 16, offset=offset, output=1)
+        ref = bind_program(tree, request, program or name)
+        assert finish_checkpoint(manager, request) == boundary
+        checkpoint = hybrid.lookup(request).local
+        request.status = normal
+        manager.free(request)
+        assert checkpoint.owners == {ref}
+        return request, ref, checkpoint
+
+    prime, owner, cp = prefill("prime", 1)
+    (job,) = controller._hybrid_writes
+    assert job.checkpoint is cp and cp.storing and cp.dirty_host
+    ticket = announce(controller).store_event
+    programs.retire_v8(owner)
+    assert cp in hybrid.checkpoints and cp.storing and not cp.orphaned
+    assert cp.owners == cp.roles == set() and not cp.edge.owners
+    ack(controller, ticket)
+    drain_writes(controller)
+    host_ids = {block.block_id for block in job.destination}
+    assert len(host_ids) == 5 and all(hybrid.indexes[1].valid_binding(bid) for bid in host_ids)
+    assert not cp.storing and not cp.dirty_host and hybrid.full_is_live(cp, tier=1)
+    assert cp.owners == set()
+
+    _, live_owner, live = prefill("live", 1000)
+    drain_writes(controller)
+    search = _HybridEvictionSearch(hybrid, 1, frozenset(), frozenset(), tree.v8.v9)
+    dead_rank = search.rank(next(iter(cp.sparse_deps.values()))[1])
+    live_rank = search.rank(next(iter(live.sparse_deps.values()))[1])
+    assert dead_rank[0][:2] == (1, 0.0) and dead_rank[1] == 0.0
+    assert dead_rank[0] < live_rank[0]
+    plan = hybrid.plan_eviction(1, len(hybrid.indexes[1].unused) + 1)
+    assert plan.allocation[-1] in host_ids and plan.price == 0.0
+
+    def pressure(round_number):
+        program = f"pressure-{round_number}"
+        checkpoints = []
+        for i in range(2):
+            _, ref, checkpoint = prefill(f"{program}-{i}", 2000 + 1000 * (round_number * 2 + i), program=program)
+            drain_writes(controller)
+            checkpoints.append(checkpoint)
+        programs.retire_v8(ref)
+        assert all(checkpoint.owners == set() and not checkpoint.dirty_host for checkpoint in checkpoints)
+        assert not hybrid.indexes[1].unused
+        assert live in hybrid.checkpoints and live.owners == {live_owner} and not live.dirty_host
+        return checkpoints
+
+    def restore(branch):
+        waiter = hybrid_request(f"warm-{branch}", boundary + 16, offset=7000 + branch * 1000, output=16)
+        units = boundary // hybrid.hash_size
+        waiter.block_hashes[:units] = prime.block_hashes[:units]
+        assert waiter.block_hashes[units] != prime.block_hashes[units]
+        ref = bind_program(tree, waiter, owner.program_id)
+        offer = manager.hybrid_offer(waiter)
+        assert (offer.local, offer.total, offer.prefix.mixed) == (0, boundary, cp)
+        assert connector.get_num_new_matched_tokens(waiter, 0) == (boundary, True)
+        accessed = cp.edge.accessed
+        assert manager.allocate_slots(waiter, 0, hybrid_offer=offer, num_external_computed_tokens=boundary) is not None
+        metadata = announce(controller)
+        assert set(metadata.load_cpu_blocks) == host_ids and len(metadata.load_gpu_blocks) == len(host_ids)
+        assert cp.edge.accessed > accessed
+        controller.update_connector_output(KVConnectorOutput(finished_recving={waiter.request_id}))
+        waiter.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        waiter.num_computed_tokens = boundary
+        manager.cache_blocks(waiter, boundary)
+        assert hybrid.lookup(waiter).local is cp and cp.owners == {ref}
+        waiter.status = normal
+        manager.free(waiter)
+        programs.retire_v8(ref)
+        assert cp in hybrid.checkpoints and cp.owners == set() and not cp.orphaned
+
+    old_pressure = pressure(0)
+    restore(1)
+    assert all(checkpoint.edge.accessed < cp.edge.accessed for checkpoint in old_pressure)
+    pressure(1)
+    assert all(checkpoint.orphaned and checkpoint not in hybrid.checkpoints for checkpoint in old_pressure)
+    assert hybrid.full_is_live(cp, tier=1) and not cp.dirty_host
+    restore(2)
+
+    manager, connector = hybrid_engine("qwen", capacity=32, host_pages=1, retention_interval=0)
+    hybrid = manager.hiradix.hybrid
+    connector.scheduler_manager.writeback_bytes = 0
+    owner = manager.hiradix.placement.register("last-two")
+    first, oldest = qwen_growth_turn(manager, owner, "turn-1", 1, status=normal)
+    second, previous = qwen_growth_turn(manager, owner, "turn-2", 2, ancestor=first, status=normal)
+    assert hybrid.checkpoints == {oldest, previous}
+    third, newest = qwen_growth_turn(manager, owner, "turn-3", 3, ancestor=second, status=normal)
+    assert oldest.orphaned and oldest.owners == set() and hybrid.checkpoints == {previous, newest}
+    for status in (RequestStatus.FINISHED_ABORTED, RequestStatus.PREEMPTED):
+        attempt, temporary = qwen_growth_turn(manager, owner, f"cancel-{status}", 4, ancestor=third)
+        assert temporary in hybrid.checkpoints and temporary.owners == {owner}
+        attempt.status = status
+        manager.free(attempt)
+        assert temporary.orphaned and temporary.owners == set() and hybrid.checkpoints == {previous, newest}
