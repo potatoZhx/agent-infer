@@ -95,6 +95,7 @@ class SWAWriteback:
     positions: tuple[tuple[int, int, BlockHashWithGroupId, int], ...]
     source: list[KVCacheBlock]
     destination: list[KVCacheBlock]
+    retained: list[KVCacheBlock]
     guard: tuple[None, int]
     cursor: int = 0
     pending: int = 0
@@ -225,17 +226,25 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         if request_program(request) in hybrid.tree.forced_cold_programs or self.slot_bytes > self.writeback_bytes:
             return
         pool, gpu = self.cpu_block_pool, self._gpu_block_pool
-        source, positions = [], []
+        source, positions, retained = [], [], []
         for g, i, block in entries:
             key, tokens = hybrid.block_key(request.block_hashes, g, i)
-            if key not in self._hybrid_pending_keys and pool.get_indexed_copy(key) is None:
+            copy = pool.get_exact_cached_block(request.block_hashes[tokens // hybrid.hash_size - 1], g, tokens)
+            if copy is not None:
+                retained.append(copy)
+            elif key not in self._hybrid_pending_keys:
                 source.append(block)
                 positions.append((g, i, key, tokens))
-        if not source or len(source) > pool.get_num_free_blocks():
+        if not source:
             return
-        gpu.touch(source)
+        retained_refs = {block.block_id: (block, block.ref_cnt) for block in retained}
+        source_refs = {block.block_id: (block, block.ref_cnt) for block in source}
         destination = None
         try:
+            pool.touch(retained)
+            gpu.touch(source)
+            if len(source) > pool.get_num_free_blocks():
+                return
             plan = hybrid.plan_eviction(1, len(source), protected=pool.hybrid_protected)
             if plan is None:
                 return
@@ -244,11 +253,16 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         finally:
             pool.hybrid_tier_index.clear()
             if destination is None:
-                gpu.free_blocks(reversed(source))
+                pool.free_blocks(
+                    block for block, refs in reversed(retained_refs.values()) for _ in range(block.ref_cnt - refs)
+                )
+                gpu.free_blocks(
+                    block for block, refs in reversed(source_refs.values()) for _ in range(block.ref_cnt - refs)
+                )
         positions = tuple(positions)
         hashes = tuple(request.block_hashes[: endpoint // hybrid.hash_size])
         guard = hybrid.begin_swa_writeback(hashes, {pos for g, pos, _, _ in positions if g == hybrid.full_group})
-        job = SWAWriteback(endpoint, hashes, positions, source, destination, guard)
+        job = SWAWriteback(endpoint, hashes, positions, source, destination, retained, guard)
         self._hybrid_pending_keys.update(key for _, _, key, _ in positions)
         self._hybrid_writes.append(job)
         self._hybrid_jobs.add(job)
@@ -302,7 +316,11 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         pool = self.cpu_block_pool
         try:
             if isinstance(job, SWAWriteback):
-                job.failed = job.failed or not self.hybrid.can_publish_swa_writeback(job.hashes)
+                job.failed = (
+                    job.failed
+                    or not self.hybrid.can_publish_swa_writeback(job.hashes)
+                    or any(block.block_id in pool.hybrid_tier_index.invalid for block in job.retained)
+                )
                 if not job.failed:
                     entries = []
                     for (g, i, key, tokens), block in zip(job.positions, job.destination, strict=True):
@@ -328,11 +346,10 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
             if isinstance(job, SWAWriteback):
                 self._hybrid_pending_keys.difference_update(key for _, _, key, _ in job.positions)
                 self._hybrid_jobs.remove(job)
-                self.hybrid.end_writeback(job.guard)
             else:
                 self._hybrid_jobs.remove(job.checkpoint)
-                pool.free_blocks(reversed(job.retained))
-                self.hybrid.end_writeback(job.guard)
+            pool.free_blocks(reversed(job.retained))
+            self.hybrid.end_writeback(job.guard)
             pool.free_blocks(reversed(job.destination))
 
     def hybrid_pending(self):

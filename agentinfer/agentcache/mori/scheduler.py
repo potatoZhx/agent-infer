@@ -1557,9 +1557,21 @@ class MoriScheduler(Scheduler):
         hot = hybrid.acting_hot_slots(index)
         hot_ready = hybrid.hot_ready_count(index, hot)
         queue_state = tuple((r.request_id, r.status, r.num_computed_tokens) for r in chain(holding, waiting))
-        revision = hybrid.revision, hybrid.pin_epoch, hot, slots, queue_state, policy.state.revision if policy else 0
+        revision = (
+            hybrid.revision,
+            hybrid.frontier_expand_epoch,
+            hybrid.valuation_revision,
+            hot,
+            slots,
+            queue_state,
+            policy.state.revision if policy else 0,
+        )
+        free = pool.get_num_free_blocks()
         room = (
-            pool.get_num_free_blocks() - outstanding - hot_ready - manager.watermark_blocks,
+            free - outstanding - hot_ready - manager.watermark_blocks,
+            free,
+            hybrid.free_uncached(0),
+            tree.host.pool.get_num_free_blocks(),
             hybrid.free_uncached(1),
             limit,
         )
@@ -1607,6 +1619,8 @@ class MoriScheduler(Scheduler):
                 ready = hybrid.ready[0]
                 skipped_hot = frozenset()
                 pending_hot = []
+                synced_waiting = False
+                rejected_quotes = {}
                 for request in sorted(keys, key=keys.__getitem__):
                     # Reaching this candidate means the previous one was skipped.
                     if not fallback and skipped_hot:
@@ -1684,13 +1698,21 @@ class MoriScheduler(Scheduler):
                                 deadline = queued.queued_since + max(policy.h_hbm / 2, dma)
                                 if deadline > now:
                                     wake_at = min(wake_at, deadline)
-                            if not fallback:
+                            if not fallback and not synced_waiting:
                                 hybrid.sync_waiting_tips((r, *match) for r, match in prefixes.items())
+                                synced_waiting = True
+                            excluded = higher_hot | repins
+                            rejected = rejected_quotes.setdefault(excluded, [])
+                            if any(demand >= d0 and credit <= c0 for d0, c0 in rejected):
+                                wake_at = min(wake_at, now + 4.0)
+                                break
                             # The planner already counts unused slots at zero price.
                             pre_plan = hybrid.plan_eviction(
                                 0, demand, protected=higher_hot, policy=policy, repins=repins, max_price=credit
                             )
                             if pre_plan is None or credit <= pre_plan.price:
+                                rejected.append((demand, credit))
+                                wake_at = min(wake_at, now + 4.0)
                                 break
                         if prefix is not None and offer is None:
                             offer = manager.hybrid_offer(request)
@@ -1704,6 +1726,8 @@ class MoriScheduler(Scheduler):
                                     prefixes.pop(request)
                                 else:
                                     prefixes[request] = prefix, mixed
+                                synced_waiting = False
+                                rejected_quotes.clear()
                                 hot_by_request[request] = waiter_hot = skipped_hot = validated_hot
                                 repins = {bid for bid in waiter_hot if not pool.blocks[bid].ref_cnt}
                                 restored = offer.total if mixed else 0
@@ -1752,6 +1776,8 @@ class MoriScheduler(Scheduler):
         hybrid.sync_waiting_tips(())
         if not admitted and (selected.tokens or self.running):
             expiry = index.next_heat_expiry() if index is not None else float("inf")
+            # The transient quote owners bump valuation when added and removed.
+            revision = (revision[0], revision[1], hybrid.valuation_revision, *revision[3:])
             hybrid.admission_miss = revision, room, min(expiry, wake_at)
 
     def _hybrid_budget(self, policy):
