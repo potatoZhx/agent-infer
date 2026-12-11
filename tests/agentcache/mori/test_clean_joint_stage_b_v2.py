@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the AgentInfer project
 
+import gc
 from collections import deque
 from gc import collect
 from hashlib import sha256
@@ -31,9 +32,11 @@ from vllm.v1.request import RequestStatus
 
 from agentinfer.agentcache.mori.block_pool import MoriBlockPool
 from agentinfer.agentcache.mori.bridge import MoriSyncSchedulerBridge
+from agentinfer.agentcache.mori.clean_joint_v9 import NativeV9
 from agentinfer.agentcache.mori.connector import HybridWorkerMetadata, MoriCPUOffloadConnector, validate_dma_layout
 from agentinfer.agentcache.mori.hiradix import HybridCheckpoint, HybridPrefix, HybridTip, _HybridEvictionSearch
 from agentinfer.agentcache.mori.kv_cache_manager import MoriKVCacheManager
+from agentinfer.agentcache.mori.offload import SWAWriteback
 from agentinfer.agentcache.mori.program_cache import HiRadixProgramCache
 from agentinfer.agentcache.mori.programs import request_program
 from agentinfer.agentcache.mori.schedule_batch import ScheduleBatch
@@ -2868,17 +2871,18 @@ class BruteHybridEvictionSearch(_HybridEvictionSearch):
             rows.extend(tails)
         if rows:
             return min(rows, key=lambda row: row[0])
-        for bid in sorted(self.index.ready):
-            block = self.index.pool.blocks[bid]
-            if self.available(block) and any(
-                isinstance(owner, HybridCheckpoint) or group in tree.windows
-                for owner, group, pos in tree.slots[tier][bid]
-                if (tier, (owner, group, pos), bid) not in self.removed_copies
-            ):
-                if (row := self.rank(block)) is not None:
-                    rows.append(row)
-        if rows:
-            return min(rows, key=lambda row: row[0])
+        if not self.protected:
+            for bid in sorted(self.index.ready):
+                block = self.index.pool.blocks[bid]
+                if self.available(block) and any(
+                    isinstance(owner, HybridCheckpoint) or group in tree.windows
+                    for owner, group, pos in tree.slots[tier][bid]
+                    if (tier, (owner, group, pos), bid) not in self.removed_copies
+                ):
+                    if (row := self.rank(block)) is not None:
+                        rows.append(row)
+            if rows:
+                return min(rows, key=lambda row: row[0])
         for bid in self.index.watched:
             block = self.index.pool.blocks[bid]
             if self.available(block, watched=True) and (row := self.rank(block, 3)) is not None:
@@ -2956,17 +2960,18 @@ def test_astra_gate_6_randomized_eviction_oracle(kind):
                     hybrid._bind(owner, group, pos, duplicate, tier)
                 pool.free_blocks([duplicate])
             pool.get_new_blocks(len(index.unused))
-        for trial in range(8):
+        cases = ((0, 0, None), (2, 0, None), (0, 1, None), (1, 1, 0.0), (0, 0, 1e-8), (2, 1, 1.0))
+        for trial in range(2 * len(cases)):
             tier = trial % 2
+            protected_count, repin_count, credit = cases[trial // 2]
             index, remote = hybrid.indexes[tier], hybrid.indexes[1 - tier]
             local_ids, remote_ids = sorted(index.ready), sorted(remote.ready)
             pinned = [remote.pool.blocks[bid] for bid in rng.sample(remote_ids, trial % 3)]
             remote.pool.touch(pinned)
             remote.pool.hybrid_protected = frozenset(rng.sample(sorted(remote.ready), trial % 4))
-            protected = frozenset(rng.sample(local_ids, trial % 3))
-            repins = frozenset(rng.sample(local_ids, (trial + 1) % 3))
+            protected = frozenset(rng.sample(local_ids, protected_count))
+            repins = frozenset(rng.sample(local_ids, repin_count))
             count = rng.randrange(1, len(local_ids) + 1)
-            credit = (None, None, None, 0.0, 1e-8, None, None, 1.0)[trial]
             reference = BruteHybridEvictionSearch(hybrid, tier, protected, repins, policy)
             expected = reference.run(count, credit)
             context = kind, seed, trial, count, credit
@@ -2984,3 +2989,240 @@ def test_astra_gate_6_randomized_eviction_oracle(kind):
                 )
                 assert actual.price == pytest.approx(reference.price, abs=1e-12, rel=0), context
             remote.pool.free_blocks(pinned)
+
+
+def test_astra_gate_7_interior_guard_and_heap(monkeypatch):
+    pages = 3500
+    manager, connector = hybrid_engine("gemma", capacity=6000, host_pages=1024)
+    policy = configure_owner(manager, connector).tree_cache.v8.v9
+    hybrid, pool = manager.hiradix.hybrid, manager.block_pool
+    request = hybrid_request("interior-swa", pages * 16 + 1)
+    interior = [(g, pos) for pos in range(pages - 96, pages - 1) for g in hybrid.windows]
+    tails = [(g, pages - 1) for g in range(6)]
+    bound = gate_6_seed(hybrid, request, 0, [(0, pos) for pos in range(pages - 1)] + interior + tails)
+    gate_6_seed(hybrid, request, 1, interior)
+    gate_6_tip(hybrid, request)
+    index = hybrid.indexes[0]
+    pool.get_new_blocks(len(index.unused))
+    assert len(index.frontier) == 1
+    hot = frozenset(bound[entry].block_id for entry in tails)
+    before = {bound[entry].block_id: bound[entry].block_hash for entry in interior}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_HybridEvictionSearch, "_interior_victim", lambda _: pytest.fail("protected interior search"))
+        started = perf_counter_ns()
+        assert hybrid.plan_eviction(0, 1, protected=hot, policy=policy) is None
+        guard_ms = (perf_counter_ns() - started) / 1e6
+    assert all(pool.blocks[bid].block_hash == key and bid in index.ready for bid, key in before.items())
+
+    pool.touch([bound[entry] for entry in tails])
+    assert not index.frontier
+    started = perf_counter_ns()
+    plan = hybrid.plan_eviction(0, 100, protected=frozenset(), policy=policy)
+    heap_ms = (perf_counter_ns() - started) / 1e6
+    assert plan is not None and len(plan.bundles) == 100 and set(plan.allocation) <= before.keys()
+    assert not any(bundle.remote for bundle in plan.bundles)
+    print(f"Gate 7 interior: protected guard {guard_ms:.3f} ms, pinned-tail heap {heap_ms:.3f} ms")
+    assert guard_ms < 1
+    assert heap_ms < 20
+    hybrid.prepare(plan)
+    reused = pool.get_new_blocks(100)
+    assert tuple(block.block_id for block in reused) == plan.allocation
+    assert all(block.block_hash is None and block.ref_cnt == 1 for block in reused)
+    assert all(bound[entry].ref_cnt == 1 for entry in tails)
+
+
+def test_astra_gate_7_swa_visible_identity_keeps_alias_and_length_checks(monkeypatch):
+    manager, _ = hybrid_engine("gemma", capacity=8)
+    hybrid, pool = manager.hiradix.hybrid, manager.block_pool
+    request = hybrid_request("identities", 33)
+    group = 1
+    first, second = request.block_hashes
+    first_key, first_tokens = hybrid.block_key(request.block_hashes, group, 0)
+    second_key, second_tokens = hybrid.block_key(request.block_hashes, group, 1)
+    (alias,) = pool.get_new_blocks(1)
+    pool._insert_block_hash(second_key, alias, second_tokens)
+    pool._insert_block_hash(first_key, alias, first_tokens)
+    hybrid.publish_swa(request.block_hashes, 32, [(group, 0, alias)])
+    assert pool.get_cached_block(first, [group]) == [alias]
+    assert pool.get_cached_block(second, [group]) is None
+    assert pool.get_exact_cached_block(first, group, first_tokens) is None
+
+    (exact,) = pool.get_new_blocks(1)
+    pool._insert_block_hash(second_key, exact, second_tokens)
+    hybrid.publish_swa(request.block_hashes, 32, [(group, 1, exact)])
+    monkeypatch.setattr(
+        "agentinfer.agentcache.mori.hiradix.make_block_hash_with_group_id",
+        lambda *_: pytest.fail("single SWA identity rebuilt its hash"),
+    )
+    assert hybrid.visible_identity(0, exact, second_key)
+    assert pool.get_exact_cached_block(second, group, first_tokens) is None
+
+
+def run_chunked(manager, request):
+    request.status = RequestStatus.RUNNING
+    for stop in range(8192, request.num_prompt_tokens, 8192):
+        process_swa(manager, request, stop)
+    process_swa(manager, request, request.num_prompt_tokens)
+    manager.remove_skipped_blocks(request.request_id, request.num_computed_tokens)
+
+
+def test_astra_gate_7_cell_b_chunked_lifecycle():
+    manager, connector = hybrid_engine("gemma", capacity=65536, host_pages=106093)
+    controller = connector.scheduler_manager
+    assert len(manager.hiradix.hybrid.managers) == 6
+    requests = [hybrid_request(f"cell-b-{i}", 56000, offset=1 + i * 10000) for i in range(3)]
+    elapsed = []
+    thresholds = gc.get_threshold()
+    collect()
+    # Exclude full-heap collections while keeping young-generation collections active.
+    gc.set_threshold(*thresholds[:2], 10**9)
+    try:
+        for request in requests:
+            started = perf_counter_ns()
+            run_chunked(manager, request)
+            request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+            manager.finish_hybrid(request)
+            manager.free(request)
+            drain_writes(controller)
+            elapsed.append((perf_counter_ns() - started) / 1e6)
+            assert not controller._hybrid_jobs
+            assert manager.hiradix.hybrid.probe(request.block_hashes, request.num_prompt_tokens).T == 56000
+    finally:
+        gc.set_threshold(*thresholds)
+    total = sum(elapsed)
+    print(f"Gate 7 Cell B lifecycle: total {total:.3f} ms, requests " + ", ".join(f"{ms:.3f} ms" for ms in elapsed))
+    assert total < 1000
+    assert max(elapsed) < 330
+
+
+def test_astra_gate_7_cell_b_full_scheduler(monkeypatch):
+    manager, connector = hybrid_engine("gemma", capacity=49152, host_pages=106093)
+    owner = configure_owner(manager, connector, budget=21)
+    tree, controller = owner.tree_cache, connector.scheduler_manager
+    hybrid, pool = tree.hybrid, manager.block_pool
+    index, host = hybrid.indexes
+    assert (pool.num_gpu_blocks - 1, host.pool.num_gpu_blocks - 1) == (49152, 106093)
+    policy = tree.v8.v9
+    assert isinstance(policy, NativeV9)
+
+    prompt = 56000
+    for i in range(5):
+        runner = hybrid_request(f"runner-{i}", prompt, offset=100001 + i * 10000, output=128)
+        run_chunked(manager, runner)
+        owner.running.append(runner)
+        owner.requests[runner.request_id] = runner
+        if i < 4:
+            drain_writes(controller)
+    ticket = announce(controller).store_event
+    assert any(isinstance(job, SWAWriteback) for job, _ in controller._hybrid_tickets[ticket][0])
+    pool.evict_blocks(index.ready.copy())
+
+    warm_blocks = set()
+    warm, warm_lengths = [], []
+    acting = []
+    for i in range(8):
+        offset = 1 + i * 10000
+        warm_pages = 3000 if i == 0 else 192
+        source = hybrid_request(f"warm-source-{i}", warm_pages * 16, offset=offset)
+        ref = bind_program(tree, source, source.request_id)
+        entries = [
+            (g, pos)
+            for pos in range(warm_pages)
+            for g in range(6)
+            if pos >= warm_pages - hybrid.bands.get(g, warm_pages)
+        ]
+        bound = gate_6_seed(hybrid, source, 0, entries)
+        warm_blocks.update(block.block_id for block in bound.values())
+        hybrid.claim(ref, hybrid.lookup(source).path[-1], warm_pages)
+        acting.append(ref)
+        warm.append(hybrid_request(f"warm-{i}", prompt, offset=offset))
+        warm_lengths.append(warm_pages * 16)
+
+    # The pinned tail prevents reclaiming this Full path even though its interior
+    # contributes enough free slots for the scheduler's capacity check.
+    blocked_pages = len(index.unused) - 96
+    blocked = hybrid_request("pinned-tail", blocked_pages * 16, offset=200001)
+    held = gate_6_seed(hybrid, blocked, 0, ((0, pos) for pos in range(blocked_pages)), free=False)
+    pool.free_blocks(list(held.values())[:-1])
+    filler = hybrid_request("admission-reclaim", 96 * 16, offset=300001)
+    reclaimable = gate_6_seed(hybrid, filler, 0, ((0, pos) for pos in range(96)))
+    pool.get_new_blocks(len(index.unused))
+
+    cold = [hybrid_request(f"cold-{i}", prompt, offset=400001 + i * 10000) for i in range(5)]
+    for request in (*warm, *cold):
+        enqueue_hybrid_waiter(owner, request)
+    assert [hybrid.lookup(request).L for request in warm] == warm_lengths
+    assert all(hybrid.lookup(request).T == 0 for request in cold)
+    assert not index.unused and len(owner.running) == 5 and len(owner.waiting) == 13
+
+    runners = tuple(owner.running)
+    decode = {r.request_id: 1 for r in runners}
+    for runner in runners:
+        append_swa_tokens(runner, 1)
+    collect()
+    for ref in acting:
+        tree.v8.changed(
+            ref, SimpleNamespace(acting_since=monotonic(), native_acting=True, hold_s=100.0, turns_observed=2)
+        )
+    assert hybrid.acting_hot_slots(tree.v8) == frozenset(warm_blocks)
+    started = perf_counter_ns()
+    admitted = owner.schedule()
+    admission_ms = (perf_counter_ns() - started) / 1e6
+    assert decode.items() <= admitted.num_scheduled_tokens.items()
+    child = warm[0]
+    assert set(admitted.num_scheduled_tokens) == {*decode, child.request_id}
+    assert child in owner.running
+
+    owner.running.remove(child)
+    owner._inflight_prefills.discard(child)
+    manager.free(child)
+    replacement = hybrid_request("warm-replacement", prompt, offset=10001)
+    enqueue_hybrid_waiter(owner, replacement)
+    remaining = [block for block in reclaimable.values() if block.block_id in index.ready]
+    pool.touch(remaining)
+    pool.get_new_blocks(len(index.unused))
+    assert not index.unused and len(owner.running) == 5 and len(owner.waiting) == 13
+    assert ticket in controller._hybrid_tickets
+    assert hybrid.acting_hot_slots(tree.v8) == frozenset(warm_blocks)
+
+    attempts = []
+    plan_eviction = hybrid.plan_eviction
+
+    def observe(tier, count, **kwargs):
+        plan = plan_eviction(tier, count, **kwargs)
+        if tier == 0 and kwargs.get("policy") is policy:
+            assert kwargs["protected"] >= warm_blocks
+            attempts.append(plan)
+        return plan
+
+    monkeypatch.setattr(hybrid, "plan_eviction", observe)
+    elapsed = []
+    for _ in range(3):
+        # Repinning an interior block invalidates the cached admission miss.
+        previous = hybrid.pin_epoch
+        probe = held[0, 0]
+        pool.touch([probe])
+        pool.free_blocks([probe])
+        assert hybrid.pin_epoch > previous
+        for runner in runners:
+            runner.num_in_flight_tokens = 0
+            append_swa_tokens(runner, 1)
+        previous = len(attempts)
+        started = perf_counter_ns()
+        output = owner.schedule()
+        elapsed.append((perf_counter_ns() - started) / 1e6)
+        assert output.num_scheduled_tokens == decode and len(owner.waiting) == 13
+        assert len(attempts) == previous + len(owner.waiting) and all(plan is None for plan in attempts[previous:]), (
+            elapsed,
+            owner._hybrid_budget(policy),
+            blocked_pages,
+        )
+        assert ticket in controller._hybrid_tickets
+    print(
+        f"Gate 7 Cell B scheduler: admission {admission_ms:.3f} ms, decode-only "
+        + ", ".join(f"{ms:.3f} ms" for ms in elapsed)
+        + f" ({len(attempts)} protected quotes)"
+    )
+    assert admission_ms < 200
+    assert max(elapsed) < 20

@@ -1601,7 +1601,7 @@ class MoriScheduler(Scheduler):
                 if epoch != hybrid.revision:
                     continue
                 acting_hot = frozenset() if fallback else hybrid.acting_hot_slots(index)
-                higher_hot = set(acting_hot)
+                higher_hot = acting_hot
                 higher_ready = hybrid.hot_ready_count(index, acting_hot)
                 watermark = 0 if fallback else manager.watermark_blocks
                 ready = hybrid.ready[0]
@@ -1637,8 +1637,9 @@ class MoriScheduler(Scheduler):
                         slack = room_for_hot
                         if slack >= 0:
                             for blocked_hot in pending_hot:
-                                higher_ready += len((blocked_hot & ready) - higher_hot)
-                                higher_hot.update(blocked_hot)
+                                if added := blocked_hot - higher_hot:
+                                    higher_ready += len(added & ready)
+                                    higher_hot = higher_hot.union(added)
                             pending_hot.clear()
                             slack -= higher_ready - len(repins & higher_hot)
                         if slack < 0:
@@ -1701,12 +1702,11 @@ class MoriScheduler(Scheduler):
                                 repins = {bid for bid in waiter_hot if not pool.blocks[bid].ref_cnt}
                                 restored = offer.total if mixed else 0
                                 continue
-                        all_hot = frozenset() if fallback else acting_hot.union(*hot_by_request.values())
-                        pool.hybrid_protected = (
-                            all_hot
-                            if not quote and room_for_hot >= len((all_hot & ready) - repins)
-                            else frozenset(higher_hot)
-                        )
+                        pool.hybrid_protected = higher_hot
+                        if not quote:
+                            all_hot = frozenset() if fallback else acting_hot.union(*hot_by_request.values())
+                            if room_for_hot >= len((all_hot & ready) - repins):
+                                pool.hybrid_protected = all_hot
                         attempted = True
                         # The native capacity check knows the exact number of
                         # slots this chunk needs, after accounting for repins.

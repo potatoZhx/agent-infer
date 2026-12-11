@@ -271,9 +271,11 @@ class MoriKVCacheManager(KVCacheManager):
         if revision != hybrid.revision:
             return HybridOffer(prefix, native, tokens, boundary, None, revision)
         local = hybrid.tables(prefix)
+        # Matching block tables can skip the identity checks for divergent replicas.
         if tokens != prefix.L or any(
             len(found) != len(expected)
-            or any(
+            or found != expected
+            and any(
                 a is None
                 or a.is_null != b.is_null
                 or a.block_hash != b.block_hash
