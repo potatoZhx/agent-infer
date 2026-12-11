@@ -44,7 +44,9 @@ from tests.helpers.marks import test_marks
 pytestmark = test_marks(hardware="cpu")
 
 
-def hybrid_engine(kind, *, capacity=4096, host_pages=1024, max_len=131072, allowance=128 << 20, window=64):
+def hybrid_engine(
+    kind, *, capacity=4096, host_pages=1024, max_len=131072, allowance=128 << 20, window=64, retention_interval=None
+):
     page = 16 if kind == "gemma" else 784
     slot_bytes = (1 if kind == "gemma" else 48) << 20
     full = {"block_size": page, "num_kv_heads": 1, "head_size": 64, "dtype": torch.float16}
@@ -59,7 +61,7 @@ def hybrid_engine(kind, *, capacity=4096, host_pages=1024, max_len=131072, allow
         capacity + 1,
         [KVCacheTensor(slot_bytes * (capacity + 1), g.layer_names, slot_bytes, slot_bytes) for g in groups],
         groups,
-        prefix_cache_retention_interval=0 if kind == "gemma" else None,
+        prefix_cache_retention_interval=0 if kind == "gemma" else retention_interval,
     )
     settings = SimpleNamespace(
         additional_config={},
@@ -246,6 +248,81 @@ def test_qwen_mixed_restore_retains_full_and_handles_failed_receive():
     assert waiter.num_computed_tokens == 0
     assert manager.get_block_ids("waiter") == ([], [], [], [])
     assert connector.get_num_new_matched_tokens(waiter, 0) == (0, False)
+
+
+def test_qwen_retention_zero_skips_unhashed_intermediate_chunk():
+    manager, connector = hybrid_engine("qwen", retention_interval=0)
+    controller = connector.scheduler_manager
+    hybrid, pool = manager.hiradix.hybrid, manager.block_pool
+    source = hybrid_request("source", 2000)
+    waiter = hybrid_request("waiter", 2000)
+
+    assert manager.allocate_slots(source, 784) is not None
+    source.num_computed_tokens = 784
+    manager.confirm_hiradix(source, 784)
+    tables = manager.get_blocks(source.request_id).blocks
+    assert all(not tables[g][0].is_null and tables[g][0].block_hash is None for g in hybrid.sparse_groups)
+    offer = manager.hybrid_offer(waiter)
+    assert (offer.prefix.L, offer.local, offer.total) == (0, 0, 0)
+    assert not hybrid.checkpoints and not hybrid.confirmed
+    assert not hybrid.restore_mismatches and not controller._hybrid_writes
+
+    assert manager.allocate_slots(source, 784) is not None
+    source.num_computed_tokens = 1568
+    manager.confirm_hiradix(source, 1568)
+    tables = manager.get_blocks(source.request_id).blocks
+    (checkpoint,) = hybrid.checkpoints
+    assert checkpoint.units * hybrid.hash_size == hybrid.confirmed[source.request_id] == 1568
+    key = source.block_hashes[1568 // hybrid.hash_size - 1]
+    assert all(pool.get_exact_cached_block(key, g, 1568) is group[1] for g, group in enumerate(tables))
+    (job,) = controller._hybrid_writes
+    assert job.checkpoint is checkpoint
+    offer = manager.hybrid_offer(waiter)
+    assert (offer.prefix.L, offer.local, offer.total) == (1568, 1568, 1568)
+    assert not hybrid.restore_mismatches
+
+
+def test_qwen_retention_zero_exact_prompt_hits_hbm_and_restores_from_host():
+    manager, connector = hybrid_engine("qwen", retention_interval=0)
+    controller = connector.scheduler_manager
+    hybrid, pool = manager.hiradix.hybrid, manager.block_pool
+    endpoint = 1568
+    source = hybrid_request("source", endpoint)
+    assert manager.allocate_slots(source, endpoint) is not None
+    source.num_computed_tokens = endpoint
+    manager.confirm_hiradix(source, endpoint)
+
+    tables = manager.get_blocks(source.request_id).blocks
+    assert all(
+        pool.get_exact_cached_block(source.block_hashes[-1], g, endpoint) is group[1] for g, group in enumerate(tables)
+    )
+    (checkpoint,) = hybrid.checkpoints
+    assert checkpoint.units * hybrid.hash_size == hybrid.confirmed[source.request_id] == endpoint
+    (job,) = controller._hybrid_writes
+    assert job.checkpoint is checkpoint
+
+    waiter = hybrid_request("waiter", 2000)
+    offer = manager.hybrid_offer(waiter)
+    assert (offer.prefix.L, offer.local, offer.total) == (endpoint, endpoint, endpoint)
+    assert not hybrid.restore_mismatches
+
+    drain_writes(controller)
+    manager.free(source)
+    pool.evict_blocks({b.block_id for group in tables for b in group if not b.is_null})
+    offer = manager.hybrid_offer(waiter)
+    assert (offer.prefix.L, offer.local, offer.total) == (0, 0, endpoint)
+    assert not hybrid.restore_mismatches
+    assert manager.allocate_slots(waiter, 0, hybrid_offer=offer, num_external_computed_tokens=endpoint) is not None
+    metadata = announce(controller)
+    assert len(metadata.load_gpu_blocks) == len(metadata.load_cpu_blocks) == 5
+    controller.update_connector_output(KVConnectorOutput(finished_recving={waiter.request_id}))
+    waiter.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    waiter.num_computed_tokens = endpoint
+    manager.cache_blocks(waiter, endpoint)
+
+    offer = manager.hybrid_offer(waiter)
+    assert (offer.prefix.L, offer.local, offer.total) == (endpoint, endpoint, endpoint)
+    assert not hybrid.restore_mismatches
 
 
 def test_unbacked_sparse_drop_reaps_full_closure():

@@ -525,15 +525,20 @@ class MoriKVCacheManager(KVCacheManager):
             if not group or any(block.is_null for block in group):
                 return
             required.append([self.block_pool.null_block] * start + group)
-        if restored:
+        if not restored and endpoint < prompt_endpoint:
+            if any(not block.is_null and block.block_hash is None for group in required for block in group):
+                return
+        if restored or endpoint == prompt_endpoint:
             for g, group in enumerate(required):
-                size = hybrid.managers[g].block_size
                 manager = hybrid.managers[g]
+                size = manager.block_size
                 for i, block in enumerate(group):
                     if not block.is_null and block.block_hash is None:
                         key = request.block_hashes[(i + 1) * size // hybrid.hash_size - 1]
                         self.block_pool._insert_block_hash(make_block_hash_with_group_id(key, g), block, (i + 1) * size)
-                manager.num_cached_block[request.request_id] = len(group)
+                manager.num_cached_block[request.request_id] = max(
+                    manager.num_cached_block.get(request.request_id, 0), len(group)
+                )
         cp = hybrid.publish(request, endpoint, required)
         hybrid.confirmed[request.request_id] = endpoint
         if endpoint == prompt_endpoint and not restored:
