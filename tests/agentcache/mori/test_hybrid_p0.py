@@ -29,7 +29,7 @@ from agentinfer.scheduling.domain import ProgramRef, ProgramState, ProgramStatus
 from agentinfer.scheduling.mori.config import MoriConfig, MoriHybridKVLayout, parse_mori_program_config
 from agentinfer.scheduling.mori.factors import MoriFactors, MoriGlobalFactors, MoriProgramFactors
 from agentinfer.scheduling.mori.ledger import MoriLedger
-from agentinfer.scheduling.mori.safe.relief import displacement_plan, pressure_relief_plan
+from agentinfer.scheduling.mori.safe.relief import _acting_candidates, displacement_plan, pressure_relief_plan
 from agentinfer.scheduling.mori.safe.reservations import age_holder, protected_backfill_room
 from agentinfer.scheduling.mori.sections import EMPTY_SECTIONS, SectionSet
 from agentinfer.scheduling.mori.strategy import MoriStrategy
@@ -211,6 +211,8 @@ def test_layout_ledger_and_relief_in_physical_blocks(kind, size, count, bound):
     assert age_holder(ledger, 5) is None
     assert ledger.backfill_room(holder, room=2) == 0
     state.first_step_tokens[holder] = footprint + 1
+    assert age_holder(ledger, None) is None
+    assert state.drain_holder is None
     assert age_holder(ledger, 5) == holder
     assert ledger.safety_required(holder) == footprint + 1
     assert protected_backfill_room(2, 7, (3, 4, 5), usable_hbm_blocks=200) == 0
@@ -284,7 +286,7 @@ def test_hybrid_physical_credit_ignores_hint_and_host_counts_shared_pairs_once()
     assert ledger.dram_room == 21
 
 
-def test_acting_price_and_horizon_with_immediate_idle_displacement():
+def test_acting_price_and_horizon_with_guarded_idle_displacement():
     snapshot, factors, a, b, warm, holder = ledger_inputs(8 * 784)
     snapshot = replace(
         snapshot,
@@ -315,13 +317,16 @@ def test_acting_price_and_horizon_with_immediate_idle_displacement():
     active.tokens = 10 * 784
     assert ledger.required(b) == 10 + 9 + 1
     assert ledger.dram_room >= ledger.program_dram_blocks(a)
+    assert _acting_candidates(ledger, force=False) == (a,)
     plan = pressure_relief_plan(ledger, [(holder, "")], force=False)
     assert [(request.program, request.placement) for request in plan] == [
         (a, ProgramPlacement.ASYNC),
         (holder, ProgramPlacement.INTERACTIVE),
     ]
     idle.acting_since = 9
-    assert pressure_relief_plan(ledger, [(holder, "")], force=False) == plan
+    assert _acting_candidates(ledger, force=False) == ()
+    assert _acting_candidates(ledger, force=True) == ()
+    assert pressure_relief_plan(ledger, [(holder, "")], force=False) is None
 
 
 @pytest.mark.parametrize("reason", ["tp", "dp", "pcp", "policy", "prefix", "spec", "hash", "mamba", "mtp", "full"])
@@ -392,7 +397,7 @@ def test_hybrid_profile_requires_disabled_aging(settings, expected):
         assert configure_embedded(args).agentcache_config["mori"]["aging_threshold_s"] is None
 
 
-def test_hybrid_parked_order_preserves_returners_and_new_arrival_order():
+def test_hybrid_parked_order_prioritizes_returners_then_new_by_admission_size():
     now = 100.0
     state = MoriGlobalFactors()
     factors = MoriFactors(state)
@@ -402,11 +407,11 @@ def test_hybrid_parked_order_preserves_returners_and_new_arrival_order():
         ("warm-aged", "warm", 21, 150),
         ("return-fresh", "returning", 3, 100),
         ("return-aged", "returning", 22, 150),
-        ("urgent-a", "new", 40, 80),
+        ("urgent-a", "new", 40, 95),
         ("urgent-b", "new", 50, 900),
         ("aged-a", "new", 20, 400),
         ("aged-b", "new", 30, 750),
-        ("fresh-large", "new", 5, 96),
+        ("fresh-tie", "new", 5, 80),
         ("fresh-small", "new", None, 32),
     ):
         ref = ProgramRef(name, 0)
@@ -427,20 +432,20 @@ def test_hybrid_parked_order_preserves_returners_and_new_arrival_order():
         "warm-aged",
         "return-fresh",
         "return-aged",
+        "fresh-small",
         "urgent-a",
-        "urgent-b",
+        "fresh-tie",
         "aged-a",
         "aged-b",
-        "fresh-large",
-        "fresh-small",
+        "urgent-b",
     ]
     assert [ref.program_id for ref, _ in order] == expected
     dense = strategy._parked_order(MoriLedger(snapshot, factors), now)
     assert [ref.program_id for ref, _ in dense] == [
         *expected[:4],
         "fresh-small",
+        "fresh-tie",
         "urgent-a",
-        "fresh-large",
         "aged-a",
         "aged-b",
         "urgent-b",

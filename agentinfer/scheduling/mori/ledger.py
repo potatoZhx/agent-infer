@@ -40,7 +40,10 @@ class MoriLedger:
         """Port ThunderAgent BackendState.cpu_remaining_capacity."""
         capacity = self.snapshot.total_dram_kv_tokens
         if self.kv_layout is not None:
-            return capacity - self.host_commitment(self.factors.global_factors.warm) if capacity else 0
+            if not capacity:
+                return 0
+            sections, private = self.warm_footprint()
+            return capacity - sections.size - private
         return capacity - sum(self.factors.global_factors.warm.values()) if capacity else 0
 
     @property
@@ -58,17 +61,19 @@ class MoriLedger:
         return self.program_hbm_blocks(ref) + buffer
 
     def program_hbm_blocks(self, ref: ProgramRef) -> int:
-        program = self.factors.for_program(ref)
-        tokens = program.tokens
         if self.kv_layout is None:
-            return tokens
+            return self.factors.for_program(ref).tokens
         full, sparse = self._attachments(ref)
-        if self.is_idle(ref):
+        return self._hybrid_hbm_blocks(ref, full, sparse, self.is_idle(ref))
+
+    def _hybrid_hbm_blocks(self, ref: ProgramRef, full: SectionSet, sparse: SectionSet, idle: bool) -> int:
+        if idle:
             if self.factors.global_factors.full_attachments is not None:
                 return full.size + sparse.size
-            return self.kv_layout.dram_resident_blocks(tokens)
-        estimate = self.kv_layout.hbm_working_set_blocks(self._horizon(ref), steady_swa=True)
-        predicted_full = self.kv_layout.forward_pages(self._horizon(ref) + 1) * self.kv_layout.full_groups
+            return self.kv_layout.dram_resident_blocks(self.factors.for_program(ref).tokens)
+        horizon = self._horizon(ref)
+        estimate = self.kv_layout.hbm_working_set_blocks(horizon, steady_swa=True)
+        predicted_full = self.kv_layout.forward_pages(horizon + 1) * self.kv_layout.full_groups
         return estimate + max(0, full.size - predicted_full) + sparse.size
 
     def _horizon(self, ref: ProgramRef) -> int:
@@ -84,9 +89,10 @@ class MoriLedger:
         provider = self.factors.global_factors.retained_sections
         if provider is None:
             return None
-        if ref not in self._section_cache:
-            self._section_cache[ref] = provider(ref, self.is_idle(ref))
-        return self._section_cache[ref]
+        facts = self._section_cache.get(ref)
+        if facts is None:
+            facts = self._section_cache[ref] = provider(ref, self.is_idle(ref))
+        return facts
 
     def host_section(self, ref: ProgramRef) -> tuple[SectionSet, int]:
         if (facts := self._sections(ref)) is not None:
@@ -105,6 +111,20 @@ class MoriLedger:
         sections, unverified = self.host_footprint(refs)
         return sections.size + unverified
 
+    @cached_property
+    def _warm_footprint_cache(self) -> list[tuple[tuple[ProgramRef, ...], tuple[SectionSet, int]]]:
+        return []
+
+    def warm_footprint(self) -> tuple[SectionSet, int]:
+        """Reuse the Host commitment until warm membership or observed facts change."""
+        warm = tuple(self.factors.global_factors.warm)
+        cache = self._warm_footprint_cache
+        if cache and cache[0][0] == warm:
+            return cache[0][1]
+        footprint = self.host_footprint(warm)
+        cache[:] = [(warm, footprint)]
+        return footprint
+
     def program_dram_blocks(self, ref: ProgramRef) -> int:
         program = self.factors.for_program(ref)
         if self.kv_layout is None:
@@ -113,7 +133,7 @@ class MoriLedger:
         if ref in warm:
             return 0
         slots, private = self.host_section(ref)
-        resident, _ = self.host_footprint(warm)
+        resident, _ = self.warm_footprint()
         return private + slots.size - slots.overlap(resident)
 
     def warm_dram_blocks(self, ref: ProgramRef) -> int:
@@ -158,6 +178,7 @@ class MoriLedger:
             self._attachment_cache.clear()
             self._footprint_cache.clear()
             self._ref_footprints.clear()
+            self._warm_footprint_cache.clear()
         self.factors.global_factors.shared_tokens = self._shared_credit(now)
 
     def _shared_credit(self, now: float) -> int:
@@ -170,13 +191,17 @@ class MoriLedger:
         return {}
 
     def _attachments(self, ref: ProgramRef) -> tuple[SectionSet, SectionSet]:
-        if ref not in self._attachment_cache:
+        attachments = self._attachment_cache.get(ref)
+        if attachments is None:
             provider = self.factors.global_factors.full_attachments
-            program = self.factors.for_program(ref)
-            full = provider(ref, program.native_requests, self.is_idle(ref)) if provider is not None else EMPTY_SECTIONS
+            full = (
+                provider(ref, self.factors.for_program(ref).native_requests, self.is_idle(ref))
+                if provider is not None
+                else EMPTY_SECTIONS
+            )
             facts = self._sections(ref)
-            self._attachment_cache[ref] = (full, facts[1] if facts is not None else EMPTY_SECTIONS)
-        return self._attachment_cache[ref]
+            attachments = self._attachment_cache[ref] = (full, facts[1] if facts is not None else EMPTY_SECTIONS)
+        return attachments
 
     def _physical_sharing(self) -> int:
         slots, _, _ = self._active_footprint()
@@ -207,11 +232,14 @@ class MoriLedger:
         return {}
 
     def _ref_footprint(self, ref: ProgramRef) -> tuple[SectionSet, int, tuple[int, ...]]:
-        if ref not in self._ref_footprints:
+        footprint = self._ref_footprints.get(ref)
+        if footprint is None:
             full, sparse = self._attachments(ref)
             slots = full.union(sparse)
-            self._ref_footprints[ref] = slots, self.required(ref) - slots.size, self._prefill_demand(ref)
-        return self._ref_footprints[ref]
+            idle = self.is_idle(ref)
+            required = self._hybrid_hbm_blocks(ref, full, sparse, idle) + (0 if idle else self.kv_layout.buffer_blocks)
+            footprint = self._ref_footprints[ref] = (slots, required - slots.size, self._prefill_demand(ref))
+        return footprint
 
     @staticmethod
     def _add_demand(demand: tuple[int, ...], extra: tuple[int, ...]) -> tuple[int, ...]:
@@ -230,14 +258,16 @@ class MoriLedger:
         return slots, private, demand
 
     @cached_property
-    def _footprint_cache(self) -> dict[tuple[ProgramRef, ...], tuple[SectionSet, int, tuple[int, ...]]]:
-        return {}
+    def _footprint_cache(self) -> list[tuple[tuple[ProgramRef, ...], tuple[SectionSet, int, tuple[int, ...]]]]:
+        return []
 
     def _active_footprint(self) -> tuple[SectionSet, int, tuple[int, ...]]:
         active = tuple(self.factors.global_factors.active)
-        footprint = self._footprint_cache.get(active)
-        if footprint is None:
-            footprint = self._footprint_cache[active] = self._footprint(active)
+        cache = self._footprint_cache
+        if cache and cache[0][0] == active:
+            return cache[0][1]
+        footprint = self._footprint(active)
+        cache[:] = [(active, footprint)]
         return footprint
 
     def displacement_footprints(self, victims: tuple[ProgramRef, ...]) -> list[tuple[int, SectionSet, tuple[int, ...]]]:
@@ -293,11 +323,6 @@ class MoriLedger:
         if extra:
             need += self._transient_reserve(self._add_demand(demand, extra)) - self._transient_reserve(demand)
         return need - slots.overlap(members) if members.size else need
-
-    def reentry_growth(self, ref: ProgramRef, prior_slots: SectionSet) -> int:
-        """Incremental commitment when an ACTING Program starts another turn."""
-        _, slots, demand = self.displacement_footprints((ref,))[0]
-        return self.admission_delta(ref, slots, demand) - prior_slots.size + prior_slots.overlap(slots)
 
     def backfill_room(
         self, holder: ProgramRef, *, room: int | float | None = None, holder_need: int | None = None

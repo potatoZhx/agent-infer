@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 from agentinfer.scheduling.domain import ProgramRef
 from agentinfer.scheduling.factors import StrategyFactors
-from agentinfer.scheduling.mori.sections import EMPTY_SECTIONS, SectionSet
+from agentinfer.scheduling.mori.sections import SectionSet
 
 
 @dataclass
@@ -27,7 +27,12 @@ class MoriProgramFactors:
     retained_tokens: int = 0
     prefill_pending: dict[str, int] = field(default_factory=dict)
     native_requests: set[str] = field(default_factory=set)
-    acting_slots_on_arrival: SectionSet = EMPTY_SECTIONS
+
+    def acting_ratio(self, now: float) -> float:
+        """Compare the current think time with the previous reasoning duration."""
+        acting = max(0.0, now - self.acting_since) if self.acting_since is not None else 0.0
+        reasoning = self.reasoning_history[-1] if self.reasoning_history else 0.0
+        return acting / (acting + reasoning) if acting + reasoning > 0 else 0.0
 
     def idleness(self, now: float) -> float:
         """Port ThunderAgent Program.idleness and the Router's missing-history default."""

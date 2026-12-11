@@ -1,9 +1,9 @@
-# MORI Hybrid Safe v5.2
+# MORI Hybrid Safe v5.2.1
 
 MORI Hybrid Safe uses the same Program admission controller, scheduler, HiRadix, and native allocation lifecycle as
 Dense MORI. Hybrid resolves Full and State groups over one physical block pool per tier. Gemma 3 uses sliding-window
 attention (SWA) for State. Qwen3.8 stores aligned Mamba snapshots. The Hybrid profile requires
-`aging_threshold_s=None` and uses MORI Safe's head-of-line reservation and protected backfill.
+`aging_threshold_s=None` and uses MORI Safe's guarded displacement and shortest-job-first ordering for new Programs.
 
 ## Changelog
 
@@ -22,7 +22,8 @@ attention (SWA) for State. Qwen3.8 stores aligned Mamba snapshots. The Hybrid pr
 | v4.2 | `eb499375` | Validated single-turn sparse checkpoint behavior in attempt 07. |
 | v5.0 | `994ea9d` → `f2b2318` | Unified Dense and Hybrid and validated Cell B attempt 08. |
 | v5.1 | `18810513` | Calibrated the ledger and added fork + Last-2 and Full + State eviction. |
-| v5.2 | Attempt 10 | Revised admission, verified physical eviction room, and pipelined local D2H writes. |
+| v5.2 | `27eb462`, attempt 10 | Verified physical eviction room and pipelined local D2H writes. |
+| v5.2.1 | Attempt 11 | Disabled Hybrid holder draining and restored guarded displacement and SJF. |
 
 ## Components and ownership
 
@@ -88,11 +89,12 @@ physical slots. The capacity of each tier excludes its null slot.
   unions of remaining members and incremental reserve changes. Candidate evaluations intersect that
   membership once per boundary.
 
-The oldest queued Hybrid Program that can fit becomes the MORI Safe drain holder. The holder keeps its
-reservation through the first native compute step. Other cold or returning Programs may enter through
-`protected_backfill_room`, which preserves the holder's capacity across possible release orders. When the
-holder cannot fit, pressure relief tries idle ACTING victims in longest-idle-first order. Atomic placement in
-INACTIVE drops checkpoint ownership. Ordinary PAUSE preserves the cuts.
+Hybrid disables aging and holder draining. Parked admission considers WARM returners, then WAITING returners,
+then new Programs ordered by incremental HBM admission blocks within the new cohort. An active returner pauses
+on a physical HBM deficit. Arrival pressure relief considers idle ACTING Programs whose current think time is
+at least their last reasoning duration (`ratio >= 0.5`). The 5-second tick uses the same score and moves up to
+`max(1, len(candidates) // 2)` victims when there is unmet demand and enough Host commitment room. Atomic placement
+in INACTIVE drops checkpoint ownership. Ordinary PAUSE preserves the cuts.
 
 Evidence includes [the ledger](../agentinfer/scheduling/mori/ledger.py),
 [controller admission and output handling](../agentinfer/agentcache/mori/runtime/controller.py), and
@@ -237,6 +239,20 @@ microbenchmark must stay below 1.0 ms median. The 200,000-node admission-control
 2.0 ms median for its combined admission, displacement, pressure relief, and tick cycle. Preserve Dense
 CPU coverage.
 
-Use GPUs 4–7 for both attempt 10 reservations. Run the Gemma restore probe before the Cell B replay from
-a clean DCO commit. Advance to Qwen3.8 after Cell B passes parity, records zero errors and preemptions,
-keeps decode-in-flight 0%-SM below 2.0%, and clearly beats both Vanilla and PT on makespan with a JCT gain.
+## 12. Cell B attempt 10 and v5.2.1
+
+Attempt 10 passed cold, HBM, and Host parity. It recorded zero preemptions, 1.58% decode-in-flight 0%-SM,
+and 68.28% mean KV use. Maximum TTFT fell from 1,533.94 s in 09 to 56.69 s. Its 3,330.48 s makespan exceeded
+Vanilla (3,038.60 s) and PT (3,114.32 s). Evidence `codex_attempt10_cellB_report.md:3-31`.
+
+Revision `27eb462` treated the disabled Hybrid aging threshold as immediate holder selection and bypassed the
+ACTING idleness guard in pressure relief. HBM hits fell from 55.31% in 09 to 18.24%, while H2D rose from 970,006
+to 3,918,108 blocks. Evidence `codex_attempt10_cellB_report.md:15-29`.
+
+v5.2.1 restores disabled aging, capacity-based reentry, SJF for new Programs, and the ACTING ratio guard.
+The design retains bitmap accounting, incremental HiRadix and native attachment tracking, Last-2 rotation,
+protected sparse spill, asynchronous D2H, and prefill room and Host-hit deferral.
+
+Run the Gemma restore probe and Cell B replay in one single-GPU reservation from a clean DCO commit.
+Advance to Qwen3.8 if Cell B passes parity, records zero errors and preemptions, keeps decode-in-flight
+0%-SM below 2.0%, and clearly beats both Vanilla and PT on makespan with a JCT gain.

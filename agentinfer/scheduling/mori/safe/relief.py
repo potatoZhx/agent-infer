@@ -18,21 +18,20 @@ def displacement_plan(
     now = ledger.snapshot.observed_at_monotonic_s
     hybrid = ledger.kv_layout is not None
     dram = 0 if hybrid else ledger.dram_room
-    warm = sorted(
-        (ref for ref in state.warm if ref != target),
-        key=lambda ref: (ledger.is_reasoning(ref), -ledger.factors.for_program(ref).idleness(now)),
-    )
+    warm = [ref for ref in state.warm if ref != target]
+
+    def priority(ref: ProgramRef) -> tuple[bool, float]:
+        return ledger.is_reasoning(ref), -ledger.factors.for_program(ref).idleness(now)
+
     plan: list[TransitionRequest] = []
     index = 0
     retained, private = EMPTY_SECTIONS, 0
-    suffixes = [(EMPTY_SECTIONS, 0)]
     if hybrid:
-        for ref in reversed(warm):
-            slots, extra = ledger.host_section(ref)
-            suffix, unverified = suffixes[-1]
-            suffixes.append((suffix.union(slots), unverified + extra))
-        suffixes.reverse()
+        occupied = ledger.host_footprint(warm) if target in state.warm else ledger.warm_footprint()
+        suffixes = [occupied]
         capacity = ledger.snapshot.total_dram_kv_tokens or 0
+    else:
+        warm.sort(key=priority)
     for victim in victims:
         if hybrid:
             slots, extra = ledger.host_section(victim)
@@ -46,6 +45,15 @@ def displacement_plan(
             size = ledger.program_dram_blocks(victim)
             room = dram
         probe = index
+        if hybrid and room < size and warm and len(suffixes) == 1:
+            # Most placements fit without reclaiming warm commitments.
+            warm.sort(key=priority)
+            suffixes = [(EMPTY_SECTIONS, 0)]
+            for ref in reversed(warm):
+                slots, extra = ledger.host_section(ref)
+                suffix, unverified = suffixes[-1]
+                suffixes.append((suffix.union(slots), unverified + extra))
+            suffixes.reverse()
         while room < size and probe < len(warm):
             candidate = warm[probe]
             # Preserve ready warm requests unless their own reclaim can
@@ -85,23 +93,14 @@ def displacement_plan(
 
 def _acting_candidates(ledger: MoriLedger, force: bool) -> tuple[ProgramRef, ...]:
     now = ledger.snapshot.observed_at_monotonic_s
-    if ledger.kv_layout is not None:
-        factors = ledger.factors
-        return tuple(
-            sorted(
-                (ref for ref in factors.global_factors.active if ledger.is_idle(ref)),
-                key=lambda ref: (since if (since := factors.for_program(ref).acting_since) is not None else now),
-            )
-        )
+    force = force and ledger.kv_layout is None
     room = ledger.dram_room
     candidates = []
     for ref in ledger.factors.global_factors.active:
         program = ledger.factors.for_program(ref)
         if not ledger.is_idle(ref) or (program.future_credit is not None and not force):
             continue
-        elapsed = max(0.0, now - program.acting_since) if program.acting_since is not None else 0
-        reasoning = program.reasoning_history[-1] if program.reasoning_history else 0
-        ratio = elapsed / (elapsed + reasoning) if elapsed + reasoning > 0 else 0
+        ratio = program.acting_ratio(now)
         if force or (
             program.acting_since is not None
             and ratio >= 0.5

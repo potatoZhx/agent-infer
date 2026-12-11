@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 def age_holder(ledger: MoriLedger, threshold: float | None) -> ProgramRef | None:
     """Keep the holder or select the first eligible queued Program."""
     capacity = ledger.snapshot.total_kv_tokens
-    if capacity is None or (threshold is None and ledger.kv_layout is None):
+    if threshold is None or capacity is None:
         return None
     state = ledger.factors.global_factors
     if state.drain_holder is not None:
@@ -27,7 +27,7 @@ def age_holder(ledger: MoriLedger, threshold: float | None) -> ProgramRef | None
         state.drain_holder = None
     now = ledger.snapshot.observed_at_monotonic_s
     for ref, since in state.queued_since.items():
-        if threshold is not None and now - since < threshold:
+        if now - since < threshold:
             continue
         if ledger.kv_layout is not None and ref not in state.waiting and ref not in state.warm:
             continue

@@ -37,6 +37,7 @@ from agentinfer.agentcache.mori.runtime.controller import ProgramOperation
 from agentinfer.agentcache.mori.serving.admission_api import _ChatAdd
 from agentinfer.agentcache.mori.serving.profile import configure_embedded
 from agentinfer.scheduling.domain import ProgramRef, ProgramState, ProgramStatus
+from agentinfer.scheduling.events import SchedulingEvent, SchedulingEventKind
 from agentinfer.scheduling.mori.factors import MoriProgramFactors
 from agentinfer.scheduling.mori.safe.relief import displacement_plan, pressure_relief_plan
 from agentinfer.scheduling.transitions import ProgramPlacement, TransitionController, TransitionKind, TransitionResult
@@ -1469,8 +1470,8 @@ def test_retained_forks_and_native_attachments_follow_real_gpu_residency():
         scheduler.shutdown()
 
 
-def test_hybrid_holder_protects_cold_arrival_and_allows_hot_reentry():
-    scheduler = _make_scheduler("qwen", gpu_blocks=96, model_blocks=128)
+def test_hybrid_disabled_aging_allows_small_arrivals_and_hot_reentry():
+    scheduler = _make_scheduler("qwen", gpu_blocks=102, model_blocks=128)
     try:
         controller = scheduler.program_admission
         factors = controller.runtime.strategy_factors.global_factors
@@ -1490,21 +1491,30 @@ def test_hybrid_holder_protects_cold_arrival_and_allows_hot_reentry():
         run, run_attempt = submit("running/first", 64 * page)
         head, _ = submit("head/first", 25 * page)
         assert controller.config.aging_threshold_s is None
-        assert factors.drain_holder == head._mori_program_ref
+        assert factors.drain_holder is None
         assert head.request_id not in dispatched
 
         hot, _ = submit("hot/second", 2 * page + 1, range(1, 3))
         assert hot.request_id in dispatched
         assert tree.lookup_executable(hot, build_restore=False).hbm_tokens == 2 * page
-        for i in range(6):
-            submit(f"small-{i}/first", 1)
-        assert factors.drain_holder == head._mori_program_ref
+        small, _ = submit("small/first", 1)
+        assert small.request_id in dispatched
+        shorter, _ = submit("shorter/first", 24 * page)
+        assert shorter.request_id not in dispatched
+        runtime = controller.runtime
+        snapshot = runtime._snapshot()
+        ledger = runtime.strategy.ledger(snapshot, runtime.strategy_factors)
+        assert [ref for ref, _ in runtime.strategy._parked_order(ledger, snapshot.observed_at_monotonic_s)] == [
+            shorter._mori_program_ref,
+            head._mori_program_ref,
+        ]
+        controller.tick()
+        assert factors.drain_holder is None
         assert head.request_id not in dispatched
         assert factors.waiting
 
         controller.finish(run_attempt, run.num_prompt_tokens, run.num_prompt_tokens, 0)
-        assert head.request_id in dispatched and factors.holder_dispatched
-        controller.native_first_step(head._mori_program_ref)
+        assert head.request_id in dispatched
         assert not factors.holder_dispatched and factors.drain_holder is None
     finally:
         scheduler.shutdown()
@@ -1565,13 +1575,22 @@ def test_200k_node_admission_controller_microbenchmark(record_property, monkeypa
         assert len(tree.pages) == 200_000 and len(tree._retained) == 40
         assert all(len(tree.program_checkpoints(ref)) == 4 for ref in tree._retained)
 
-        def reject(request):
+        pauses = {
+            ref: SchedulingEvent(
+                f"benchmark-pause-{i}", i, SchedulingEventKind.PROGRAM_PAUSED, 0, "mori_idle_displacement", program=ref
+            )
+            for i, ref in enumerate(victims)
+        }
+
+        def record_placement(request):
             if request.kind is TransitionKind.QUEUE:
                 return runtime._apply_transition(request)
+            if request.kind is TransitionKind.PAUSE and request.reason == "mori_idle_displacement":
+                return TransitionResult(request.kind, request.program, True, request.reason, pauses[request.program])
             return TransitionResult(request.kind, request.program, False, "fixture_repeats_same_pressure")
 
         # Replay the same pressure with identical state at the commit boundary.
-        transitions = TransitionController(reject)
+        transitions = TransitionController(record_placement)
         monkeypatch.setattr(runtime, "transition_controller", lambda: transitions)
 
         def ledger():
@@ -1599,6 +1618,8 @@ def test_200k_node_admission_controller_microbenchmark(record_property, monkeypa
         totals = []
         for _ in range(31):
             cycle = [measure(operation) for operation in operations.values()]
+            applied = transitions.take_applied_requests()
+            assert [request.program for request in applied if request.kind is TransitionKind.PAUSE] == victims[:5]
             for bucket, elapsed in zip(samples.values(), cycle, strict=True):
                 bucket.append(elapsed)
             totals.append(sum(cycle))
