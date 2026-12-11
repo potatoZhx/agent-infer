@@ -1686,6 +1686,12 @@ class MoriScheduler(Scheduler):
                                     wake_at = min(wake_at, deadline)
                             if not fallback:
                                 hybrid.sync_waiting_tips((r, *match) for r, match in prefixes.items())
+                            # The planner already counts unused slots at zero price.
+                            pre_plan = hybrid.plan_eviction(
+                                0, demand, protected=higher_hot, policy=policy, repins=repins, max_price=credit
+                            )
+                            if pre_plan is None or credit <= pre_plan.price:
+                                break
                         if prefix is not None and offer is None:
                             offer = manager.hybrid_offer(request)
                             if hybrid.revision != epoch or offer.epoch != epoch:

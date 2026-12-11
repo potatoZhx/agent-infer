@@ -444,16 +444,25 @@ class MoriKVCacheManager(KVCacheManager):
         hybrid, stride = tree.hybrid, tree.page_size
         endpoint = min(processed, request.num_tokens, len(request.block_hashes) * hybrid.hash_size) // stride * stride
         previous = hybrid.confirmed.get(rid, 0)
-        prompt = (request.num_prompt_tokens - 1) // stride * stride
+        prompt = request.num_prompt_tokens // stride * stride
+        program = request_program(request)
         normal_finish = request.status in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED)
         milestones = self._swa_milestones.get(rid, 0)
-        at_prompt = not restored and 0 < prompt <= endpoint and not milestones & 1
+        need_prompt_tip = program is not None and 0 < prompt <= endpoint and not milestones & 4
+        # Keep the early replayable backup and extend it when the full prompt is confirmed.
+        replay = (request.num_prompt_tokens - 1) // stride * stride
+        backup_prompt = prompt if program is not None and prompt <= endpoint else replay
+        at_prompt = (
+            not restored
+            and 0 < backup_prompt <= endpoint
+            and (not milestones & 1 or need_prompt_tip and backup_prompt > replay)
+        )
         at_finish = normal_finish and endpoint > 0 and not milestones & 2
-        if endpoint <= previous and not (at_prompt or at_finish):
+        if endpoint <= previous and not (at_prompt or at_finish or need_prompt_tip):
             return
         if (
-            not (restored or normal_finish or at_prompt)
-            and previous >= request.num_prompt_tokens // stride * stride
+            not (restored or normal_finish or at_prompt or need_prompt_tip)
+            and previous >= prompt
             and endpoint - previous < hybrid.decode_confirm_stride
         ):
             # A full window of committed decode blocks can accumulate before
@@ -486,11 +495,14 @@ class MoriKVCacheManager(KVCacheManager):
                 for g in (*hybrid.full_groups, *hybrid.sparse_groups)
                 if (block := self._swa_block(request, tables, g, i)) is not None
             )
-            hybrid.publish_swa(request.block_hashes, endpoint, entries, program=request_program(request))
+            hybrid.publish_swa(request.block_hashes, endpoint, entries, program=program)
             hybrid.confirmed[rid] = endpoint
 
+        if need_prompt_tip:
+            hybrid.claim_prompt(program, request.block_hashes, prompt)
+            milestones |= 4
         controller = tree.cache_controller
-        for crossed, bit, boundary in ((at_prompt, 1, prompt), (at_finish, 2, endpoint)):
+        for crossed, bit, boundary in ((at_prompt, 1, backup_prompt), (at_finish, 2, endpoint)):
             if crossed:
                 u = boundary // stride
                 entries = (
@@ -501,7 +513,7 @@ class MoriKVCacheManager(KVCacheManager):
                 )
                 controller.queue_swa_writeback(request, boundary, entries)
                 milestones |= bit
-        if at_prompt or at_finish:
+        if at_prompt or at_finish or need_prompt_tip:
             self._swa_milestones[rid] = milestones
 
         if end > start and not normal_finish:

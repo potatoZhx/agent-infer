@@ -840,6 +840,7 @@ class HybridRadix:
         self.topology_epoch = self.device_revision = self.pin_epoch = self.valuation_revision = 0
         self.confirmed = {}
         self.tips = {}
+        self.prompt_tips: dict[ProgramRef | str, HybridTip] = {}
         self.waiting_tips = []
         self._hot_ready = 0
         self.admission_miss = None
@@ -1326,9 +1327,10 @@ class HybridRadix:
             if owner == program:
                 del self._unfinished[rid]
         self._sync_memberships(program)
-        if (tip := self.tips.pop(program, None)) is not None:
-            self._remove_tip(tip)
-            self._hot_cache = None
+        for tips in (self.tips, self.prompt_tips):
+            if (tip := tips.pop(program, None)) is not None:
+                self._remove_tip(tip)
+                self._hot_cache = None
         for key, (owner, _) in tuple(self._waiter_hot.items()):
             if owner == program:
                 del self._waiter_hot[key]
@@ -1341,9 +1343,16 @@ class HybridRadix:
                 del self._waiter_hot[key]
 
     def claim(self, program, edge, units):
-        if program is None:
-            return
-        tip = self.tips.get(program)
+        if program is not None:
+            self._claim_tip(self.tips, program, edge, units)
+
+    def claim_prompt(self, program, keys, endpoint):
+        units = endpoint // self.hash_size
+        edge = self.insert(keys, units)[-1]
+        self._claim_tip(self.prompt_tips, program, edge, units)
+
+    def _claim_tip(self, tips, program, edge, units):
+        tip = tips.get(program)
         if tip is not None and tip.edge is edge:
             if tip.units != units:
                 tip.units = units
@@ -1351,7 +1360,7 @@ class HybridRadix:
         else:
             if tip is not None:
                 self._remove_tip(tip)
-            tip = self.tips[program] = HybridTip(edge, units, program)
+            tip = tips[program] = HybridTip(edge, units, program)
             self._add_tip(tip)
         self._hot_cache = None
 
@@ -1596,19 +1605,23 @@ class HybridRadix:
         if not omit_nulls:
             for g in self.windows:
                 groups[g].extend([null] * max(0, n - self.windows[g]))
+        for edge, g, span in self._swa_slices(prefix, n):
+            device = self._arrays(edge, g, 0)[span]
+            if mixed:
+                host = self._arrays(edge, g, 1)[span]
+                groups[g].extend(d if d is not None else h for d, h in zip(device, host, strict=True))
+            else:
+                groups[g].extend(device)
+        return groups
+
+    def _swa_slices(self, prefix, n):
         for edge in prefix.path:
             base, stop = edge.start // self.stride, min(n, edge.end // self.stride)
             if base >= n:
                 break
             for g in (*self.full_groups, *self.windows):
                 start = max(base, n - self.windows.get(g, n)) - base
-                device = self._arrays(edge, g, 0)[start : stop - base]
-                if mixed:
-                    host = self._arrays(edge, g, 1)[start : stop - base]
-                    groups[g].extend(d if d is not None else h for d, h in zip(device, host, strict=True))
-                else:
-                    groups[g].extend(device)
-        return groups
+                yield edge, g, slice(start, stop - base)
 
     def free_uncached(self, tier):
         return len(self.indexes[tier].unused)
@@ -1628,7 +1641,11 @@ class HybridRadix:
     def acting_hot_slots(self, index):
         scale = index.scale if index is not None else 0
         refs = (
-            frozenset(ref for ref in index.hot[scale - 1] if ref in self.tips and self.tree.placement.has_program(ref))
+            frozenset(
+                ref
+                for ref in index.hot[scale - 1]
+                if (ref in self.tips or ref in self.prompt_tips) and self.tree.placement.has_program(ref)
+            )
             if scale
             else frozenset()
         )
@@ -1638,7 +1655,8 @@ class HybridRadix:
         result = frozenset(
             block.block_id
             for ref in refs
-            if (tip := self.tips.get(ref)) is not None and self.tree.placement.has_program(ref)
+            for tips in (self.tips, self.prompt_tips)
+            if (tip := tips.get(ref)) is not None
             for block in self.owned_blocks(tip, 0)
         )
         self._hot_cache = key, result
@@ -1655,12 +1673,22 @@ class HybridRadix:
         if (cached := self._waiter_hot.get(key)) is not None:
             self._waiter_hot.move_to_end(key)
             return cached[1]
-        blocks = chain.from_iterable(self.tables(prefix, mixed=use_mixed, omit_nulls=True))
-        if use_mixed:
-            pool = self.tree.device.pool
-            hot = frozenset(b.block_id for b in blocks if b.pool is pool)
+        if use_mixed and not self.mamba:
+            n = prefix.T // self.tree.page_size
+            hot = frozenset(
+                block.block_id
+                for edge, g, span in self._swa_slices(prefix, n)
+                if g in edge.present[0]
+                for block in self._arrays(edge, g, 0)[span]
+                if block is not None
+            )
         else:
-            hot = frozenset(map(attrgetter("block_id"), blocks))
+            blocks = chain.from_iterable(self.tables(prefix, mixed=use_mixed, omit_nulls=True))
+            if use_mixed:
+                pool = self.tree.device.pool
+                hot = frozenset(b.block_id for b in blocks if b.pool is pool)
+            else:
+                hot = frozenset(map(attrgetter("block_id"), blocks))
         self._waiter_hot[key] = request_program(request), hot
         if len(self._waiter_hot) > 256:
             self._waiter_hot.popitem(last=False)
@@ -1813,6 +1841,8 @@ class HybridRadix:
         if intact is None:
             intact = self._mamba_executable(edge, units, full, sparse)
             full, sparse = {}, {}
+        if not intact:
+            return 0.0
         cut = self._mamba_executable(edge, units, full, sparse, removed_full, removed_checkpoints)
         return max(0.0, prefill(intact * self.hash_size) - prefill(cut * self.hash_size))
 
@@ -1840,12 +1870,10 @@ class HybridRadix:
         if intact is None:
             intact = self._swa_executable(edge, units, base_full, base_swa)
             base_full, base_swa = {}, {}
-        if not intact:
-            return 0.0
         first = self._swa_price_floor(units)
-        intact &= -1 << first
-        if not intact:
+        if not (intact >> first):
             return 0.0
+        intact &= -1 << first
         cut = self._swa_executable(edge, units, base_full, base_swa, full, removed)
         lost = (intact & ~cut).bit_length()
         previous = (cut & ((1 << lost) - 1)).bit_length()
@@ -1925,8 +1953,9 @@ class HybridRadix:
             if tip.edge is not edge and edge not in self._ancestors(tip.edge):
                 continue
             self._remove_tip(tip)
-            if self.tips.get(tip.program) is tip:
-                del self.tips[tip.program]
+            for tips in (self.tips, self.prompt_tips):
+                if tips.get(tip.program) is tip:
+                    del tips[tip.program]
             if tip.waiting and tip in self.waiting_tips:
                 self.waiting_tips.remove(tip)
             self._hot_cache = None
@@ -2438,11 +2467,15 @@ class _HybridEvictionSearch:
                     before = self.full_holes, self.sparse_holes
                     if intact is None:
                         intact = self._tip_intact[tip] = tree._mamba_executable(tip.edge, tip.units, *before)
+                    if not intact:
+                        continue
                     loss = tree._mamba_cliff(tip.edge, tip.units, full, sparse, prefill, before=before, intact=intact)
                 else:
                     before = self.full_holes, self.swa_holes
                     if intact is None:
                         intact = self._tip_intact[tip] = tree._swa_executable(tip.edge, tip.units, *before)
+                    if not (intact >> tree._swa_price_floor(tip.units)):
+                        continue
                     loss = tree._swa_cliff(tip.edge, tip.units, swa, prefill, full=full, before=before, intact=intact)
                 largest = max(largest, hit * max(0.0, loss - (transfer if self.tier else 0.0)))
             price += largest
@@ -2861,11 +2894,42 @@ class _HybridEvictionSearch:
         self._tip_recheck.update(affected)
         return owners | affected if affected else owners
 
+    def _take_unbacked_full_tail(self, count):
+        tree, tier = self.tree, self.tier
+        if count < 2 or tree.mamba or len(tree.root.children) != 1 or tree.replicas[tier]:
+            return False
+        (edge,) = tree.root.children.values()
+        group = tree.full_group
+        masks = edge.present[tier]
+        if edge.children or edge.present[1 - tier] or len(masks) != 1 or group not in masks:
+            return False
+        # With only Full slots and no peer tier, the cliff is already dead.
+        # Each free tail slot is the sole frontier victim and has no collateral.
+        end = masks[group].bit_length()
+        start = end - count
+        if start < 0 or self.index.ready_masks.get((edge, group), 0) >> start != (1 << count) - 1:
+            return False
+        ids = []
+        for block in reversed(tree._arrays(edge, group, tier)[start:end]):
+            bid = block.block_id
+            if bid in self.protected or len(tree.slots[tier][bid]) != 1:
+                return False
+            ids.append(bid)
+        offset = len(self.selected)
+        self.bundles.extend(
+            _HybridEvictionBundle(i, (bid,), frozenset((bid,)), ()) for i, bid in enumerate(ids, offset)
+        )
+        self.selected.extend(ids)
+        self.removed.update(ids)
+        return True
+
     def run(self, count, max_price: float | None = None):
         for slots in (self.index.unused, self.index.unindexed_hashed):
             self.selected.extend(self.available_ids(slots, count - len(self.selected)))
             if len(self.selected) == count:
                 return True
+        if (max_price is None or self.price < max_price) and self._take_unbacked_full_tail(count - len(self.selected)):
+            return True
         while len(self.selected) < count:
             if max_price is not None and self.price >= max_price:
                 return False

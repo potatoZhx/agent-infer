@@ -2608,6 +2608,15 @@ def gate_6_tip(hybrid, request, units=None):
     hybrid._add_tip(HybridTip(edge, units, request.request_id, waiting=True))
 
 
+def swa_band_entries(hybrid, pages):
+    return [
+        (g, pos)
+        for pos in range(pages)
+        for g in range(len(hybrid.managers))
+        if pos >= pages - hybrid.bands.get(g, pages)
+    ]
+
+
 def test_astra_gate_6_closure_sweeps_host_suffix_once_and_memoizes_pin(monkeypatch):
     manager, _ = hybrid_engine("gemma", capacity=205, host_pages=6000)
     hybrid = manager.hiradix.hybrid
@@ -3126,13 +3135,7 @@ def test_astra_gate_7_cell_b_full_scheduler(monkeypatch):
         warm_pages = 3000 if i == 0 else 192
         source = hybrid_request(f"warm-source-{i}", warm_pages * 16, offset=offset)
         ref = bind_program(tree, source, source.request_id)
-        entries = [
-            (g, pos)
-            for pos in range(warm_pages)
-            for g in range(6)
-            if pos >= warm_pages - hybrid.bands.get(g, warm_pages)
-        ]
-        bound = gate_6_seed(hybrid, source, 0, entries)
+        bound = gate_6_seed(hybrid, source, 0, swa_band_entries(hybrid, warm_pages))
         warm_blocks.update(block.block_id for block in bound.values())
         hybrid.claim(ref, hybrid.lookup(source).path[-1], warm_pages)
         acting.append(ref)
@@ -3141,12 +3144,15 @@ def test_astra_gate_7_cell_b_full_scheduler(monkeypatch):
 
     # The pinned tail prevents reclaiming this Full path even though its interior
     # contributes enough free slots for the scheduler's capacity check.
-    blocked_pages = len(index.unused) - 96
+    hit = hybrid.waiter_hot(warm[0], hybrid.lookup(warm[0]))
+    decode_pages = len(owner.running) * len(hybrid.managers)
+    reclaim_pages = owner._hybrid_outstanding(warm[0]) - len(hit) + decode_pages
+    blocked_pages = len(index.unused) - reclaim_pages
     blocked = hybrid_request("pinned-tail", blocked_pages * 16, offset=200001)
     held = gate_6_seed(hybrid, blocked, 0, ((0, pos) for pos in range(blocked_pages)), free=False)
     pool.free_blocks(list(held.values())[:-1])
-    filler = hybrid_request("admission-reclaim", 96 * 16, offset=300001)
-    reclaimable = gate_6_seed(hybrid, filler, 0, ((0, pos) for pos in range(96)))
+    filler = hybrid_request("admission-reclaim", reclaim_pages * 16, offset=300001)
+    reclaimable = gate_6_seed(hybrid, filler, 0, ((0, pos) for pos in range(reclaim_pages)))
     pool.get_new_blocks(len(index.unused))
 
     cold = [hybrid_request(f"cold-{i}", prompt, offset=400001 + i * 10000) for i in range(5)]
@@ -3226,3 +3232,269 @@ def test_astra_gate_7_cell_b_full_scheduler(monkeypatch):
     )
     assert admission_ms < 200
     assert max(elapsed) < 20
+
+
+@pytest.mark.parametrize("restored", [False, True], ids=["local-prefill", "host-restore"])
+def test_astra_gate_8_prompt_tip_survives_long_swa_decode(restored):
+    manager, connector = hybrid_engine("gemma", host_pages=4096)
+    owner = configure_owner(manager, connector)
+    tree, controller = owner.tree_cache, connector.scheduler_manager
+    hybrid, gpu = tree.hybrid, manager.block_pool
+    stride = tree.page_size
+    pages, output = 256, 1797
+    prompt = pages * stride
+    endpoint = (prompt + output) // stride * stride
+    assert endpoint == 368 * stride
+    source = hybrid_request("turn-1", prompt, output=output)
+    entries = swa_band_entries(hybrid, pages)
+    bands = {(g, pos) for g, pos in entries if g in hybrid.windows}
+    if restored:
+        gate_6_seed(hybrid, source, 1, entries)
+        # A restore attaches the live window. Keep the earlier GPU divergence margin from the prior prefill.
+        margin = [(g, pos) for g, pos in entries if g in hybrid.windows and pos < pages - hybrid.windows[g]]
+        gate_6_seed(hybrid, source, 0, margin)
+        append_swa_tokens(source, 1)
+    ref = bind_program(tree, source, "agent")
+    if restored:
+        assert manager.allocate_slots(source, 0, num_external_computed_tokens=prompt) is not None
+        source.num_computed_tokens = prompt
+        source.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        announce(controller)
+        owner.requests[source.request_id] = source
+        owner._update_from_kv_xfer_finished(KVConnectorOutput(finished_recving={source.request_id}))
+        owner._update_waiting_for_remote_kv(source)
+    else:
+        source.status = RequestStatus.RUNNING
+        process_swa(manager, source, prompt - stride)
+        assert ref not in hybrid.prompt_tips
+        process_swa(manager, source, prompt)
+    source.status = RequestStatus.RUNNING
+    prompt_tip = hybrid.prompt_tips[ref]
+    assert prompt_tip.units == pages
+    assert manager._swa_milestones[source.request_id] & 4
+    drain_writes(controller)
+
+    append_swa_tokens(source, output - source.num_output_tokens)
+    for stop in range(prompt + 256, source.num_tokens, 256):
+        process_swa(manager, source, stop)
+    process_swa(manager, source, source.num_tokens)
+    source.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    manager.finish_hybrid(source)
+    manager.free(source)
+    drain_writes(controller)
+    assert hybrid.prompt_tips[ref] is prompt_tip and prompt_tip.units == pages
+    assert hybrid.tips[ref].units == endpoint // stride
+
+    def band_slots(tier):
+        return {
+            block.block_id
+            for binding in ((prompt_tip.edge, group, pos) for group, pos in bands)
+            for block in hybrid.copies(tier, binding)
+        }
+
+    def expired_slots(tier):
+        search = _HybridEvictionSearch(hybrid, tier, frozenset(), frozenset(), None)
+        return {block.block_id for block in search.expired_swa()}
+
+    tree.v8.changed(ref, SimpleNamespace(acting_since=monotonic(), native_acting=True, hold_s=100.0, turns_observed=2))
+    protected = tuple(band_slots(tier) for tier in (0, 1))
+    assert all(len(slots) == len(bands) for slots in protected)
+    assert protected[0] <= hybrid.acting_hot_slots(tree.v8)
+    timings = []
+    for tier, index in enumerate(hybrid.indexes):
+        scratch = index.pool.get_new_blocks(hybrid.free_uncached(tier))
+        assert protected[tier].isdisjoint(expired_slots(tier))
+        started = perf_counter_ns()
+        plan = hybrid.plan_eviction(tier, 200)
+        timings.append((perf_counter_ns() - started) / 1e6)
+        assert plan is not None and protected[tier].isdisjoint(plan.allocation)
+        assert all(protected[tier].isdisjoint(bundle.local) for bundle in plan.bundles)
+        index.pool.free_blocks(scratch)
+
+    turn = hybrid_request("turn-2", prompt + 128 * stride, offset=10000)
+    turn.block_hashes[:pages] = source.block_hashes[:pages]
+    turn._mori_program_ref = ref
+    assert (offer := manager.hybrid_offer(turn)).local == offer.total == prompt
+    group, pos = next(iter(hybrid.windows)), pages - 1
+    (device,) = hybrid.copies(0, (prompt_tip.edge, group, pos))
+    gpu.evict_blocks({device.block_id})
+    assert (offer := manager.hybrid_offer(turn)).local < offer.total == prompt
+    assert offer.mixed[group][pos].pool is tree.host.pool
+
+    if restored:
+        hybrid.forget_program(ref)
+        assert ref not in hybrid.prompt_tips and ref not in hybrid.tips
+    else:
+        turn.status = RequestStatus.RUNNING
+        process_swa(manager, turn, prompt)
+        assert hybrid.prompt_tips[ref] is prompt_tip
+        process_swa(manager, turn, turn.num_prompt_tokens)
+        assert hybrid.prompt_tips[ref].units == turn.num_prompt_tokens // stride
+        manager.free(turn)
+        drain_writes(controller)
+    assert prompt_tip not in prompt_tip.edge.owners
+    for tier in (0, 1):
+        expired = {binding[1:] for bid in expired_slots(tier) for binding in hybrid.slots[tier][bid]}
+        assert bands - {(group, pos)} <= expired
+    print(
+        f"Gate 8a {'restored' if restored else 'local'}: GPU quote {timings[0]:.3f} ms, Host quote {timings[1]:.3f} ms"
+    )
+
+
+def test_astra_gate_8_rejects_warm_waiters_before_native_lookup(monkeypatch):
+    manager, connector = hybrid_engine("gemma", capacity=49152, host_pages=106093)
+    owner = configure_owner(manager, connector)
+    tree, controller = owner.tree_cache, connector.scheduler_manager
+    hybrid, pool = tree.hybrid, manager.block_pool
+    index, host = hybrid.indexes
+    assert (pool.num_gpu_blocks - 1, host.pool.num_gpu_blocks - 1) == (49152, 106093)
+    policy = tree.v8.v9
+    assert isinstance(policy, NativeV9)
+
+    pages, output = 3500, 1
+    policy.physical.page_bytes = connector.slot_bytes
+    for i in range(8):
+        runner = hybrid_request(f"runner-{i}", pages * 16, offset=100001 + i * 10000, output=128)
+        run_chunked(manager, runner)
+        # Start mid-decode with a partially filled block attached.
+        append_swa_tokens(runner, 1)
+        process_swa(manager, runner, runner.num_tokens)
+        owner.running.append(runner)
+        owner.requests[runner.request_id] = runner
+        drain_writes(controller)
+    pool.evict_blocks(index.ready.copy())
+    entries = swa_band_entries(hybrid, pages)
+    waiters = []
+    for i in range(9):
+        waiter = hybrid_request(f"warm-{i}", pages * 16 + 1, offset=1 + i * 10000, output=output)
+        gate_6_seed(hybrid, waiter, 1, entries)
+        assert hybrid.lookup(waiter).T == pages * 16
+        enqueue_hybrid_waiter(owner, waiter)
+        waiters.append(waiter)
+
+    history = hybrid_request("priced-history", 8000 * 16, offset=200001)
+    for tier in (0, 1):
+        gate_6_seed(hybrid, history, tier, ((0, pos) for pos in range(8000)))
+    gate_6_tip(hybrid, history)
+    changes = [
+        gate_6_seed(hybrid, hybrid_request(f"tick-{i}", 16, offset=300001 + i), 0, [(0, 0)])[0, 0] for i in range(3)
+    ]
+    pool.get_new_blocks(len(index.unused))
+    native_calls, rejected_quotes, elapsed = [], [], []
+    native = KVCacheManager.get_computed_blocks
+    plan_eviction = hybrid.plan_eviction
+
+    def observe_native(self, request):
+        native_calls.append(request.request_id)
+        return native(self, request)
+
+    def observe_quote(tier, count, **kwargs):
+        plan = plan_eviction(tier, count, **kwargs)
+        if tier == 0 and kwargs.get("max_price") is not None:
+            assert count == demand
+            assert plan is None
+            rejected_quotes.append(count)
+        return plan
+
+    monkeypatch.setattr(KVCacheManager, "get_computed_blocks", observe_native)
+    monkeypatch.setattr(hybrid, "plan_eviction", observe_quote)
+    expected = {r.request_id: 1 for r in owner.running}
+    demand = owner._hybrid_outstanding(waiters[0])
+    credit = policy.physical.admission_gain(output, policy.remaining(owner.running[0]), len(expected))
+    assert hybrid.plan_eviction(0, demand, policy=policy).price > credit
+    collect()
+    for block in changes:
+        revision = hybrid.revision
+        pool.evict_blocks({block.block_id})
+        pool.get_new_blocks(1)
+        assert hybrid.revision > revision
+        assert not hybrid.free_uncached(0)
+        for runner in owner.running:
+            runner.num_in_flight_tokens = 0
+            append_swa_tokens(runner, 1)
+        started = perf_counter_ns()
+        step = owner.schedule()
+        elapsed.append((perf_counter_ns() - started) / 1e6)
+        assert step.num_scheduled_tokens == expected and list(owner.waiting) == waiters
+    print(
+        "Gate 8b warm decode: "
+        + ", ".join(f"{ms:.3f} ms" for ms in elapsed)
+        + f" ({len(rejected_quotes)} rejected quotes, {len(native_calls)} native lookups)"
+    )
+    assert not native_calls
+    assert len(rejected_quotes) == len(changes) * len(waiters)
+    assert max(elapsed) < 5
+
+
+def test_astra_gate_8_rejects_cold_prefill_at_full_sequence_price(monkeypatch):
+    budget = 8192
+    manager, connector = hybrid_engine("gemma", capacity=16000, host_pages=6000)
+    owner = configure_owner(manager, connector, budget=budget)
+    hybrid = owner.tree_cache.hybrid
+    policy = owner.tree_cache.v8.v9
+    runner = hybrid_request("runner", 17, offset=10001, output=9)
+    start_hybrid_resident(owner, runner, runner.num_prompt_tokens)
+    append_swa_tokens(runner, 1)
+    waiter = hybrid_request("cold", 56000, offset=20001, output=8)
+    enqueue_hybrid_waiter(owner, waiter)
+    assert hybrid.lookup(waiter).T == 0
+    history = hybrid_request("priced-history", 5000 * 16, offset=30001)
+    for tier in (0, 1):
+        gate_6_seed(hybrid, history, tier, ((0, pos) for pos in range(5000)))
+    gate_6_tip(hybrid, history)
+    pool = manager.block_pool
+    pool.get_new_blocks(hybrid.free_uncached(0) - 1200)
+
+    demand = owner._hybrid_outstanding(waiter)
+    credit = policy.physical.admission_gain(policy.remaining(waiter), policy.remaining(runner), 1)
+    chunk = manager.coordinator.get_num_blocks_to_allocate(
+        request_id=waiter.request_id,
+        num_tokens=budget - 1,
+        new_computed_blocks=manager.empty_kv_cache_blocks.blocks,
+        num_encoder_tokens=0,
+        total_computed_tokens=0,
+        num_local_computed_tokens=0,
+        num_tokens_main_model=budget - 1,
+        prefill_end=waiter.num_prompt_tokens,
+    )
+    unused = hybrid.free_uncached(0)
+    assert 0 < unused < chunk < demand
+    chunk_plan = hybrid.plan_eviction(0, chunk, policy=policy)
+    undercounted = hybrid.plan_eviction(0, demand - unused, policy=policy)
+    full = hybrid.plan_eviction(0, demand, policy=policy)
+    assert chunk_plan.price < credit and undercounted.price < credit <= full.price
+
+    monkeypatch.setattr(manager, "hybrid_offer", lambda _: pytest.fail("rejected waiter reached native validation"))
+    started = perf_counter_ns()
+    step = owner.schedule()
+    elapsed = (perf_counter_ns() - started) / 1e6
+    assert step.num_scheduled_tokens == {runner.request_id: 1}
+    assert list(owner.waiting) == [waiter]
+    print(f"Gate 8b cold decode: {elapsed:.3f} ms")
+
+
+def test_astra_gate_8_unbacked_single_tip_dead_swa_cliff(monkeypatch):
+    pages = 6000
+    manager, connector = hybrid_engine("gemma", capacity=1, host_pages=pages)
+    policy = configure_owner(manager, connector).tree_cache.v8.v9
+    hybrid = manager.hiradix.hybrid
+    request = hybrid_request("unbacked", pages * 16)
+    bound = gate_6_seed(hybrid, request, 1, ((0, pos) for pos in range(pages)))
+    gate_6_tip(hybrid, request)
+    (edge,) = hybrid.root.children.values()
+    (tip,) = edge.owners
+    assert not hybrid.free_uncached(1) and not hybrid.ready[0]
+    assert hybrid._swa_executable(edge, tip.units, {}, {}) == 0
+    monkeypatch.setattr(hybrid, "_swa_cliff", lambda *a, **kw: pytest.fail("rated a dead SWA cliff"))
+    assert hybrid.plan_eviction(1, 1, policy=policy).allocation == (bound[0, pages - 1].block_id,)
+    collect()
+    started = perf_counter_ns()
+    plan = hybrid.plan_eviction(1, 3500, policy=policy)
+    elapsed = (perf_counter_ns() - started) / 1e6
+    expected = tuple(bound[0, pos].block_id for pos in range(pages - 1, pages - 3501, -1))
+    assert plan is not None and plan.allocation == expected and plan.price == 0.0
+    print(f"Gate 8c unbacked dead cliff: {elapsed:.3f} ms")
+    assert elapsed < 60
+    hybrid.prepare(plan)
+    host = plan.pool
+    assert tuple(block.block_id for block in host.get_new_blocks(3500)) == expected
