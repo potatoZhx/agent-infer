@@ -2855,7 +2855,7 @@ class BruteHybridEvictionSearch(_HybridEvictionSearch):
             for tip in self._binding_tips(binding, *self._binding_owner(binding))
         )
         if not live:
-            return 1, int(not backed), backed
+            return 1, int(backed == self.tier), backed
         if not backed:
             return 4, 0, False
         pinned = self.tier == 1 and all(any(block.ref_cnt for block in self.copies(0, ref)) for ref in refs)
@@ -3642,8 +3642,8 @@ def test_clean_joint_stage_b_gate_9b_host_anti_inversion_and_swa_retained(monkey
     host.pool.get_new_blocks(len(host.unused))
     plan = hybrid.plan_eviction(1, 7)
     expected = [
-        slots[1][0, 0],
         slots[0][0, 0],
+        slots[1][0, 0],
         slots[2][1, 0],
         slots[2][0, 3],
         slots[5][0, 3],
@@ -4116,7 +4116,7 @@ def test_clean_joint_stage_b_gate_9f_mamba_release_preserves_host_restore():
     search = _HybridEvictionSearch(hybrid, 1, frozenset(), frozenset(), tree.v8.v9)
     dead_rank = search.rank(next(iter(cp.sparse_deps.values()))[1])
     live_rank = search.rank(next(iter(live.sparse_deps.values()))[1])
-    assert dead_rank[0][:3] == (1, 0, 0.0) and dead_rank[1] == 0.0
+    assert dead_rank[0][:3] == (1, 1, 0.0) and dead_rank[1] == 0.0
     assert dead_rank[0] < live_rank[0]
     plan = hybrid.plan_eviction(1, len(hybrid.indexes[1].unused) + 1)
     assert plan.allocation[-1] in host_ids and plan.price == 0.0
@@ -4366,8 +4366,40 @@ def check_mamba_backup_dedup(monkeypatch):
     assert not controller.hybrid_pending() and not hybrid._repair.get(owner)
 
 
+def check_mamba_dual_branch_host_overflow():
+    """Keep dead HBM-backed prime on Host while evicting dead Host-only pressure first."""
+    manager, connector = hybrid_engine("qwen", capacity=12, host_pages=16, retention_interval=0)
+    hybrid = configure_owner(manager, connector).tree_cache.hybrid
+    controller = connector.scheduler_manager
+    gpu, host = hybrid.indexes[0], hybrid.indexes[1]
+    prime = hybrid_request("prime", hybrid.tree.page_size + 2)
+    bind_program(hybrid.tree, prime, "prime-prog")
+    finish_checkpoint(manager, prime)
+    drain_writes(controller)
+    hybrid.forget_program("prime-prog")
+    prefix = hybrid.probe(prime.block_hashes, prime.num_prompt_tokens)
+    assert prefix.local is not None and prefix.mixed is not None
+    prime_tip = HybridTip(prefix.local.edge, prefix.local.units, None)
+    prime_gpu = {b.block_id for b in hybrid.owned_blocks(prime_tip, 0)}
+    prime_host = {b.block_id for b in hybrid.owned_blocks(prime_tip, 1)}
+    assert prime_gpu and prime_host
+    # Put prime in dead HBM-backed state alongside dead Host-only pressure blocks.
+    pressure = hybrid_request("pressure", 2 * hybrid.tree.page_size + 2, offset=5000)
+    entries = [(0, 0), (0, 1), *((g, 1) for g in hybrid.sparse_groups)]
+    pressure_host = {b.block_id for b in gate_6_seed(hybrid, pressure, 1, entries, checkpoint=2).values()}
+    host.pool.get_new_blocks(len(host.unused))
+    plan = hybrid.plan_eviction(1, len(pressure_host))
+    assert plan is not None
+    assert set(plan.allocation) == pressure_host
+    assert all(host.valid_binding(bid) for bid in prime_host)
+    assert all(gpu.valid_binding(bid) for bid in prime_gpu)
+    assert_hybrid_accounting(gpu)
+    assert_hybrid_accounting(host)
+
+
 def test_clean_joint_stage_b_gate_9g_host_exclusive_p3a_p3b_and_mamba_d2h_dedup(monkeypatch):
     for kind in ("gemma", "qwen"):
         check_host_exclusive_oracle(kind, monkeypatch)
     check_mamba_host_exclusive_writeback(monkeypatch)
     check_mamba_backup_dedup(monkeypatch)
+    check_mamba_dual_branch_host_overflow()

@@ -2445,7 +2445,7 @@ class _HybridEvictionSearch:
     def _placement_priority(self, refs):
         backed = all(self.copies(1 - self.tier, ref) for ref in refs)
         if not any(self._binding_live(ref, *self._binding_owner(ref)) for ref in refs):
-            return 1, int(not backed), backed
+            return 1, int(backed == self.tier), backed
         if self.tier == 0:
             return (3 if backed else 4), 0, backed
         if backed:
@@ -2706,7 +2706,7 @@ class _HybridEvictionSearch:
             sub = int(not self._peer_pinned(binding))
             key = priority, sub, -price if sub else 0.0, -edge.accessed, -depth, bid
         else:
-            key = priority, 0, price, edge.accessed, -depth, bid
+            key = priority, (self.tier if priority == 1 else 0), price, edge.accessed, -depth, bid
         return key, price, (bid,), {(self.tier, binding, bid)}, set(), ({}, {}, {}, set(), set())
 
     def redundant(self):
