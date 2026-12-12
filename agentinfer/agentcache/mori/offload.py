@@ -139,13 +139,26 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         self._hybrid_pending_keys = set()
         self.hybrid_d2h_blocks = 0
         self._host_wb_fail_state = None
+        self._host_p3_fail_state = None
 
     def _host_writeback_plan(self, request, needed: int, covered_tokens: int, first_tokens: int = 0):
         hybrid, pool = self.hybrid, self.cpu_block_pool
-        plan = hybrid.plan_eviction(1, needed, protected=pool.hybrid_protected, max_priority=3)
+        p3_state = (hybrid.revision, hybrid.valuation_revision, pool.get_num_free_blocks(), pool.hybrid_protected)
+        plan = None
+        if not (
+            self._host_p3_fail_state is not None
+            and self._host_p3_fail_state[:4] == p3_state
+            and needed >= self._host_p3_fail_state[4]
+        ):
+            plan = hybrid.plan_eviction(1, needed, protected=pool.hybrid_protected, max_priority=3)
         if plan is not None:
+            self._host_p3_fail_state = None
             self._host_wb_fail_state = None
             return plan
+        if self._host_p3_fail_state is None or self._host_p3_fail_state[:4] != p3_state:
+            self._host_p3_fail_state = (*p3_state, needed)
+        else:
+            self._host_p3_fail_state = (*p3_state, min(needed, self._host_p3_fail_state[4]))
         policy = hybrid.tree.v8.v9 if hybrid.tree.v8 is not None else None
         if policy is None:
             return None
@@ -169,7 +182,7 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         wb_max_price = max(0.0, p_as - p_hbm) * max(0.0, recomp - h2d)
         if wb_max_price > 0.0:
             candidate = hybrid.plan_eviction(
-                1, needed, protected=pool.hybrid_protected, policy=policy, max_price=wb_max_price
+                1, needed, protected=pool.hybrid_protected, policy=policy, max_price=wb_max_price, max_priority=4
             )
             if candidate is not None and candidate.price < wb_max_price:
                 plan = candidate

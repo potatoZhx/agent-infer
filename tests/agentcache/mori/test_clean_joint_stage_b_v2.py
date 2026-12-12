@@ -4534,11 +4534,16 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     w_aged = hybrid_request("w-aged", 784 * 40 + 1, offset=5000, output=1)
     enqueue_hybrid_waiter(owner3b, w_aged)
     pol3b.state.enqueue(w_aged.request_id, now3b - 60.0, None)
-    owner3b.schedule()
+    # Aged waiter with slack >= 0 still cannot smash high-cliff P4 Mamba under dma-capped wait_credit.
+    w_aged_quote = hybrid_request("w-aged-quote", 784 * 12 + 1, offset=5500, output=1)
+    enqueue_hybrid_waiter(owner3b, w_aged_quote)
+    pol3b.state.enqueue(w_aged_quote.request_id, now3b - 60.0, None)
+    scheduled3b = owner3b.schedule().num_scheduled_tokens
+    assert w_aged.request_id not in scheduled3b and w_aged_quote.request_id not in scheduled3b
     if hy3b.admission_miss is not None:
         assert hy3b.admission_miss[2] >= now3b + 1.0 - 0.1
 
-    # 4. Scale-aware _hybrid_waiting_key: HBM-hit > Host-warm > cold; aged cold >= 2*h_hbm promotes ahead of fresh Host-warm.
+    # 4. Scale-aware _hybrid_waiting_key: HBM-hit > Host-warm > cold; aged cold >= min(swap_wait_s, 0.5*h_as) promotes.
     tree3.v8.now = monotonic()
     k_warm = owner3._hybrid_waiting_key(
         hybrid_request("w", 256, offset=8000), HybridPrefix(0, 128, 0), tree3.v8, use_mixed=True
@@ -4549,8 +4554,12 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     k_cold_long = owner3._hybrid_waiting_key(
         hybrid_request("c2", 256, offset=8200), HybridPrefix(0, 0, 0), tree3.v8, use_mixed=False
     )
+    cold_thresh = min(tree3.v8.config.swap_wait_s, 0.5 * pol3.h_as)
+    k_cold_below = hybrid_request("c3-below", 512, offset=8240)
+    pol3.state.enqueue(k_cold_below.request_id, tree3.v8.now - max(0.0, cold_thresh - 1.0), None)
+    k_cold_below_key = owner3._hybrid_waiting_key(k_cold_below, HybridPrefix(0, 0, 0), tree3.v8, use_mixed=False)
     k_cold_aged = hybrid_request("c3-aged", 512, offset=8250)
-    pol3.state.enqueue(k_cold_aged.request_id, tree3.v8.now - 2.0 * pol3.h_hbm - 1.0, None)
+    pol3.state.enqueue(k_cold_aged.request_id, tree3.v8.now - cold_thresh - 1.0, None)
     k_cold_aged_key = owner3._hybrid_waiting_key(k_cold_aged, HybridPrefix(0, 0, 0), tree3.v8, use_mixed=False)
     k_hbm_short = owner3._hybrid_waiting_key(
         hybrid_request("h1", 128, offset=8300), HybridPrefix(64, 64, 64), tree3.v8, use_mixed=False
@@ -4558,7 +4567,7 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     k_hbm_long = owner3._hybrid_waiting_key(
         hybrid_request("h2", 256, offset=8400), HybridPrefix(64, 64, 64), tree3.v8, use_mixed=False
     )
-    assert k_hbm_short < k_hbm_long < k_cold_aged_key < k_warm < k_cold_short < k_cold_long
+    assert k_hbm_short < k_hbm_long < k_cold_aged_key < k_warm < k_cold_short < k_cold_long < k_cold_below_key
 
     # 5. Causal Q90 output reserve drops below static 4096 while policy=None matches prefill_output_reserve.
     long_req = hybrid_request("out", 64, offset=9000, output=4096)
@@ -4711,3 +4720,99 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
         o8._hybrid_slots(r8, r8.num_prompt_tokens)
         == min(n_pages_r8, hy8_bands) * len(o8.tree_cache.hybrid.windows) + n_pages_r8
     )
+
+    # 9. v2.6: Gate 7b P5 unbacked interior SWA fast ranking parity & 49K latency,
+    #    admission_miss deficit hysteresis (+128 free does not bust) & Host-irrelevant mask,
+    #    and _host_writeback_plan P<=3 fail-state caching + max_priority=4 bound.
+    m10, c10 = hybrid_engine("gemma", capacity=180, host_pages=32, window=3)
+    o10 = configure_owner(m10, c10)
+    hy10, pol10 = o10.tree_cache.hybrid, o10.tree_cache.v8.v9
+    pol10.physical.page_bytes = c10.slot_bytes
+    r10 = hybrid_request("p5-parity", 20 * 16 + 1, offset=100)
+    seeded10 = gate_6_seed(hy10, r10, 0, swa_band_entries(hy10, 20))
+    pin_ref = bind_program(o10.tree_cache, r10, "p5-parity-prog")
+    pin_edge = hy10.insert(r10.block_hashes, 20)[-1]
+    hy10.claim(pin_ref, pin_edge, 20)
+    m10.block_pool.touch([blk for (_, pos), blk in seeded10.items() if pos == 19])
+    hy10.indexes[0].pool.get_new_blocks(len(hy10.indexes[0].unused))
+    assert hy10.plan_eviction(0, 4, max_priority=4, policy=pol10) is None
+    brute10 = BruteHybridEvictionSearch(hy10, 0, frozenset(), frozenset(), pol10)
+    opt10 = _HybridEvictionSearch(hy10, 0, frozenset(), frozenset(), pol10)
+    assert opt10.run(12) == brute10.run(12)
+    assert (opt10.selected, opt10.bundles, opt10.price) == (brute10.selected, brute10.bundles, brute10.price)
+
+    # Large Gemma P5 interior SWA benchmark: max_priority=4 fails fast (< 2 ms) and full P5 finishes fast (< 150 ms).
+    m11, c11 = hybrid_engine("gemma", capacity=49000, host_pages=8, window=64)
+    o11 = configure_owner(m11, c11)
+    hy11, pol11 = o11.tree_cache.hybrid, o11.tree_cache.v8.v9
+    pol11.physical.page_bytes = c11.slot_bytes
+    for branch in range(3):
+        rb = hybrid_request(f"p5-49k-{branch}", 200 * 16 + 1, offset=1000 + branch * 5000)
+        seededb = gate_6_seed(hy11, rb, 0, swa_band_entries(hy11, 200))
+        bref = bind_program(o11.tree_cache, rb, f"p5-49k-prog-{branch}")
+        bedge = hy11.insert(rb.block_hashes, 200)[-1]
+        hy11.claim(bref, bedge, 200)
+        m11.block_pool.touch([blk for (_, pos), blk in seededb.items() if pos == 199])
+    hy11.indexes[0].pool.get_new_blocks(len(hy11.indexes[0].unused))
+    collect()
+    t0_ns = perf_counter_ns()
+    assert hy11.plan_eviction(0, 16, max_priority=4, policy=pol11) is None
+    p4_ms = (perf_counter_ns() - t0_ns) / 1e6
+    assert p4_ms < 2.0, f"max_priority=4 took {p4_ms:.2f} ms"
+    t1_ns = perf_counter_ns()
+    p5_plan = hy11.plan_eviction(0, 64, policy=pol11)
+    p5_ms = (perf_counter_ns() - t1_ns) / 1e6
+    assert p5_plan is not None and p5_ms < 150.0, f"full P5 took {p5_ms:.2f} ms"
+
+    # admission_miss deficit hysteresis (+128 free blocks does not bust when deficit ~ 220) & Host-irrelevant mask.
+    m12, c12 = hybrid_engine("gemma", capacity=800, host_pages=300, window=4)
+    o12 = configure_owner(m12, c12)
+    hy12, pol12 = o12.tree_cache.hybrid, o12.tree_cache.v8.v9
+    run12 = hybrid_request("run12", 16 * 4 + 1, offset=100, output=16)
+    start_hybrid_resident(o12, run12, run12.num_prompt_tokens)
+    held12 = m12.block_pool.get_new_blocks(max(0, len(hy12.indexes[0].unused) - 150))
+    cold12 = hybrid_request("cold12", 16 * 60 + 1, offset=5000, output=16)
+    enqueue_hybrid_waiter(o12, cold12)
+    now12 = monotonic()
+    o12.tree_cache.v8.now = now12
+    pol12.state.enqueue(cold12.request_id, now12 - 0.1, None)
+    assert cold12.request_id not in o12.schedule().num_scheduled_tokens
+    assert hy12.admission_miss is not None and not hy12._miss_watches_host
+    # Free 128 GPU blocks (< min_deficit) and allocate Host blocks; admission_miss must skip re-scan.
+    m12.block_pool.free_blocks(held12[:128])
+    host_pool12 = hy12.indexes[1].pool
+    host_tmp12 = host_pool12.get_new_blocks(64)
+    host_pool12.free_blocks(host_tmp12[:32])
+    key_calls12 = []
+    orig_key12 = o12._hybrid_waiting_key
+
+    def spy_key12(*args, **kwargs):
+        key_calls12.append(1)
+        return orig_key12(*args, **kwargs)
+
+    with monkeypatch.context() as patch12:
+        patch12.setattr(o12, "_hybrid_waiting_key", spy_key12)
+        assert cold12.request_id not in o12.schedule().num_scheduled_tokens
+        assert not key_calls12
+    # Free remaining held blocks so slack >= 0; cold12 admits immediately.
+    m12.block_pool.free_blocks(held12[128:])
+    assert cold12.request_id in o12.schedule().num_scheduled_tokens
+
+    # _host_writeback_plan P<=3 fail-state caching and max_priority=4 bound.
+    plan_calls6 = []
+    orig_plan6 = hy6.plan_eviction
+
+    def spy_plan6(*args, **kwargs):
+        plan_calls6.append(kwargs.get("max_priority"))
+        return orig_plan6(*args, **kwargs)
+
+    ctrl6._host_p3_fail_state = None
+    ctrl6._host_wb_fail_state = None
+    with monkeypatch.context() as patch6:
+        patch6.setattr(hy6, "plan_eviction", spy_plan6)
+        assert ctrl6._host_writeback_plan(src6, 1, 480, 464) is None
+        assert ctrl6._host_writeback_plan(src6, 2, 480, 464) is None
+        assert plan_calls6 == [3, 4]
+        pol6.price_epoch = (pol6.price_epoch or 0) + 1
+        assert ctrl6._host_writeback_plan(src6, 2, 480, 464) is None
+    assert plan_calls6 == [3, 4, 4]

@@ -207,7 +207,13 @@ class MoriKVCacheManager(KVCacheManager):
         hybrid = self.hiradix.hybrid
         policy, credit = self.hybrid_admission_quote or (None, None)
         plan = hybrid.plan_eviction(
-            0, count, protected=self.block_pool.hybrid_protected, policy=policy, repins=repins, max_price=credit
+            0,
+            count,
+            protected=self.block_pool.hybrid_protected,
+            policy=policy,
+            repins=repins,
+            max_price=credit,
+            max_priority=4 if credit is not None else None,
         )
         if plan is None or (credit is not None and credit <= plan.price):
             return False

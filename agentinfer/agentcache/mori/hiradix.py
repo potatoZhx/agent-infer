@@ -2083,7 +2083,28 @@ class HybridRadix:
         first = self._swa_price_floor(units)
         if not (intact >> first):
             return 0.0
+        raw_intact = intact
         intact &= -1 << first
+        if not full and len(removed) == 1:
+            (((node, group), mask),) = removed.items()
+            if mask.bit_count() == 1:
+                cur = edge
+                while cur is not None and cur is not node:
+                    cur = cur.parent
+                if cur is not node:
+                    return 0.0
+                # A single missing SWA slot invalidates exactly the sliding
+                # windows [p, p + W - 1] in global unit space.
+                p = node.start // self.stride + mask.bit_length() - 1
+                w = self.windows[group]
+                gap = ((1 << w) - 1) << p
+                lost_mask = intact & gap
+                if not lost_mask:
+                    return 0.0
+                cut = raw_intact & ~gap
+                lost = lost_mask.bit_length()
+                previous = (cut & ((1 << lost) - 1)).bit_length()
+                return prefill(lost * self.tree.page_size) - prefill(previous * self.tree.page_size)
         cut = self._swa_executable(edge, units, base_full, base_swa, full, removed)
         lost = (intact & ~cut).bit_length()
         previous = (cut & ((1 << lost) - 1)).bit_length()
@@ -2885,6 +2906,39 @@ class _HybridEvictionSearch:
         if bid in self._blocked_blocks:
             return None
         refs = self._bindings(bid)
+        if (
+            len(refs) == 1
+            and (binding := next(iter(refs)))[1] in tree.windows
+            and len(tree.slots[tier][bid]) == 1
+            and binding not in tree.replicas[tier]
+        ):
+            if block.ref_cnt or bid in self.protected:
+                self._blocked_blocks.add(bid)
+                return None
+            edge, group, pos = binding
+            depth = (pos + 1) * tree.stride
+            tips = set(self._binding_tips(binding, edge, depth))
+            remote_alive = bool(self.copies(1 - tier, binding))
+            if remote_alive:
+                changes = {}, {}, {}, set(), tips
+            else:
+                changes = {}, {(edge, group): 1 << (pos - edge.start // tree.stride)}, {}, tips, set()
+            if priority is None:
+                if not any(self._tip_live(tip) for tip in tips):
+                    priority, dead_sub = 1, int(remote_alive == tier)
+                elif tier == 0:
+                    priority, dead_sub = (3 if remote_alive else 4), 0
+                elif remote_alive:
+                    priority, dead_sub = 3, int(not self._peer_pinned(binding))
+                else:
+                    priority, dead_sub = 4, 0
+            price = self.price_change(changes, cliff_cache) if priority >= 3 else 0.0
+            host_backed = tier == 1 and priority == 3
+            access_sign = -1 if host_backed else 1
+            sub = dead_sub if priority == 1 or host_backed else 0
+            price_key = (-price if sub else 0.0) if host_backed else price
+            key = priority, sub, price_key, access_sign * edge.accessed, -depth, bid
+            return key, price, (bid,), {(tier, binding, bid)}, set(), changes
         if priority is None:
             priority, dead_sub, _ = self._placement_priority(refs)
         result = self.closure(block)
@@ -3989,10 +4043,11 @@ class _InteriorVictims:
     def _rank_unbacked(self, priority):
         search = self.search
         candidates = self.unranked[priority]
+        cliff_cache = {} if len(candidates) > 1 else None
         for bid, dead_sub in candidates.items():
             version = self.versions[bid]
             trunks = search._observed_trunks = set() if search.tree.mamba else None
-            row = search.rank(search.index.pool.blocks[bid], priority, dead_sub)
+            row = search.rank(search.index.pool.blocks[bid], priority, dead_sub, cliff_cache=cliff_cache)
             if row is None:
                 continue
             for _, binding, _ in row[-3]:

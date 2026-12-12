@@ -1592,11 +1592,22 @@ class MoriScheduler(Scheduler):
         )
         if (selected.tokens or self.running) and (miss := hybrid.admission_miss) is not None:
             previous, old_room, wake = miss
-            if revision == previous and now < wake and all(a <= b for a, b in zip(room, old_room, strict=True)):
+            if (
+                revision == previous
+                and now < wake
+                and room[0] <= old_room[0]
+                and room[1] <= old_room[1]
+                and room[2] <= old_room[2]
+                and (not hybrid._miss_watches_host or (room[3] <= old_room[3] and room[4] <= old_room[4]))
+                and room[5] <= old_room[5]
+            ):
                 return
         hybrid.admission_miss = None
         wake_at = now + (policy.h_hbm / 2 if policy else 1)
         admitted = False
+        any_quoted = False
+        min_deficit = None
+        non_slack_block = False
         watched_hot = hot
         watches_host = False
         has_acting_hot = bool(hot)
@@ -1644,6 +1655,9 @@ class MoriScheduler(Scheduler):
                 skipped_hbm = 0
                 synced_waiting = False
                 rejected_quotes = {}
+                any_quoted = False
+                min_deficit = None
+                non_slack_block = False
                 for request in sorted(keys, key=keys.__getitem__):
                     # Reaching this candidate means the previous one was skipped.
                     if not fallback and skipped_hot and skipped_is_hbm and skipped_hbm < 2:
@@ -1697,6 +1711,8 @@ class MoriScheduler(Scheduler):
                             pending_hot.clear()
                             slack -= higher_ready - len(repins & higher_hot)
                         if slack < 0:
+                            deficit = -slack
+                            min_deficit = deficit if min_deficit is None else min(min_deficit, deficit)
                             if (
                                 queued is not None
                                 and (deadline := queued.queued_since + index.config.swap_wait_s) > now
@@ -1722,15 +1738,19 @@ class MoriScheduler(Scheduler):
                                     ),
                                 )
                                 if slack < drain_need:
+                                    non_slack_block = True
                                     break
                         needed = max(0, demand - hybrid.free_uncached(0))
                         credit = gain = 0
                         quote = policy is not None and first and needed
                         if quote:
+                            any_quoted = True
                             age = now - queued.queued_since if queued is not None else 0.0
                             gain = policy.physical.admission_gain(policy.remaining(request), first, width)
+                            host_free = tree.host.pool.get_num_free_blocks()
+                            dma = sum(policy.physical.transfer(needed, tree.page_size, d) for d in ("h2d", "d2h"))
                             running_n = max(1, len(self.running))
-                            wait_credit = age / running_n if slack >= 0 else 0.0
+                            wait_credit = min(dma, age / running_n) if (slack >= 0 and host_free >= needed) else 0.0
                             credit = gain + wait_credit
                             if not fallback and not synced_waiting:
                                 hybrid.sync_waiting_tips((r, *match) for r, match in prefixes.items())
@@ -1749,10 +1769,18 @@ class MoriScheduler(Scheduler):
                                 repins=repins,
                                 max_price=credit,
                                 quote_only=True,
+                                max_priority=None if fallback else 4,
                             )
                             if pre_plan is None or credit <= pre_plan.price:
                                 rejected.append((demand, credit))
-                                if queued is not None and pre_plan is not None and slack >= 0:
+                                if (
+                                    queued is not None
+                                    and pre_plan is not None
+                                    and slack >= 0
+                                    and host_free >= needed
+                                    and wait_credit < dma
+                                    and pre_plan.price <= gain + dma
+                                ):
                                     needed_age = max(0.0, (pre_plan.price - gain) * running_n)
                                     wake_at = min(wake_at, max(now + 1.0, queued.queued_since + needed_age))
                                 else:
@@ -1761,6 +1789,7 @@ class MoriScheduler(Scheduler):
                         if prefix is not None and offer is None:
                             offer = manager.hybrid_offer(request)
                             if hybrid.revision != epoch or offer.epoch != epoch:
+                                non_slack_block = True
                                 break
                             validated_hot = hybrid.waiter_hot(request, offer)
                             mixed = offer.mixed is not None
@@ -1791,6 +1820,8 @@ class MoriScheduler(Scheduler):
                             manager.hybrid_admission_quote = None
                         break
                     if accepted is None or not accepted and request.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
+                        if attempted:
+                            non_slack_block = True
                         if hybrid.revision != epoch:
                             if attempted:
                                 failed.add(request)
@@ -1827,7 +1858,13 @@ class MoriScheduler(Scheduler):
             expiry = index.next_heat_expiry() if index is not None else float("inf")
             # The transient quote owners bump valuation when added and removed.
             revision = (revision[0], revision[1], hybrid.valuation_revision, *revision[3:])
-            hybrid.admission_miss = revision, room, min(expiry, wake_at)
+            bump = (
+                min_deficit - 1
+                if (not any_quoted and not non_slack_block and min_deficit is not None and min_deficit > 1)
+                else 0
+            )
+            saved_room = (room[0] + bump, room[1] + bump, room[2] + bump, *room[3:]) if bump else room
+            hybrid.admission_miss = revision, saved_room, min(expiry, wake_at)
 
     def _hybrid_budget(self, policy):
         claims = {
@@ -1857,7 +1894,8 @@ class MoriScheduler(Scheduler):
             return (not drain_head, 2, 1, -turns, rem, -(prefix.T // page_size), request.arrival_time)
         pol = policy if policy is not None else (index.v9 if index is not None else None)
         if index is not None and pol is not None and (queued := pol.state.queued.get(request.request_id)) is not None:
-            if (index.now - queued.queued_since) >= 2.0 * pol.h_hbm:
+            cold_wait_s = min(index.config.swap_wait_s, 0.5 * pol.h_as)
+            if (index.now - queued.queued_since) >= cold_wait_s:
                 return (not drain_head, 2, 0, request.arrival_time, -turns, 0, request.arrival_time)
         return (not drain_head, 3, 1, -turns, request.num_prompt_tokens, 0, request.arrival_time)
 
