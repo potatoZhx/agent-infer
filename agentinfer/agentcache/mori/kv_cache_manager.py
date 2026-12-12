@@ -527,16 +527,21 @@ class MoriKVCacheManager(KVCacheManager):
             leases = self._swa_leases.get(rid)
             if leases is None:
                 leases = self._swa_leases[rid] = {g: deque() for g in hybrid.sparse_groups}
+            to_free, to_touch = [], []
             for g, lease in leases.items():
                 floor = max(0, end - hybrid.bands[g])
                 while lease and lease[0][0] < floor:
                     _, block = lease.popleft()
-                    self.block_pool.free_blocks([block])
+                    to_free.append(block)
                 first = max(floor, lease[-1][0] + 1 if lease else floor, start if start and not restored else 0)
                 for i in range(first, end):
                     if (block := self._swa_block(request, tables, g, i)) is not None:
-                        self.block_pool.touch([block])
+                        to_touch.append(block)
                         lease.append((i, block))
+            if to_free:
+                self.block_pool.free_blocks(to_free)
+            if to_touch:
+                self.block_pool.touch(to_touch)
 
     def _confirm_hybrid(self, request, processed, *, restored=False):
         tree = self.hiradix

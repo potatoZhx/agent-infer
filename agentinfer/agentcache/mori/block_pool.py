@@ -218,7 +218,7 @@ class MoriBlockPool(BlockPool):
                 index.clear()
                 raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
             try:
-                ids = index.allocation_ids(num_blocks)
+                ids = index.allocation_ids(num_blocks, allocating=True)
             except ValueError:
                 index.clear()
                 raise

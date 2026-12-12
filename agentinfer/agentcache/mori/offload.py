@@ -241,6 +241,13 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
             return True
         if self.slot_bytes > self.writeback_bytes:
             return False
+        p3_state = (hybrid.revision, hybrid.valuation_revision, pool.get_num_free_blocks(), pool.hybrid_protected)
+        if (
+            self._host_p3_fail_state is not None
+            and self._host_p3_fail_state[:4] == p3_state
+            and len(source) >= self._host_p3_fail_state[4]
+        ):
+            return False
         retained_refs = {block.block_id: (block, block.ref_cnt) for block in retained}
         source_refs = {block.block_id: (block, block.ref_cnt) for block in source}
         guard = None
@@ -248,23 +255,29 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         try:
             pool.touch(retained)
             gpu.touch(source)
-            guard = hybrid.begin_writeback(checkpoint, {pos for group, pos in locate if group == hybrid.full_group})
             plan = hybrid.plan_eviction(1, len(source), protected=pool.hybrid_protected, max_priority=3)
             if plan is None:
+                if self._host_p3_fail_state is None or self._host_p3_fail_state[:4] != p3_state:
+                    self._host_p3_fail_state = (*p3_state, len(source))
+                else:
+                    self._host_p3_fail_state = (*p3_state, min(len(source), self._host_p3_fail_state[4]))
                 return False
+            self._host_p3_fail_state = None
+            self._host_wb_fail_state = None
             hybrid.prepare(plan)
             destination = pool.get_new_blocks(len(source))
+            guard = hybrid.begin_writeback(checkpoint, {pos for group, pos in locate if group == hybrid.full_group})
         finally:
             pool.hybrid_tier_index.clear()
-            if destination is None:
+            if guard is None:
+                if destination is not None:
+                    pool.free_blocks(destination)
                 pool.free_blocks(
                     block for block, refs in reversed(retained_refs.values()) for _ in range(block.ref_cnt - refs)
                 )
                 gpu.free_blocks(
                     block for block, refs in reversed(source_refs.values()) for _ in range(block.ref_cnt - refs)
                 )
-                if guard is not None:
-                    hybrid.end_writeback(guard)
         for (g, i), block in zip(locate, destination, strict=True):
             host_tables[g][i] = block
         job = HybridWriteback(
