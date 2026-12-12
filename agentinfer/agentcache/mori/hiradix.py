@@ -745,6 +745,39 @@ class HybridTierIndex:
         self.revision += 1
         self.classify(block)
 
+    def identity_changed_batch(self, blocks):
+        slots = self.tree.slots[self.tier]
+        generations = self.generations
+        unused, ready, unindexed, watched = self.unused, self.ready, self.unindexed_hashed, self.watched
+        hot = self.tree._hot_cache[1] if not self.tier and self.tree._hot_cache is not None else ()
+        hard_hot = self.tree._hard_hot_cache[1] if not self.tier and self.tree._hard_hot_cache is not None else ()
+        rev_bumps = len(blocks)
+        ready_removed = 0
+        for block in blocks:
+            bid = block.block_id
+            assert bid not in slots
+            generations[bid] += 1
+            if bid in ready:
+                ready.remove(bid)
+                ready_removed += 1
+                rev_bumps += 1
+                if bid in hot:
+                    self.tree._hot_ready -= 1
+                if bid in hard_hot:
+                    self.tree._hard_hot_ready -= 1
+            elif bid in unused:
+                del unused[bid]
+                rev_bumps += 1
+            elif bid in unindexed:
+                del unindexed[bid]
+                rev_bumps += 1
+            elif bid in watched:
+                del watched[bid]
+                rev_bumps += 1
+        self.revision += rev_bumps
+        if ready_removed:
+            self.tree.pin_epoch += 1
+
     def prepare(self, plan):
         if (
             plan.tier != self.tier
@@ -1843,11 +1876,13 @@ class HybridRadix:
                 continue
             main_tip = self.tips.get(ref)
             if main_tip is not None:
-                slots.update(block.block_id for block in self.owned_blocks(main_tip, 0))
+                slots.update(block.block_id for block in self.unbacked_owned_blocks(main_tip))
             prompt_tip = self.prompt_tips.get(ref)
             if prompt_tip is not None and prompt_tip is not main_tip:
                 include_full = main_tip is None or prompt_tip.units > main_tip.units
-                slots.update(block.block_id for block in self.owned_blocks(prompt_tip, 0, include_full=include_full))
+                slots.update(
+                    block.block_id for block in self.unbacked_owned_blocks(prompt_tip, include_full=include_full)
+                )
         result = frozenset(slots)
         if self._hard_hot_cache is not None and self._hard_hot_cache[1] == result:
             result = self._hard_hot_cache[1]
@@ -2344,12 +2379,66 @@ class HybridRadix:
                     if cp.units > cut:
                         self._drop_checkpoint(cp, reap=False, detached=detached, trims=trims, dirty=dirty)
                 for tier in (0, 1):
+                    index = self.indexes[tier]
+                    replicas = self.replicas[tier]
+                    slots = self.slots[tier]
                     for g, live in tuple(node.present[tier].items()):
                         if g == -1:
                             continue
                         mask = live & (-1 << pos)
                         if old_cut is not None:
                             mask &= (1 << old_cut) - 1
+                        if not mask:
+                            continue
+                        if not self.mamba and (g == group or g in self.windows):
+                            arrays = self._arrays(node, g, tier)
+                            base = node.start // self.stride
+                            clear_mask = 0
+                            while mask:
+                                bit = mask & -mask
+                                mask ^= bit
+                                p = bit.bit_length() - 1
+                                downstream = node, g, p
+                                block = arrays[p - base]
+                                if (
+                                    block is not None
+                                    and downstream not in replicas
+                                    and len(slots.get(block.block_id, ())) == 1
+                                ):
+                                    arrays[p - base] = None
+                                    self._forget_binding(tier, block, downstream)
+                                    detached.add((tier, block.block_id, index.generations[block.block_id]))
+                                    clear_mask |= bit
+                                    continue
+                                for blk in tuple(self.copies(tier, downstream)):
+                                    self._unbind(tier, downstream, blk, detached, dirty)
+                            if clear_mask:
+                                present = node.present[tier]
+                                remaining = present[g] & ~clear_mask
+                                if remaining:
+                                    present[g] = remaining
+                                else:
+                                    del present[g]
+                                key = node, g
+                                ready = index.ready_masks.get(key, 0) & ~clear_mask
+                                if ready:
+                                    index.ready_masks[key] = ready
+                                else:
+                                    index.ready_masks.pop(key, None)
+                                peer = node.present[1 - tier].get(g, 0)
+                                if g == group:
+                                    if not tier:
+                                        node.full_device_mask &= ~(clear_mask >> base)
+                                    node.full_mixed_mask &= ~((clear_mask & ~peer) >> base)
+                                else:
+                                    if not tier:
+                                        node.swa_device_mask[g] = node.swa_device_mask.get(g, 0) & ~(clear_mask >> base)
+                                    node.swa_mixed_mask[g] = node.swa_mixed_mask.get(g, 0) & ~(
+                                        (clear_mask & ~peer) >> base
+                                    )
+                                dirty[tier][node] = None
+                                self._changed(tier, clear_mask.bit_count())
+                            continue
                         while mask:
                             bit = mask & -mask
                             mask ^= bit
@@ -2663,13 +2752,20 @@ class _HybridEvictionSearch:
         )
 
     def copies(self, tier, binding):
+        owner, group, pos = binding
         if tier == self.tier:
-            owner, group, pos = binding
             masks = self.masks.get(owner)
             # Batched single-copy removals are recorded in the local masks.
             if masks is not None and not (masks.get(group, 0) >> pos & 1):
                 return ()
+        elif isinstance(owner, CompressedHybridNode):
+            if not (self.remote_masks.get(owner, owner.present[tier]).get(group, 0) >> pos & 1):
+                return ()
         copies = self.tree.copies(tier, binding)
+        if not copies:
+            return ()
+        if not self.removed_copies and (tier != self.tier or not self.removed):
+            return copies
         if tier == self.tier:
             if len(copies) == 1:
                 bid = copies[0].block_id
@@ -2721,8 +2817,9 @@ class _HybridEvictionSearch:
     def _peer_pinned(self, binding) -> bool:
         return any(block.ref_cnt > 0 for block in self.copies(0, binding))
 
-    def _placement_priority(self, refs):
-        backed = all(self.copies(1 - self.tier, ref) for ref in refs)
+    def _placement_priority(self, refs, *, backed=None):
+        if backed is None:
+            backed = all(self.copies(1 - self.tier, ref) for ref in refs)
         if not any(self._binding_live(ref, *self._binding_owner(ref)) for ref in refs):
             return 1, int(backed == self.tier), backed
         if self.tier == 0:
@@ -3174,7 +3271,9 @@ class _HybridEvictionSearch:
         replicas = self.tree.replicas[tier]
         bands = self.tree.bands
         backed_swa = {}
+        swa_unbacked = {}
         cp_best = {}
+        slots = self.tree.slots[tier]
         best = None
         for binding in self.trailing(edge):
             owner, group, pos = binding
@@ -3203,7 +3302,9 @@ class _HybridEvictionSearch:
                         if best is None or row[0] < best[0]:
                             best = row
                 else:
-                    priority, dead_sub, _ = self._placement_priority(refs)
+                    priority, dead_sub, _ = self._placement_priority(
+                        refs, backed=bool(backed) if len(refs) == 1 else None
+                    )
                     if (
                         isinstance(owner, HybridCheckpoint)
                         and not owner.storing
@@ -3214,9 +3315,22 @@ class _HybridEvictionSearch:
                         prev = cp_best.get(ck)
                         if prev is None or block.block_id < prev[0].block_id:
                             cp_best[ck] = (block, dead_sub)
+                    elif (
+                        not isinstance(owner, HybridCheckpoint)
+                        and (band := bands.get(group)) is not None
+                        and len(refs) == 1
+                        and len(slots[block.block_id]) == 1
+                        and binding not in replicas
+                    ):
+                        sk = (band, priority, dead_sub)
+                        prev = swa_unbacked.get(sk)
+                        if prev is None or block.block_id < prev[0].block_id:
+                            swa_unbacked[sk] = (block, dead_sub)
                     else:
                         self._unranked[priority].setdefault(edge, []).append((block, dead_sub))
         for (_, priority, _), (block, dead_sub) in cp_best.items():
+            self._unranked[priority].setdefault(edge, []).append((block, dead_sub))
+        for (_, priority, _), (block, dead_sub) in swa_unbacked.items():
             self._unranked[priority].setdefault(edge, []).append((block, dead_sub))
         for _, block, binding in backed_swa.values():
             row = self._rank_backed(block, binding)
@@ -3919,6 +4033,255 @@ class _HybridEvictionSearch:
         if not local:
             self._shrink_frontier(edge, entered)
 
+    def _batch_unbacked_live_tail(
+        self,
+        edge,
+        group,
+        hi,
+        key,
+        price,
+        count,
+        max_price,
+        local,
+        remote,
+        full,
+        swa,
+        entered,
+        *,
+        multi_pop: bool = False,
+    ):
+        tree, tier = self.tree, self.tier
+        stride = tree.stride
+        depth = (hi + 1) * stride
+        base = edge.start // stride
+        full_group = tree.full_group
+        ready, slots, replicas = self.index.ready, tree.slots[tier], tree.replicas[tier]
+        ready_masks = self.index.ready_masks
+        protected, removed, blocked, quote_only = self.protected, self.removed, self._blocked_blocks, self.quote_only
+        selected, spent = self.selected_count, self.price
+        taken_masks: dict[int, int] = {}
+        other = self._peek_frontier()
+
+        for node, mask in full.items():
+            self.full_holes[node] = self.full_holes.get(node, 0) | mask
+        for (node, g), mask in swa.items():
+            self.swa_holes[(node, g)] = self.swa_holes.get((node, g), 0) | mask
+        for tip in edge.owners:
+            self._tip_intact.pop(tip, None)
+
+        if multi_pop:
+            step_a_complete = selected < count
+        else:
+            zero_key = (4, 0, 0.0, key[3], -depth)
+            if other is not None and zero_key > other[:5]:
+                return
+            bid_limit = other[5] if other is not None and zero_key == other[:5] else None
+
+            # Step A: sweep remaining 0.0-price siblings + full_group at pos = hi.
+            step_a = []
+            hi_idx = hi - base
+            for g, mask in local.items():
+                if g == -1 or not ((mask >> hi) & 1):
+                    continue
+                if ((remote.get(g, 0) >> hi) & 1) or not ((ready_masks.get((edge, g), 0) >> hi) & 1):
+                    step_a = None
+                    break
+                block = tree._arrays(edge, g, tier)[hi_idx]
+                if block is None or len(slots[block.block_id]) != 1 or (replicas and (edge, g, hi) in replicas):
+                    step_a = None
+                    break
+                row = self.rank(block, 4)
+                if row is None or row[0][:4] != (4, 0, 0.0, key[3]) or row[0][4] != -depth or row[1] != 0.0:
+                    step_a = None
+                    break
+                step_a.append((block.block_id, g))
+
+            step_a_complete = False
+            if step_a:
+                step_a.sort()
+                split_at = len(step_a)
+                for idx, (bid, g) in enumerate(step_a):
+                    if g == full_group:
+                        split_at = idx
+                        break
+                    if (
+                        (bid_limit is not None and bid >= bid_limit)
+                        or bid not in ready
+                        or bid in protected
+                        or bid in removed
+                        or bid in blocked
+                    ):
+                        split_at = -1
+                        break
+                    if not quote_only:
+                        self._record_batch_slot(selected, bid)
+                    removed.add(bid)
+                    selected += 1
+                    taken_masks[g] = taken_masks.get(g, 0) | (1 << hi)
+                    if selected == count:
+                        break
+                if split_at != -1 and selected < count and split_at < len(step_a):
+                    rem = step_a[split_at:]
+                    if not any(
+                        (bid_limit is not None and bid >= bid_limit)
+                        or bid not in ready
+                        or bid in protected
+                        or bid in removed
+                        or bid in blocked
+                        for bid, _ in rem
+                    ):
+                        bundle_ids = tuple(bid for bid, _ in rem)
+                        if not quote_only:
+                            self.bundles.append(_HybridEvictionBundle(selected, bundle_ids, frozenset(bundle_ids), ()))
+                            self.selected.extend(bundle_ids[: count - selected])
+                        removed.update(bundle_ids)
+                        selected += min(len(bundle_ids), count - selected)
+                        for _, g in rem:
+                            taken_masks[g] = taken_masks.get(g, 0) | (1 << hi)
+                        step_a_complete = selected < count and bid_limit is None
+                elif split_at == len(step_a) and selected < count and bid_limit is None:
+                    step_a_complete = True
+            elif step_a is not None and bid_limit is None:
+                step_a_complete = True
+
+        # Step B: peel lower unbacked live positions pos = hi - 1 .. lo as full_group closure bundles.
+        live_tips = []
+        expected_groups = (*tree.windows, full_group)
+        if (
+            step_a_complete
+            and selected < count
+            and self.policy is not None
+            and len(expected_groups) > 1
+            and set(local) == set(expected_groups)
+            and all(not (((local[g] & ~taken_masks.get(g, 0)) >> hi) & 1) for g in local)
+        ):
+            lo = max(base + 1, cdiv(edge.start + edge.checkpoint_mask.bit_length(), stride))
+            lo = max(lo, max((mask.bit_length() for g, mask in remote.items() if g != -1), default=0))
+            below_hi = (1 << hi) - 1
+            lo = max(lo, (self.full_holes.get(edge, 0) & below_hi).bit_length())
+            for g in expected_groups:
+                mask = local[g]
+                rmask = remote.get(g, 0)
+                rmask_ready = ready_masks.get((edge, g), 0)
+                lo = max(
+                    lo,
+                    (below_hi & ~mask).bit_length(),
+                    (below_hi & rmask).bit_length(),
+                    (below_hi & ~rmask_ready).bit_length(),
+                    (self.swa_holes.get((edge, g), 0) & below_hi).bit_length(),
+                )
+            bands = {tree.bands[g] for g in tree.windows}
+            for tip in edge.owners:
+                if tip.units > depth:
+                    lo = hi
+                    break
+                if tip.units < depth:
+                    lo = max(lo, tip.units // stride)
+                for band in bands:
+                    if tip.units // stride - band <= hi:
+                        lo = max(lo, tip.units // stride - band)
+            horizon = self.policy.h_as
+            prefill = self.policy.physical.prefill
+            page_size = tree.tree.page_size
+            max_hit = 0.0
+            if lo < hi:
+                for tip in edge.owners:
+                    if tip.units == depth and tip not in self._dead_tips:
+                        hit = self._hit_prob(tip, horizon)
+                        if hit > 0:
+                            intact = self._tip_intact.get(tip)
+                            if intact is None or tip in self._tip_recheck:
+                                self._tip_recheck.discard(tip)
+                                intact = self._tip_intact[tip] = tree._swa_executable(
+                                    tip.edge, tip.units, self.full_holes, self.swa_holes
+                                )
+                            first = tree._swa_price_floor(tip.units)
+                            if not (intact >> first):
+                                self._dead_tips.add(tip)
+                                continue
+                            lo = max(lo, first, ((~intact) & below_hi).bit_length() + 1)
+                            live_tips.append(tip)
+                            if hit > max_hit:
+                                max_hit = hit
+            if lo < hi and live_tips and max_hit > 0.0:
+                full_blocks = tree._arrays(edge, full_group, tier)
+                swa_groups = tuple((g, tree._arrays(edge, g, tier)) for g in tree.windows)
+                n_groups = len(expected_groups)
+                for pos in range(hi - 1, lo - 1, -1):
+                    p_pos = max_hit * (prefill((pos + 1) * page_size) - prefill(pos * page_size))
+                    if p_pos <= 0.0:
+                        break
+                    pos_key = (4, 0, p_pos / n_groups, key[3], -(pos + 1) * stride)
+                    if other is not None and pos_key >= other[:5]:
+                        break
+                    if max_price is not None and spent + p_pos >= max_price:
+                        break
+                    idx = pos - base
+                    fblk = full_blocks[idx]
+                    if (
+                        fblk is None
+                        or (full_bid := fblk.block_id) not in ready
+                        or len(slots[full_bid]) != 1
+                        or (replicas and (edge, full_group, pos) in replicas)
+                        or full_bid in protected
+                        or full_bid in removed
+                        or full_bid in blocked
+                    ):
+                        break
+                    swa_bids = []
+                    for g, sblocks in swa_groups:
+                        sblk = sblocks[idx]
+                        if (
+                            sblk is None
+                            or (bid := sblk.block_id) not in ready
+                            or len(slots[bid]) != 1
+                            or (replicas and (edge, g, pos) in replicas)
+                            or bid in protected
+                            or bid in removed
+                            or bid in blocked
+                        ):
+                            break
+                        swa_bids.append(bid)
+                    else:
+                        swa_bids.sort()
+                        bundle_ids = (full_bid, *swa_bids)
+                        if not quote_only:
+                            self.bundles.append(_HybridEvictionBundle(selected, bundle_ids, frozenset(bundle_ids), ()))
+                            self.selected.extend(bundle_ids[: count - selected])
+                        removed.update(bundle_ids)
+                        selected += min(len(bundle_ids), count - selected)
+                        spent += p_pos
+                        bit = 1 << pos
+                        for g in expected_groups:
+                            taken_masks[g] = taken_masks.get(g, 0) | bit
+                        if selected == count:
+                            break
+                        continue
+                    break
+
+        if not taken_masks:
+            return
+        self.selected_count, self.price = selected, spent
+        for g, tmask in taken_masks.items():
+            mask = local[g] & ~tmask
+            if mask:
+                local[g] = mask
+            else:
+                del local[g]
+            holes = (tmask & ~remote.get(g, 0)) >> base
+            if holes:
+                if g == full_group:
+                    full[edge] = full.get(edge, 0) | holes
+                    self.full_holes[edge] = self.full_holes.get(edge, 0) | holes
+                else:
+                    ek = (edge, g)
+                    swa[ek] = swa.get(ek, 0) | holes
+                    self.swa_holes[ek] = self.swa_holes.get(ek, 0) | holes
+        for tip in live_tips:
+            self._tip_intact.pop(tip, None)
+        if not local:
+            self._shrink_frontier(edge, entered)
+
     def _batch_run(self, key, price, lost, count, max_price, full, swa, entered):
         tree, tier = self.tree, self.tier
         ((_, binding, bid),) = lost
@@ -3954,6 +4317,19 @@ class _HybridEvictionSearch:
             ):
                 self._batch_unbacked_zero_tail(
                     edge, group, hi, key, count, max_price, local, remote, full, swa, entered
+                )
+                return
+            if (
+                not backed
+                and price > 0
+                and priority == 4
+                and not tree.mamba
+                and not edge.tier_children[tier]
+                and not tree._pending_edges.get(edge)
+                and (len(local) > 1 or group not in local)
+            ):
+                self._batch_unbacked_live_tail(
+                    edge, group, hi, key, price, count, max_price, local, remote, full, swa, entered
                 )
                 return
             lo = self._frontier_run_floor(edge, group, hi, key, price, backed)
@@ -4125,6 +4501,46 @@ class _HybridEvictionSearch:
                             ref_group,
                             ref_hi,
                             key,
+                            count,
+                            max_price,
+                            ref_local,
+                            ref_remote,
+                            full,
+                            swa,
+                            entered,
+                            multi_pop=True,
+                        )
+                elif (
+                    price > 0
+                    and not tree.mamba
+                    and key[0] == 4
+                    and len(lost) > 1
+                    and all(
+                        side == tier
+                        and isinstance(b[0], CompressedHybridNode)
+                        and b[0] is lost_edge
+                        and b[2] == lost_hi
+                        and len(tree.slots[tier][sbid]) == 1
+                        and b not in tree.replicas[tier]
+                        for side, b, sbid in lost
+                        for lost_edge, _, lost_hi in (next(iter(lost))[1],)
+                    )
+                ):
+                    ref_edge, ref_group, ref_hi = next(iter(lost))[1]
+                    ref_local = self.masks.get(ref_edge)
+                    ref_remote = self.remote_masks.get(ref_edge, ref_edge.present[1 - tier])
+                    if (
+                        ref_local
+                        and not ref_edge.tier_children[tier]
+                        and not tree._pending_edges.get(ref_edge)
+                        and all(not ((ref_remote.get(b[1], 0) >> ref_hi) & 1) for _, b, _ in lost)
+                    ):
+                        self._batch_unbacked_live_tail(
+                            ref_edge,
+                            ref_group,
+                            ref_hi,
+                            key,
+                            price,
                             count,
                             max_price,
                             ref_local,

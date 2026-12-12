@@ -1661,10 +1661,6 @@ class MoriScheduler(Scheduler):
                 non_slack_block = False
                 host_blocked = False
                 running_n = max(1, len(self.running))
-                live_progs = {ref for r in chain(self.running, remaining) if (ref := request_program(r)) is not None}
-                if index is not None and index.scale:
-                    live_progs.update(index.hot[index.scale - 1])
-                n_prog = max(running_n, len(live_progs))
                 for request in sorted(keys, key=keys.__getitem__):
                     # Reaching this candidate means the previous one was skipped.
                     if not fallback and skipped_hot and skipped_is_hbm and skipped_hbm < 2:
@@ -1755,8 +1751,7 @@ class MoriScheduler(Scheduler):
                             gain = policy.physical.admission_gain(policy.remaining(request), first, width)
                             host_free = tree.host.pool.get_num_free_blocks()
                             dma = sum(policy.physical.transfer(needed, tree.page_size, d) for d in ("h2d", "d2h"))
-                            backed_credit = min(dma, age / running_n) if host_free >= needed else 0.0
-                            wait_credit = max(backed_credit, age / n_prog) if slack >= 0 else 0.0
+                            wait_credit = min(dma, age / running_n) if (slack >= 0 and host_free >= needed) else 0.0
                             credit = gain + wait_credit
                             if not fallback and not synced_waiting:
                                 hybrid.sync_waiting_tips((r, *match) for r, match in prefixes.items())
@@ -1787,13 +1782,15 @@ class MoriScheduler(Scheduler):
                                 min_quote_gap = gap_b if min_quote_gap is None else min(min_quote_gap, gap_b)
                                 if queued is not None and pre_plan is not None and slack >= 0:
                                     gap = max(0.0, pre_plan.price - gain)
-                                    if host_free >= needed and gap <= dma:
-                                        needed_age = gap * running_n
-                                    else:
-                                        if host_free < needed and gap <= dma:
+                                    if gap <= dma:
+                                        if host_free >= needed:
+                                            needed_age = gap * running_n
+                                            wake_at = min(wake_at, max(now + 1.0, queued.queued_since + needed_age))
+                                        else:
                                             host_blocked = True
-                                        needed_age = gap * n_prog
-                                    wake_at = min(wake_at, max(now + 2.0, queued.queued_since + needed_age))
+                                            wake_at = min(wake_at, now + 2.0)
+                                    else:
+                                        wake_at = min(wake_at, now + 4.0)
                                 else:
                                     wake_at = min(wake_at, now + 4.0)
                                 break
@@ -1865,7 +1862,7 @@ class MoriScheduler(Scheduler):
         if not admitted and (selected.tokens or self.running):
             hybrid.set_admission_watch(watched_hot, watches_host)
             if has_acting_hot and policy is not None:
-                wake_at = min(wake_at, now + max(2.0, min(4.0, policy.h_hbm / 2)))
+                wake_at = min(wake_at, now + max(1.0, min(4.0, policy.h_hbm / 2)))
             expiry = index.next_heat_expiry() if index is not None else float("inf")
             # The transient quote owners bump valuation when added and removed.
             revision = (revision[0], revision[1], hybrid.valuation_revision, *revision[3:])
@@ -1900,11 +1897,6 @@ class MoriScheduler(Scheduler):
         if use_mixed:
             rem = max(0, request.num_prompt_tokens - prefix.T)
             return (not drain_head, 2, 1, -turns, rem, -(prefix.T // page_size), request.arrival_time)
-        pol = policy if policy is not None else (index.v9 if index is not None else None)
-        if index is not None and pol is not None and (queued := pol.state.queued.get(request.request_id)) is not None:
-            cold_wait_s = min(index.config.swap_wait_s, 0.25 * pol.h_as)
-            if (index.now - queued.queued_since) >= cold_wait_s:
-                return (not drain_head, 2, 0, request.arrival_time, -turns, 0, request.arrival_time)
         return (not drain_head, 3, 1, -turns, request.num_prompt_tokens, 0, request.arrival_time)
 
     def _schedule_batch(self, chunked, decode, waiting, holding, throttle_prefills):

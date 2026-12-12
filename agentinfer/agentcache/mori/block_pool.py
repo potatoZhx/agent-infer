@@ -232,9 +232,9 @@ class MoriBlockPool(BlockPool):
                 if block.block_hash is not None or block.block_id in index.invalid:
                     self._discard_detached_hash(index, block)
                 block.ref_cnt = 1
-                index.identity_changed(block)
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
+            index.identity_changed_batch(blocks)
             index.allocation_finished()
             return blocks
         if num_blocks > self.get_num_free_blocks():

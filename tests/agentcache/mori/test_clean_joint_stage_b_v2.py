@@ -874,12 +874,13 @@ def seed_qwen_waiters(owner, count, *, prefix_pages=2):
     return waiters
 
 
-def seed_qwen_acting(owner, pages):
+def seed_qwen_acting(owner, pages, *, backed=True):
     manager, tree = owner.kv_cache_manager, owner.tree_cache
     source = hybrid_request("acting-source", pages * 784 + 1, output=1)
     ref = bind_program(tree, source, "acting")
     finish_checkpoint(manager, source)
-    drain_writes(tree.cache_controller)
+    if backed:
+        drain_writes(tree.cache_controller)
     source.status = RequestStatus.FINISHED_STOPPED
     manager.free(source)
     tree.v8.changed(ref, SimpleNamespace(acting_since=monotonic(), native_acting=True, hold_s=10.0, turns_observed=2))
@@ -888,13 +889,13 @@ def seed_qwen_acting(owner, pages):
 
 @pytest.mark.parametrize("chunked", [False, True])
 def test_hybrid_resident_retries_without_acting_heat(monkeypatch, chunked):
-    manager, connector = hybrid_engine("qwen", capacity=28)
+    manager, connector = hybrid_engine("qwen", capacity=28, host_pages=0)
     owner = configure_owner(manager, connector, budget=784)
     runner = hybrid_request("resident", 1570 if chunked else 784, offset=3000, output=2)
     start_hybrid_resident(owner, runner, 784)
     if not chunked:
         runner.append_output_token_ids([1])
-    hot = seed_qwen_acting(owner, 11)
+    hot = seed_qwen_acting(owner, 11, backed=False)
     hybrid = owner.tree_cache.hybrid
     manager.block_pool.get_new_blocks(hybrid.free_uncached(0))
     assert hybrid.free_uncached(0) == 0
@@ -2905,6 +2906,12 @@ class BruteHybridEvictionSearch(_HybridEvictionSearch):
     def _batch_run(self, *args):
         pass
 
+    def _batch_unbacked_zero_tail(self, *args, **kwargs):
+        pass
+
+    def _batch_unbacked_live_tail(self, *args, **kwargs):
+        pass
+
     def _expired_victim(self, *, live):
         tree, tier = self.tree, self.tier
         ready_masks = sorted(
@@ -4473,15 +4480,15 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     index.changed(ref_u, prog_u)
 
     assert b_gpu | u_gpu == hybrid.acting_hot_slots(index)
-    assert b_gpu | u_gpu == hybrid.hard_acting_hot_slots(index, policy)
+    assert u_gpu == hybrid.hard_acting_hot_slots(index, policy)
     prog_b.acting_since = now - 0.6
     index.changed(ref_b, prog_b)
-    assert b_gpu | u_gpu == hybrid.hard_acting_hot_slots(index, policy)
+    assert u_gpu == hybrid.hard_acting_hot_slots(index, policy)
     prog_b.acting_since = now - 20.0
     index.changed(ref_b, prog_b)
     assert b_gpu | u_gpu == hybrid.acting_hot_slots(index)
     hard_aged = hybrid.hard_acting_hot_slots(index, policy)
-    assert u_gpu <= hard_aged and b_gpu.isdisjoint(hard_aged)
+    assert hard_aged == u_gpu and b_gpu.isdisjoint(hard_aged)
     prog_u.acting_since = now - 20.0
     index.changed(ref_u, prog_u)
     assert hybrid.hard_acting_hot_slots(index, policy) == frozenset()
@@ -4556,7 +4563,9 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     w_aged = hybrid_request("w-aged", 784 * 60 + 1, offset=5000, output=1)
     enqueue_hybrid_waiter(owner3b, w_aged)
     pol3b.state.enqueue(w_aged.request_id, now3b - 60.0, None)
-    # Moderately waited request with slack >= 0 still cannot smash fresh P4 Mamba under 2-regime wait_credit.
+    # Strict dma-capped wait_credit stops aged saturated-GPU waiters from smashing live P4 Mamba even outside burst.
+    live_prog3b.acting_since = now3b - 2.0
+    tree3b.v8.changed(live_ref3b, live_prog3b)
     w_aged_quote = hybrid_request("w-aged-quote", 784 * 12 + 1, offset=5500, output=1)
     enqueue_hybrid_waiter(owner3b, w_aged_quote)
     pol3b.state.enqueue(w_aged_quote.request_id, now3b - 1.0, None)
@@ -4564,16 +4573,16 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     assert w_aged.request_id not in scheduled3b and w_aged_quote.request_id not in scheduled3b
     if hy3b.admission_miss is not None:
         assert hy3b.admission_miss[2] >= now3b + 1.0 - 0.1
-    # Once live-p4 ages far past burst and waiter ages longer, n_prog wait_credit clears stale P4 instead of deadlocking.
-    live_prog3b.acting_since = now3b - 300.0
-    tree3b.v8.changed(live_ref3b, live_prog3b)
+    # Once live-p4 finishes (P1 unowned), dma-capped wait_credit clears it cleanly.
+    tree3b.placement._classes.pop(live_ref3b, None)
+    hy3b.forget_program(live_ref3b)
     pol3b.state.enqueue(w_aged_quote.request_id, now3b - 120.0, None)
     pol3b.state.revision += 1
     pol3b.invalidate_prices()
     hy3b.admission_miss = None
     assert w_aged_quote.request_id in owner3b.schedule().num_scheduled_tokens
 
-    # 4. Scale-aware _hybrid_waiting_key: HBM-hit > Host-warm > cold; aged cold >= min(swap_wait_s, 0.25*h_as) promotes.
+    # 4. Strict _hybrid_waiting_key cache ordering: holds_kv > HBM-hit > Host-warm > Cold (no cold jump).
     tree3.v8.now = monotonic()
     k_warm = owner3._hybrid_waiting_key(
         hybrid_request("w", 256, offset=8000), HybridPrefix(0, 128, 0), tree3.v8, use_mixed=True
@@ -4584,12 +4593,8 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     k_cold_long = owner3._hybrid_waiting_key(
         hybrid_request("c2", 256, offset=8200), HybridPrefix(0, 0, 0), tree3.v8, use_mixed=False
     )
-    cold_thresh = min(tree3.v8.config.swap_wait_s, 0.25 * pol3.h_as)
-    k_cold_below = hybrid_request("c3-below", 512, offset=8240)
-    pol3.state.enqueue(k_cold_below.request_id, tree3.v8.now - max(0.0, cold_thresh - 1.0), None)
-    k_cold_below_key = owner3._hybrid_waiting_key(k_cold_below, HybridPrefix(0, 0, 0), tree3.v8, use_mixed=False)
     k_cold_aged = hybrid_request("c3-aged", 512, offset=8250)
-    pol3.state.enqueue(k_cold_aged.request_id, tree3.v8.now - cold_thresh - 1.0, None)
+    pol3.state.enqueue(k_cold_aged.request_id, tree3.v8.now - 120.0, None)
     k_cold_aged_key = owner3._hybrid_waiting_key(k_cold_aged, HybridPrefix(0, 0, 0), tree3.v8, use_mixed=False)
     k_hbm_short = owner3._hybrid_waiting_key(
         hybrid_request("h1", 128, offset=8300), HybridPrefix(64, 64, 64), tree3.v8, use_mixed=False
@@ -4597,7 +4602,7 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     k_hbm_long = owner3._hybrid_waiting_key(
         hybrid_request("h2", 256, offset=8400), HybridPrefix(64, 64, 64), tree3.v8, use_mixed=False
     )
-    assert k_hbm_short < k_hbm_long < k_cold_aged_key < k_warm < k_cold_short < k_cold_long < k_cold_below_key
+    assert k_hbm_short < k_hbm_long < k_warm < k_cold_short < k_cold_long < k_cold_aged_key
 
     # 5. Causal Q90 output reserve drops below static 4096 while policy=None matches prefill_output_reserve.
     long_req = hybrid_request("out", 64, offset=9000, output=4096)
@@ -4967,3 +4972,76 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     # Freeing enough uncached blocks to satisfy w14-a wakes up admission_miss and admits w14-a.
     m14.block_pool.free_blocks(held14[5 : 5 + 32])
     assert w14_a.request_id in o14.schedule().num_scheduled_tokens
+
+    # 11. v2.8 checks: _host_p3_fail_state retained_free soundness + Gemma live-tail multi_pop Brute parity.
+    m15, c15 = hybrid_engine("qwen", capacity=160, host_pages=40)
+    o15 = configure_owner(m15, c15)
+    hy15, ctrl15 = o15.tree_cache.hybrid, c15.scheduler_manager
+    # Pin 28 Host P4 blocks (un-evictable at max_priority=3): 25 Full + 3 SWA from a live Host-only program.
+    h15_p4 = hybrid_request("h15-p4", 784 * 25 + 1, offset=100)
+    ref15_p4 = bind_program(o15.tree_cache, h15_p4, "h15-p4-prog")
+    gate_6_seed(hy15, h15_p4, 1, [(0, pos) for pos in range(25)] + [(g, 24) for g in hy15.sparse_groups], checkpoint=25)
+    hy15.claim(ref15_p4, hy15.insert(h15_p4.block_hashes, 25)[-1], 25 * hy15.stride)
+    # Seed 4 unowned P1 Host blocks from holder15 (40 - 28 = 12 Host blocks left).
+    h15_p1 = hybrid_request("h15-p1", 784 * 1 + 1, offset=1000)
+    gate_6_seed(hy15, h15_p1, 1, [(0, 0)] + [(g, 0) for g in hy15.sparse_groups], checkpoint=1)
+    # Seed 6 of r15-a's Full blocks on Host (retained_free=6 P1 blocks), leaving 2 unused Host blocks (unused+P1 = 8).
+    r15_a = hybrid_request("r15-a", 784 * 12 + 1, offset=2000)
+    finish_checkpoint(m15, r15_a)
+    cp15_a = hy15.probe(r15_a.block_hashes, 784 * 12).mixed
+    tabs15_a = tuple(m15.get_blocks(r15_a.request_id).blocks[g][:12] for g in range(len(hy15.managers)))
+    gate_6_seed(hy15, r15_a, 1, [(0, pos) for pos in range(6)], checkpoint=None)
+    with monkeypatch.context() as patch_setup15:
+        patch_setup15.setattr(ctrl15, "queue_hybrid_checkpoint", lambda *args, **kwargs: False)
+        r15_b = hybrid_request("r15-b", 784 * 6 + 1, offset=5000)
+        finish_checkpoint(m15, r15_b)
+        r15_c = hybrid_request("r15-c", 784 * 12 + 1, offset=7000)
+        finish_checkpoint(m15, r15_c)
+    cp15_b = hy15.probe(r15_b.block_hashes, 784 * 6).mixed
+    tabs15_b = tuple(m15.get_blocks(r15_b.request_id).blocks[g][:6] for g in range(len(hy15.managers)))
+    cp15_c = hy15.probe(r15_c.block_hashes, 784 * 12).mixed
+    tabs15_c = tuple(m15.get_blocks(r15_c.request_id).blocks[g][:12] for g in range(len(hy15.managers)))
+    hy15.indexes[1].pool.get_new_blocks(len(hy15.indexes[1].unused))
+    ctrl15._host_p3_fail_state = None
+    # A needs source=9 while pinning retained_free=6 -> only 4 P1 blocks remain -> fails, storing bound=15.
+    assert not ctrl15.queue_hybrid_checkpoint(r15_a, cp15_a, tabs15_a)
+    assert ctrl15._host_p3_fail_state is not None and ctrl15._host_p3_fail_state[4] == 15
+    # B has retained_free=0 and source=9 (== source_A < 15): all 10 P1 blocks are free -> must NOT be suppressed.
+    # C has source=15 (>= bound=15): must be skipped without calling plan_eviction.
+    c_calls = []
+    orig_plan15 = hy15.plan_eviction
+
+    def spy_plan15(*args, **kwargs):
+        c_calls.append(args[1])
+        return orig_plan15(*args, **kwargs)
+
+    with monkeypatch.context() as patch15:
+        patch15.setattr(hy15, "plan_eviction", spy_plan15)
+        assert not ctrl15.queue_hybrid_checkpoint(r15_c, cp15_c, tabs15_c)
+        assert not c_calls
+        assert ctrl15.queue_hybrid_checkpoint(r15_b, cp15_b, tabs15_b)
+        assert c_calls == [9]
+
+    mg16, cg16 = hybrid_engine("gemma", capacity=8000, host_pages=200)
+    og16 = configure_owner(mg16, cg16)
+    hyg16, polg16 = og16.tree_cache.hybrid, og16.tree_cache.v8.v9
+    polg16.physical.page_bytes = cg16.slot_bytes
+    for i in range(6):
+        rg16 = hybrid_request(f"gm16-{i}", 16 * 120 + 1, offset=100 + i * 5000)
+        gate_6_seed(hyg16, rg16, 0, swa_band_entries(hyg16, 120))
+        hyg16.claim(
+            bind_program(og16.tree_cache, rg16, f"gm16-p-{i}"),
+            hyg16.insert(rg16.block_hashes, 120)[-1],
+            120 * hyg16.stride,
+        )
+    opt16 = hyg16.plan_eviction(0, 1200, policy=polg16)
+    brute16 = BruteHybridEvictionSearch(hyg16, 0, frozenset(), frozenset(), polg16)
+    assert brute16.run(1200) and opt16 is not None
+    assert (list(opt16.allocation), list(opt16.bundles), opt16.price) == (
+        brute16.selected,
+        brute16.bundles,
+        brute16.price,
+    )
+    hyg16.prepare(opt16)
+    blks16 = mg16.block_pool.get_new_blocks(1200)
+    assert len({b.block_id for b in blks16}) == 1200

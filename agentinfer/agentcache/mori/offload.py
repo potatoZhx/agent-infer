@@ -242,6 +242,8 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         if self.slot_bytes > self.writeback_bytes:
             return False
         p3_state = (hybrid.revision, hybrid.valuation_revision, pool.get_num_free_blocks(), pool.hybrid_protected)
+        retained_free = sum(block.ref_cnt == 0 for block in retained)
+        bound = len(source) + retained_free
         if (
             self._host_p3_fail_state is not None
             and self._host_p3_fail_state[:4] == p3_state
@@ -258,9 +260,9 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
             plan = hybrid.plan_eviction(1, len(source), protected=pool.hybrid_protected, max_priority=3)
             if plan is None:
                 if self._host_p3_fail_state is None or self._host_p3_fail_state[:4] != p3_state:
-                    self._host_p3_fail_state = (*p3_state, len(source))
+                    self._host_p3_fail_state = (*p3_state, bound)
                 else:
-                    self._host_p3_fail_state = (*p3_state, min(len(source), self._host_p3_fail_state[4]))
+                    self._host_p3_fail_state = (*p3_state, min(bound, self._host_p3_fail_state[4]))
                 return False
             self._host_p3_fail_state = None
             self._host_wb_fail_state = None
