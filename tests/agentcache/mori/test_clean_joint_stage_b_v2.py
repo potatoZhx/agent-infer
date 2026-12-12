@@ -2270,7 +2270,7 @@ def test_astra_gate_2_shadow_fork_quote_and_stale_plan(monkeypatch, tier):
     assert {policy.h_hbm, policy.h_as} <= set(horizons)
     primary_ids = tuple(primary[0, pos].block_id for pos in (6, 5, 4, 3))
     branch_ids = tuple(branch[0, pos].block_id for pos in (6, 5, 4))
-    assert plan.allocation == ((*branch_ids, *primary_ids[:2]) if tier else (*primary_ids, branch_ids[0]))
+    assert plan.allocation == (*primary_ids, branch_ids[0])
     assert hybrid.eviction_quote(5, frozenset(), policy, tier=tier) == plan.price > 0
 
     hybrid.prepare(plan)
@@ -2290,7 +2290,7 @@ def test_astra_gate_2_shadow_fork_quote_and_stale_plan(monkeypatch, tier):
     assert all(block.block_hash is None for block in actual)
     assert all(primary[0, pos].block_id in hybrid.slots[tier] for pos in range(3))
     if tier:
-        assert plan.allocation == (*branch_ids, branch[0, 3].block_id, primary_ids[0])
+        assert plan.allocation == (*primary_ids, branch_ids[0])
     else:
         assert all(branch[0, pos].block_id in hybrid.slots[tier] for pos in (3, 4, 5))
     implicit = hybrid.plan_eviction(tier, 1, policy=policy)
@@ -2854,10 +2854,52 @@ class BruteHybridEvictionSearch(_HybridEvictionSearch):
             for binding in refs
             for tip in self._binding_tips(binding, *self._binding_owner(binding))
         )
-        primary = backed if self.tier == 0 else not backed
         if not live:
-            return 1, 0 if primary else 1, backed
-        return 3 if primary else 4, 0, backed
+            return 1, int(not backed), backed
+        if not backed:
+            return 4, 0, False
+        pinned = self.tier == 1 and all(any(block.ref_cnt for block in self.copies(0, ref)) for ref in refs)
+        return 3, int(self.tier == 1 and not pinned), True
+
+    def rank(self, block, priority=None, dead_sub=0, *, cliff_cache=None):
+        tier = self.tier
+        bid = block.block_id
+        refs = self._bindings(bid)
+        if priority is None:
+            priority, dead_sub, _ = self._placement_priority(refs)
+        result = self.closure(block)
+        if result is None:
+            return None
+        lost, dropped = result
+        collateral = {
+            other
+            for side, _, other in lost
+            if side == tier
+            and other != bid
+            and other in self.index.ready
+            and all((tier, ref, other) in lost for ref in self._bindings(other))
+        }
+        ids = (bid, *sorted(collateral))
+        changes = self.changes(lost)
+        price = self.price_change(changes) if priority >= 3 else 0.0
+        host_backed = tier == 1 and priority == 3
+        access, depth = min(
+            (
+                (-edge.accessed if host_backed else edge.accessed, -depth)
+                for edge, depth in map(self._binding_owner, refs)
+            ),
+            default=(self.tree.root.accessed, 0),
+        )
+        if host_backed:
+            sub, price_key = dead_sub, -price / len(ids) if dead_sub else 0.0
+        else:
+            sub, price_key = dead_sub if priority == 1 else 0, price / len(ids)
+        return (priority, sub, price_key, access, depth, bid), price, ids, lost, dropped, changes
+
+    def _rank_backed(self, block, binding):
+        priority, sub, backed = self._placement_priority((binding,))
+        assert backed
+        return self.rank(block, priority, sub)
 
     def _batch_run(self, *args):
         pass
@@ -2896,20 +2938,27 @@ class BruteHybridEvictionSearch(_HybridEvictionSearch):
                 return row
         if (row := self._expired_victim(live=False)) is not None:
             return row
+        if self.max_priority is not None and self.max_priority < 1:
+            return None
         rows = [
             row
             for edge in self.frontier
             for binding in self.trailing(edge)
             for block in self.copies(tier, binding)
-            if self.available(block) and (row := self.rank(block)) is not None
+            if self.available(block)
+            and (row := self.rank(block)) is not None
+            and (self.max_priority is None or row[0][0] <= self.max_priority)
         ]
         best = min(rows, key=lambda row: row[0], default=None)
         if best is not None and best[0][0] == 1:
             return best
-        if (row := self._expired_victim(live=True)) is not None:
-            return row
+        if self.max_priority is None or self.max_priority >= 2:
+            if (row := self._expired_victim(live=True)) is not None:
+                return row
         if best is not None:
             return best
+        if self.max_priority is not None and self.max_priority < 5:
+            return None
         if not self.protected:
             rows = []
             for bid in sorted(self.index.ready):
@@ -3577,22 +3626,35 @@ def test_clean_joint_stage_b_gate_9b_host_anti_inversion_and_swa_retained(monkey
     manager, connector = hybrid_engine("gemma", capacity=32, host_pages=32, window=2)
     hybrid = configure_owner(manager, connector).tree_cache.hybrid
     host = hybrid.indexes[1]
-    paths = [hybrid_request(f"host-{i}", 4 * 16 + 1, offset=1 + i * 100) for i in range(5)]
+    paths = [hybrid_request(f"host-{i}", 4 * 16 + 1, offset=1 + i * 100) for i in range(6)]
     slots = []
     for i, request in enumerate(paths):
-        tail = 3 if i in (2, 4) else 0
+        tail = 3 if i in (2, 4, 5) else 0
         entries = [(0, tail)]
         if i == 2:
             entries.append((1, 0))
         slots.append(gate_6_seed(hybrid, request, 1, entries))
-        if i in (1, 2, 4):
-            gate_6_seed(hybrid, request, 0, [(0, tail)])
+        if i in (1, 2, 4, 5):
+            gate_6_seed(hybrid, request, 0, [(0, tail)], free=i != 2)
         if i >= 2:
             gate_6_tip(hybrid, request)
+        hybrid.insert(request.block_hashes, 4)[-1].accessed = i
     host.pool.get_new_blocks(len(host.unused))
-    plan = hybrid.plan_eviction(1, 6)
-    expected = [slots[0][0, 0], slots[1][0, 0], slots[2][1, 0], slots[3][0, 0], slots[2][0, 3], slots[4][0, 3]]
+    plan = hybrid.plan_eviction(1, 7)
+    expected = [
+        slots[1][0, 0],
+        slots[0][0, 0],
+        slots[2][1, 0],
+        slots[2][0, 3],
+        slots[5][0, 3],
+        slots[4][0, 3],
+        slots[3][0, 0],
+    ]
     assert plan.allocation == tuple(block.block_id for block in expected)
+    for cap, count in ((1, 2), (2, 3), (3, 6)):
+        capped = hybrid.plan_eviction(1, count, max_priority=cap)
+        assert capped.allocation == tuple(block.block_id for block in expected[:count])
+        assert hybrid.plan_eviction(1, count + 1, max_priority=cap) is None
 
     manager, connector = hybrid_engine("qwen", capacity=24, host_pages=24)
     hybrid = configure_owner(manager, connector).tree_cache.hybrid
@@ -3632,6 +3694,7 @@ def check_swa_writeback_retention(monkeypatch, outcome):
 
     def quote(tier, count, **kwargs):
         assert tier == 1 and count == 1
+        assert kwargs["max_priority"] == 3
         assert retained.ref_cnt == gpu_blocks[0, 1].ref_cnt == 1
         plan = plan_eviction(tier, count, **kwargs)
         assert plan is not None and all(retained.block_id not in bundle.local for bundle in plan.bundles)
@@ -3958,7 +4021,9 @@ def test_clean_joint_stage_b_gate_9e_multigroup_swa_tail_batch_and_quote_only(mo
     for i in range(10):
         length = len(host.unused) // (10 - i)
         cold = hybrid_request(f"gate-9e-host-{i}", length * size, offset=400001 + i * 10000)
-        gate_6_seed(hybrid, cold, 1, ((0, p) for p in range(length)))
+        tail = gate_6_seed(hybrid, cold, 1, ((0, p) for p in range(length)))[0, length - 1]
+        host.pool.touch([tail])
+        host.pool.free_blocks([tail])
     pool.get_new_blocks(len(index.unused) + len(index.unindexed_hashed))
     assert not index.unused and not index.unindexed_hashed and not host.unused
     hybrid.sync_waiting_tips(matches)
@@ -4003,9 +4068,14 @@ def test_clean_joint_stage_b_gate_9e_multigroup_swa_tail_batch_and_quote_only(mo
         assert step.num_scheduled_tokens == tokens and list(owner.waiting) == waiters
         assert len(observed) == len(set(observed)) == 10
     print("Gate 9e decode with 10 distinct waiters (ms/step): " + ", ".join(f"{ms:.3f}" for ms in elapsed))
-    assert plan_ms < 10
+
+    host_plan, host_ms = timed(lambda: hybrid.plan_eviction(1, pages, policy=policy))
+    print(f"Gate 9e Host 3500 victims: plan {host_ms:.3f} ms")
+    assert host_plan is not None and len(host_plan.allocation) == pages
+    assert plan_ms < 9
+    assert host_ms < 12
     assert quote_ms < 2
-    assert max(elapsed) < 15
+    assert max(elapsed) < 7
 
 
 def test_clean_joint_stage_b_gate_9f_mamba_release_preserves_host_restore():
@@ -4046,7 +4116,7 @@ def test_clean_joint_stage_b_gate_9f_mamba_release_preserves_host_restore():
     search = _HybridEvictionSearch(hybrid, 1, frozenset(), frozenset(), tree.v8.v9)
     dead_rank = search.rank(next(iter(cp.sparse_deps.values()))[1])
     live_rank = search.rank(next(iter(live.sparse_deps.values()))[1])
-    assert dead_rank[0][:2] == (1, 0.0) and dead_rank[1] == 0.0
+    assert dead_rank[0][:3] == (1, 0, 0.0) and dead_rank[1] == 0.0
     assert dead_rank[0] < live_rank[0]
     plan = hybrid.plan_eviction(1, len(hybrid.indexes[1].unused) + 1)
     assert plan.allocation[-1] in host_ids and plan.price == 0.0
@@ -4111,3 +4181,193 @@ def test_clean_joint_stage_b_gate_9f_mamba_release_preserves_host_restore():
         attempt.status = status
         manager.free(attempt)
         assert temporary.orphaned and temporary.owners == set() and hybrid.checkpoints == {previous, newest}
+
+
+def check_host_exclusive_oracle(kind, monkeypatch):
+    pages = 12
+    for seed in range(8):
+        rng = Random(seed)
+        manager, connector = hybrid_engine(kind, capacity=240, host_pages=240, window=(3, 3, 4, 4, 5))
+        hybrid = configure_owner(manager, connector).tree_cache.hybrid
+        gpu, host = hybrid.indexes
+        policy = hybrid.tree.v8.v9
+        heat = {}
+        monkeypatch.setattr(hybrid, "_hit_probability", lambda tip, *_, heat=heat: heat[tip.program])
+        for i in range(4):
+            request = hybrid_request(f"host-fork-{i}", pages * hybrid.tree.page_size + 1, offset=1 + 1000 * i)
+            program = bind_program(hybrid.tree, request, request.request_id)
+            heat[program] = rng.choice((0.125, 0.25, 0.5))
+            checkpoint = pages if hybrid.mamba else None
+            entries = (
+                [(0, pos) for pos in range(pages)] + [(g, pages - 1) for g in hybrid.sparse_groups]
+                if hybrid.mamba
+                else swa_band_entries(hybrid, pages)
+            )
+            local = gate_6_seed(hybrid, request, 1, entries, checkpoint=checkpoint)
+            if i < 3:
+                present = [entry for entry in entries if i != 2 or rng.random() < 0.8]
+                peer = gate_6_seed(hybrid, request, 0, present, checkpoint=checkpoint)
+                # Mix pinned and unpinned peers within both groups and compressed edges.
+                gpu.pool.touch([block for (g, pos), block in peer.items() if (pos + g + i + seed // 2) % 4 < 2])
+            edge = hybrid.insert(request.block_hashes, pages * hybrid.stride)[-1]
+            if not hybrid.mamba:
+                hybrid.claim(program, edge, pages * hybrid.stride)
+            edge.accessed = rng.randrange(4)
+            assert edge.end - edge.start > hybrid.stride and all(block.ref_cnt == 0 for block in local.values())
+        host.pool.get_new_blocks(len(host.unused))
+
+        uncapped = _HybridEvictionSearch(hybrid, 1, frozenset(), frozenset(), policy)
+        brute = BruteHybridEvictionSearch(hybrid, 1, frozenset(), frozenset(), policy)
+        classes = set()
+        for bid in sorted(host.ready):
+            block = host.pool.blocks[bid]
+            (binding,) = hybrid.slots[1][bid]
+            priority, sub, backed = brute._placement_priority((binding,))
+            classes.add((priority, sub))
+            if backed:
+                assert uncapped._rank_backed(block, binding)[:5] == brute._rank_backed(block, binding)[:5]
+        assert {(3, 0), (3, 1), (4, 0)} <= classes
+
+        for max_priority in (None, 3):
+            for count, credit in ((1, None), (rng.randrange(5, 30), 2.5), (len(host.ready), None)):
+                for quote_only in (False, True):
+                    options = {"max_priority": max_priority, "quote_only": quote_only}
+                    reference = BruteHybridEvictionSearch(hybrid, 1, frozenset(), frozenset(), policy, **options)
+                    optimized = _HybridEvictionSearch(hybrid, 1, frozenset(), frozenset(), policy, **options)
+                    context = kind, seed, count, credit, max_priority, quote_only
+                    expected = reference.run(count, credit)
+                    assert optimized.run(count, credit) == expected, context
+                    assert (optimized.selected_count, optimized.price) == (reference.selected_count, reference.price), (
+                        context
+                    )
+                    assert (optimized.selected, optimized.bundles) == (reference.selected, reference.bundles), context
+                    plan = hybrid.plan_eviction(1, count, max_price=credit, **options)
+                    assert (plan is not None) == expected, context
+                    if plan is not None:
+                        assert (plan.allocation, plan.bundles, plan.price) == (
+                            tuple(reference.selected),
+                            tuple(reference.bundles),
+                            reference.price,
+                        ), context
+                    if max_priority == 3 and count == len(host.ready):
+                        assert not expected, context
+
+
+def check_mamba_host_exclusive_writeback(monkeypatch):
+    manager, connector = hybrid_engine("qwen", capacity=64, host_pages=35)
+    hybrid = configure_owner(manager, connector).tree_cache.hybrid
+    controller = connector.scheduler_manager
+    gpu, host = hybrid.indexes
+    size = hybrid.tree.page_size
+    entries = [(g, 0) for g in range(len(hybrid.managers))]
+    slot = entries[-1]
+    heat = {}
+    monkeypatch.setattr(hybrid, "_hit_probability", lambda tip, *_: heat[tip.program])
+
+    def seed(name, offset, *, host_entries, backed=True, pinned=False, hit=0.5, accessed=0):
+        request = hybrid_request(name, size + 1, offset=offset)
+        program = bind_program(hybrid.tree, request, name)
+        heat[program] = hit
+        if backed:
+            gate_6_seed(hybrid, request, 0, entries, checkpoint=1, free=not pinned)
+        copies = gate_6_seed(hybrid, request, 1, host_entries, checkpoint=1)
+        edge = hybrid.insert(request.block_hashes, hybrid.stride)[-1]
+        hybrid.claim(program, edge, hybrid.stride)
+        edge.accessed = accessed
+        return request, edge.sparse_checkpoints[hybrid.stride], copies
+
+    candidates = []
+    for i, (pinned, hit, accessed) in enumerate(
+        ((True, 0.875, 10), (True, 0.125, 20), (False, 0.75, 5), (False, 0.25, 30))
+    ):
+        _, cp, copies = seed(
+            f"backed-{i}", 1 + i * 1000, host_entries=entries, pinned=pinned, hit=hit, accessed=accessed
+        )
+        host.pool.touch([block for binding, block in copies.items() if binding != slot])
+        candidates.append((cp, copies[slot]))
+    _, host_only, exclusive = seed("host-only", 5001, host_entries=entries, backed=False)
+    sources = [seed(f"source-{i}", 6001 + i * 1000, host_entries=entries[:-1]) for i in range(5)]
+    for _, _, copies in sources:
+        host.pool.touch(list(copies.values()))
+    assert not host.unused
+
+    for i, (cp, victim) in enumerate(candidates[j] for j in (1, 0, 2, 3)):
+        request, source, _ = sources[i]
+        assert controller.queue_hybrid_checkpoint(request, source, hybrid.tables(hybrid.lookup(request)))
+        (job,) = controller._hybrid_writes
+        assert job.checkpoint is source and job.destination == [victim] and len(job.source) == 1
+        assert cp.dirty_host and not cp.orphaned
+        if i < 3:
+            assert not candidates[3][0].dirty_host
+        drain_writes(controller)
+        assert controller.hybrid_d2h_blocks == i + 1 and not source.dirty_host
+        host.pool.touch(job.destination)
+        assert not host_only.dirty_host and all(host.valid_binding(block.block_id) for block in exclusive.values())
+
+    request, source, _ = sources[-1]
+    ready = host.ready.copy()
+    assert hybrid.plan_eviction(1, 1).allocation[0] in {block.block_id for block in exclusive.values()}
+    assert not controller.queue_hybrid_checkpoint(request, source, hybrid.tables(hybrid.lookup(request)))
+    assert not source.storing and not controller.hybrid_pending() and not hybrid.pending_writeback
+    assert host.ready == ready and not host_only.orphaned and not host_only.dirty_host
+    assert all(host.valid_binding(block.block_id) for block in exclusive.values())
+    assert_hybrid_accounting(gpu)
+    assert_hybrid_accounting(host)
+
+
+def check_mamba_backup_dedup(monkeypatch):
+    manager, connector = hybrid_engine("qwen", capacity=32, host_pages=24, retention_interval=0)
+    hybrid = configure_owner(manager, connector).tree_cache.hybrid
+    controller, pool = connector.scheduler_manager, manager.block_pool
+    allowance = controller.writeback_bytes
+    controller.writeback_bytes = 0
+    request = hybrid_request("decode", hybrid.tree.page_size + 2, output=2 * hybrid.tree.page_size)
+    owner = bind_program(hybrid.tree, request, "decode")
+    prompt_endpoint = finish_checkpoint(manager, request)
+    prompt = hybrid.lookup(request).local
+    assert hybrid._repair[owner] == {prompt}
+    controller.writeback_bytes = allowance
+    request.status = RequestStatus.RUNNING
+    endpoint = 2 * prompt_endpoint
+    request.append_output_token_ids([1] * (endpoint - request.num_tokens))
+    hashes = hybrid_request("decode-keys", endpoint, offset=1000).block_hashes
+    request.block_hashes.extend(hashes[len(request.block_hashes) :])
+    assert manager.allocate_slots(request, endpoint - prompt_endpoint) is not None
+    request.num_computed_tokens = endpoint
+    for g in hybrid.sparse_groups:
+        block = manager.get_blocks(request.request_id).blocks[g][1]
+        key, tokens = hybrid.block_key(request.block_hashes, g, 1)
+        pool._insert_block_hash(key, block, tokens)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hybrid, "retry_backups", lambda *_: pytest.fail("running decode retried a Host backup"))
+        manager._confirm_hybrid(request, endpoint)
+    deepest = hybrid.probe(request.block_hashes, endpoint).local
+    assert deepest.covered_tokens == endpoint and deepest.owners == {owner}
+    assert hybrid._repair[owner] == {prompt, deepest} and not controller.hybrid_pending()
+
+    request.status = RequestStatus.FINISHED_STOPPED
+    manager.finish_hybrid(request)
+    (job,) = controller._hybrid_writes
+    assert job.checkpoint is deepest and deepest.storing and not prompt.storing
+    hybrid.retry_backups(request, controller)
+    assert list(controller._hybrid_writes) == [job] and not prompt.storing
+
+    # A storing membership also defers retries when it is absent from the repair set.
+    hybrid._repair[owner].remove(deepest)
+    assert deepest in hybrid._membership[owner]
+    hybrid.retry_backups(request, controller)
+    assert list(controller._hybrid_writes) == [job] and not prompt.storing
+    drain_writes(controller)
+    hybrid.retry_backups(request, controller)
+    (job,) = controller._hybrid_writes
+    assert job.checkpoint is prompt and prompt.storing and not deepest.storing
+    drain_writes(controller)
+    assert not controller.hybrid_pending() and not hybrid._repair.get(owner)
+
+
+def test_clean_joint_stage_b_gate_9g_host_exclusive_p3a_p3b_and_mamba_d2h_dedup(monkeypatch):
+    for kind in ("gemma", "qwen"):
+        check_host_exclusive_oracle(kind, monkeypatch)
+    check_mamba_host_exclusive_writeback(monkeypatch)
+    check_mamba_backup_dedup(monkeypatch)

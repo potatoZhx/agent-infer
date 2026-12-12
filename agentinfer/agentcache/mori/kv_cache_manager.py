@@ -601,8 +601,6 @@ class MoriKVCacheManager(KVCacheManager):
             retries.add(rid)
             if controller.queue_hybrid_checkpoint(request, cp, required):
                 retries.discard(rid)
-        elif cp.owners and not restored:
-            hybrid.retry_backups(request, controller)
 
     def finish_hybrid(self, request: Request) -> None:
         hybrid = self.hiradix.hybrid

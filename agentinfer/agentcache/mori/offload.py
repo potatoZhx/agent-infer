@@ -196,7 +196,7 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
             pool.touch(retained)
             gpu.touch(source)
             guard = hybrid.begin_writeback(checkpoint, {pos for group, pos in locate if group == hybrid.full_group})
-            plan = hybrid.plan_eviction(1, len(source), protected=pool.hybrid_protected)
+            plan = hybrid.plan_eviction(1, len(source), protected=pool.hybrid_protected, max_priority=3)
             if plan is None:
                 return False
             hybrid.prepare(plan)
@@ -245,7 +245,7 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
             gpu.touch(source)
             if len(source) > pool.get_num_free_blocks():
                 return
-            plan = hybrid.plan_eviction(1, len(source), protected=pool.hybrid_protected)
+            plan = hybrid.plan_eviction(1, len(source), protected=pool.hybrid_protected, max_priority=3)
             if plan is None:
                 return
             hybrid.prepare(plan)
