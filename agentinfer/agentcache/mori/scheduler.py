@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from collections import deque
 from dataclasses import dataclass, field, replace
 from itertools import chain
 from time import monotonic, thread_time_ns
@@ -289,6 +290,8 @@ class MoriScheduler(Scheduler):
         )
         if settings.get("strategy") == "clean_joint":
             self.tree_cache.prefer_backed_hbm_eviction = True
+        self._hybrid_output_window: deque[int] = deque((1024,), maxlen=128)
+        self._hybrid_output_q90: int = 1024
         self._rebind_confirmed_pages = self.kv_cache_manager.release_replaced_hiradix_blocks is not None
         self.decision_trace = DecisionTrace.from_environment()
 
@@ -1422,6 +1425,16 @@ class MoriScheduler(Scheduler):
             if v9 is not None:
                 v9.finish_step()
 
+    def _hybrid_output_reserve(self, request: Request, policy) -> int:
+        if policy is None:
+            return prefill_output_reserve(request)
+        q90 = getattr(self, "_hybrid_output_q90", 1024)
+        page_size = self.tree_cache.page_size
+        q90 = min(_MAX_NEW_TOKENS, max(max(256, page_size), q90))
+        floor = max(256, 2 * page_size)
+        rem_max = max(request.max_tokens - request.num_output_tokens, 0)
+        return min(rem_max, max(floor, q90 - request.num_output_tokens))
+
     def _hybrid_slots(self, request, frontier):
         hybrid = self.tree_cache.hybrid
         blocks = 0
@@ -1435,9 +1448,9 @@ class MoriScheduler(Scheduler):
                 blocks += min(n, hybrid.bands[g] + 1)
         return blocks
 
-    def _hybrid_outstanding(self, request):
+    def _hybrid_outstanding(self, request, policy=None):
         manager = self.kv_cache_manager
-        frontier = min(self.max_model_len, request.num_tokens + prefill_output_reserve(request))
+        frontier = min(self.max_model_len, request.num_tokens + self._hybrid_output_reserve(request, policy))
         hybrid = self.tree_cache.hybrid
         tables = manager.get_blocks(request.request_id).blocks
         attached = len(tables[hybrid.full_group])
@@ -1513,7 +1526,7 @@ class MoriScheduler(Scheduler):
         if index is not None:
             index.begin(now, self._v8_running_refs(index))
         pool = tree.device.pool
-        hot = hybrid.acting_hot_slots(index)
+        hot = hybrid.hard_acting_hot_slots(index, policy)
         try:
             if selected.budget and not self.failed_decodes:
                 _, decode_oom = self._hybrid_residents(
@@ -1544,7 +1557,9 @@ class MoriScheduler(Scheduler):
         hybrid, manager = tree.hybrid, self.kv_cache_manager
         limit = selected.remaining(min(self.max_prefill_tokens, self._prefill_step_budget()))
         if chunked:
-            left, chunked_oom = self._hybrid_residents(selected, chunked, limit, hybrid.acting_hot_slots(tree.v8))
+            left, chunked_oom = self._hybrid_residents(
+                selected, chunked, limit, hybrid.hard_acting_hot_slots(tree.v8, policy)
+            )
             batch.tokens += limit - left
             limit = left
             if chunked_oom:
@@ -1554,11 +1569,11 @@ class MoriScheduler(Scheduler):
         pool = tree.device.pool
         index = tree.v8
         claims, outstanding, slots, first, width = self._hybrid_budget(policy)
-        hot = hybrid.acting_hot_slots(index)
+        hot = hybrid.hard_acting_hot_slots(index, policy)
         hot_ready = hybrid.hot_ready_count(index, hot)
         queue_state = tuple((r.request_id, r.status, r.num_computed_tokens) for r in chain(holding, waiting))
         revision = (
-            hybrid.revision,
+            hybrid.admission_epoch,
             hybrid.frontier_expand_epoch,
             hybrid.valuation_revision,
             hot,
@@ -1582,6 +1597,9 @@ class MoriScheduler(Scheduler):
         hybrid.admission_miss = None
         wake_at = now + (policy.h_hbm / 2 if policy else 1)
         admitted = False
+        watched_hot = hot
+        watches_host = False
+        has_acting_hot = bool(hot)
         cohort = {r.request_id for r in self.running}
         if index is not None and index.drain is not None:
             index.drain = index.drain.retire(cohort)
@@ -1612,7 +1630,10 @@ class MoriScheduler(Scheduler):
                 # Completing a parked restore can publish KV while building the rank.
                 if epoch != hybrid.revision:
                     continue
-                acting_hot = frozenset() if fallback else hybrid.acting_hot_slots(index)
+                acting_hot = frozenset() if fallback else hybrid.hard_acting_hot_slots(index, policy)
+                has_acting_hot = bool(acting_hot)
+                watched_hot = acting_hot.union(*hot_by_request.values())
+                watches_host = any(um for _, um in prefixes.values())
                 higher_hot = acting_hot
                 higher_ready = hybrid.hot_ready_count(index, acting_hot)
                 watermark = 0 if fallback else manager.watermark_blocks
@@ -1634,14 +1655,15 @@ class MoriScheduler(Scheduler):
                         continue
                     prefix, use_mixed = prefixes.get(request, (None, False))
                     if prefix is None:
-                        full_demand = self._hybrid_outstanding(request)
+                        full_demand = self._hybrid_outstanding(request, policy)
                     else:
-                        full = min(self.max_model_len, request.num_tokens + prefill_output_reserve(request))
+                        full = min(
+                            self.max_model_len, request.num_tokens + self._hybrid_output_reserve(request, policy)
+                        )
                         full_demand = self._hybrid_slots(request, full)
                     repins = waiter_hot if waiter_hot <= ready else waiter_hot & ready
                     resident = outstanding - claims.get(rid, 0)
                     queued = policy.state.queued.get(rid) if policy is not None else None
-                    restored = prefix.T if use_mixed else 0
                     queue = self.kv_holding_waiting if request in holding else self.waiting
                     offer = accepted = None
                     attempted = False
@@ -1678,7 +1700,7 @@ class MoriScheduler(Scheduler):
                                     tail_request,
                                     min(
                                         self.max_model_len,
-                                        tail_request.num_tokens + prefill_output_reserve(tail_request),
+                                        tail_request.num_tokens + self._hybrid_output_reserve(tail_request, policy),
                                     ),
                                 )
                                 if slack < drain_need:
@@ -1690,14 +1712,10 @@ class MoriScheduler(Scheduler):
                             age = now - queued.queued_since if queued is not None else 0.0
                             gain = policy.physical.admission_gain(policy.remaining(request), first, width)
                             host_free = tree.host.pool.get_num_free_blocks()
-                            credit = policy.breakout_credit(
-                                gain, slack, host_free, needed, restored, request.num_prompt_tokens, age
-                            )
-                            if queued is not None and host_free >= needed and 2 * restored >= request.num_prompt_tokens:
-                                dma = sum(policy.physical.transfer(needed, tree.page_size, d) for d in ("h2d", "d2h"))
-                                deadline = queued.queued_since + max(policy.h_hbm / 2, dma)
-                                if deadline > now:
-                                    wake_at = min(wake_at, deadline)
+                            dma = sum(policy.physical.transfer(needed, tree.page_size, d) for d in ("h2d", "d2h"))
+                            n_act = max(1, len(self.running) + len(remaining) + len(index.hot[1]))
+                            wait_credit = min(dma, age / n_act) if (slack >= 0 and host_free >= needed) else 0.0
+                            credit = gain + wait_credit
                             if not fallback and not synced_waiting:
                                 hybrid.sync_waiting_tips((r, *match) for r, match in prefixes.items())
                                 synced_waiting = True
@@ -1718,7 +1736,17 @@ class MoriScheduler(Scheduler):
                             )
                             if pre_plan is None or credit <= pre_plan.price:
                                 rejected.append((demand, credit))
-                                wake_at = min(wake_at, now + 4.0)
+                                if (
+                                    queued is not None
+                                    and pre_plan is not None
+                                    and slack >= 0
+                                    and host_free >= needed
+                                    and pre_plan.price <= gain + dma
+                                ):
+                                    needed_age = max(0.05, (pre_plan.price - gain) * n_act)
+                                    wake_at = min(wake_at, queued.queued_since + needed_age)
+                                else:
+                                    wake_at = min(wake_at, now + 4.0)
                                 break
                         if prefix is not None and offer is None:
                             offer = manager.hybrid_offer(request)
@@ -1736,7 +1764,6 @@ class MoriScheduler(Scheduler):
                                 rejected_quotes.clear()
                                 hot_by_request[request] = waiter_hot = skipped_hot = validated_hot
                                 repins = {bid for bid in waiter_hot if not pool.blocks[bid].ref_cnt}
-                                restored = offer.total if mixed else 0
                                 continue
                         pool.hybrid_protected = higher_hot
                         if not quote:
@@ -1780,7 +1807,12 @@ class MoriScheduler(Scheduler):
                 break
 
         hybrid.sync_waiting_tips(())
+        if admitted:
+            hybrid.clear_admission_watch()
         if not admitted and (selected.tokens or self.running):
+            hybrid.set_admission_watch(watched_hot, watches_host)
+            if has_acting_hot and policy is not None:
+                wake_at = min(wake_at, now + max(0.5, min(2.0, policy.state.hazard.median_gap_s())))
             expiry = index.next_heat_expiry() if index is not None else float("inf")
             # The transient quote owners bump valuation when added and removed.
             revision = (revision[0], revision[1], hybrid.valuation_revision, *revision[3:])
@@ -1788,7 +1820,7 @@ class MoriScheduler(Scheduler):
 
     def _hybrid_budget(self, policy):
         claims = {
-            r.request_id: self._hybrid_outstanding(r)
+            r.request_id: self._hybrid_outstanding(r, policy)
             for r in (set(self.running) | self._inflight_prefills)
             if not r.is_finished()
         }
@@ -1804,14 +1836,15 @@ class MoriScheduler(Scheduler):
             turns = program.turns_observed
         drain_head = index is not None and index.drain is not None and index.drain.child == request.request_id
         holds_kv = request in holding or request.num_computed_tokens > 0
-        return (
-            not drain_head,
-            not holds_kv,
-            not local,
-            -(local // self.tree_cache.page_size),
-            -turns,
-            request.arrival_time,
-        )
+        page_size = self.tree_cache.page_size
+        if holds_kv or local:
+            tier = 0 if holds_kv else 1
+            rem = max(0, request.num_prompt_tokens - local)
+            return (not drain_head, tier, rem, -(local // page_size), -turns, request.arrival_time)
+        if use_mixed:
+            rem = max(0, request.num_prompt_tokens - prefix.T)
+            return (not drain_head, 2, -turns, rem, -(prefix.T // page_size), request.arrival_time)
+        return (not drain_head, 3, -turns, request.num_prompt_tokens, 0, request.arrival_time)
 
     def _schedule_batch(self, chunked, decode, waiting, holding, throttle_prefills):
         tree = self.tree_cache
@@ -2006,6 +2039,12 @@ class MoriScheduler(Scheduler):
                     refresh_existing=previous_output_tokens == 0 and request.num_output_tokens > 0,
                 )
             elif prior.status in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED):
+                window = getattr(self, "_hybrid_output_window", None)
+                if window is None:
+                    window = self._hybrid_output_window = deque((1024,), maxlen=128)
+                window.append(int(prior.num_output_tokens))
+                vals = sorted(window)
+                self._hybrid_output_q90 = vals[min(len(vals) - 1, int(0.90 * (len(vals) - 1)))]
                 if index is not None and index.v9 is not None:
                     index.v9.note_completion(ref, prior)
                 if isinstance(ref, ProgramRef):

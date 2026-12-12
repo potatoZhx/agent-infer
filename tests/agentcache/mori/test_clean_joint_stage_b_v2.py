@@ -40,8 +40,9 @@ from agentinfer.agentcache.mori.offload import SWAWriteback
 from agentinfer.agentcache.mori.program_cache import HiRadixProgramCache
 from agentinfer.agentcache.mori.programs import request_program
 from agentinfer.agentcache.mori.schedule_batch import ScheduleBatch
-from agentinfer.agentcache.mori.scheduler import PrefillBatch
+from agentinfer.agentcache.mori.scheduler import PrefillBatch, prefill_output_reserve
 from agentinfer.agentcache.mori.vllm_compat import _require_kv_layout, mori_block_pool_constructor
+from agentinfer.scheduling.clean_joint.core import EmpiricalHazard
 from agentinfer.scheduling.clean_joint.v8 import DrainWitness
 from agentinfer.scheduling.domain import ProgramRef
 from tests.agentcache.mori.helpers import _request
@@ -4403,3 +4404,221 @@ def test_clean_joint_stage_b_gate_9g_host_exclusive_p3a_p3b_and_mamba_d2h_dedup(
     check_mamba_host_exclusive_writeback(monkeypatch)
     check_mamba_backup_dedup(monkeypatch)
     check_mamba_dual_branch_host_overflow()
+
+
+def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch):
+    # 1. LogBinnedHazard: outlier immunity, rapid age decay, Lomax tail, instant recovery, rate() parity.
+    prog_h = EmpiricalHazard()
+    glob_h = EmpiricalHazard(decay=0.99)
+    for _ in range(10):
+        prog_h.observe(0.5)
+        glob_h.observe(0.5)
+    prog_h.observe(500.0)
+    glob_h.observe(500.0)
+    p0 = prog_h.survival_prob(0.0, 1.0, global_hazard=glob_h)
+    p4 = prog_h.survival_prob(4.0, 1.0, global_hazard=glob_h)
+    ptail = prog_h.survival_prob(600.0, 10.0, global_hazard=glob_h)
+    assert p0 > 0.5 and p4 < 0.25 and ptail > 0.0
+    prog_h.observe(0.5)
+    assert prog_h.survival_prob(0.0, 1.0, global_hazard=glob_h) > p0 - 0.02
+    short, long = EmpiricalHazard(), EmpiricalHazard()
+    for _ in range(2):
+        short.observe(1.0)
+        long.observe(100.0)
+    assert short.rate(0.0) == pytest.approx(100.0 * long.rate(0.0))
+
+    # 2. Two-zone hard_acting_hot_slots: burst Host-backed stays hard; aged Host-backed drops; unbacked stays hard.
+    manager, connector = hybrid_engine("gemma", capacity=128, host_pages=128)
+    owner = configure_owner(manager, connector)
+    tree = owner.tree_cache
+    hybrid, index, policy = tree.hybrid, tree.v8, tree.v8.v9
+    for _ in range(10):
+        index.factors.global_factors.hazard.observe(0.5)
+    now = monotonic()
+    index.now = now
+    req_b = hybrid_request("backed-act", 160, offset=100)
+    ref_b = bind_program(tree, req_b, "prog-backed")
+    entries_b = swa_band_entries(hybrid, 10)
+    b_gpu = {b.block_id for b in gate_6_seed(hybrid, req_b, 0, entries_b).values()}
+    gate_6_seed(hybrid, req_b, 1, entries_b)
+    edge_b = hybrid.insert(req_b.block_hashes, 10)[-1]
+    hybrid.claim(ref_b, edge_b, 10)
+    prog_b = SimpleNamespace(
+        acting_since=now - 0.2,
+        native_acting=True,
+        turns_observed=3,
+        hazard=index.factors.global_factors.hazard,
+        open_tool_gap=True,
+        last_tokens=160,
+        hold_s=6.0,
+    )
+    index.factors.set_program_factors(ref_b, prog_b)
+    index.changed(ref_b, prog_b)
+
+    req_u = hybrid_request("unbacked-act", 160, offset=2000)
+    ref_u = bind_program(tree, req_u, "prog-unbacked")
+    u_gpu = {b.block_id for b in gate_6_seed(hybrid, req_u, 0, entries_b).values()}
+    edge_u = hybrid.insert(req_u.block_hashes, 10)[-1]
+    hybrid.claim(ref_u, edge_u, 10)
+    prog_u = SimpleNamespace(
+        acting_since=now - 4.0,
+        native_acting=True,
+        turns_observed=3,
+        hazard=index.factors.global_factors.hazard,
+        open_tool_gap=True,
+        last_tokens=160,
+        hold_s=6.0,
+    )
+    index.factors.set_program_factors(ref_u, prog_u)
+    index.changed(ref_u, prog_u)
+
+    assert b_gpu | u_gpu == hybrid.acting_hot_slots(index)
+    assert b_gpu | u_gpu == hybrid.hard_acting_hot_slots(index, policy)
+    prog_b.acting_since = now - 4.0
+    index.changed(ref_b, prog_b)
+    assert b_gpu | u_gpu == hybrid.acting_hot_slots(index)
+    hard_aged = hybrid.hard_acting_hot_slots(index, policy)
+    assert u_gpu <= hard_aged and b_gpu.isdisjoint(hard_aged)
+
+    # 3. Ski-Rental Wait Credit: cold turn0 and Host-warm displace aged backed P3, never P4 cliff.
+    manager3, conn3 = hybrid_engine("gemma", capacity=80, host_pages=80)
+    owner3 = configure_owner(manager3, conn3)
+    tree3 = owner3.tree_cache
+    hy3, pool3, pol3 = tree3.hybrid, manager3.block_pool, tree3.v8.v9
+    pol3.physical.page_bytes = conn3.slot_bytes
+    for _ in range(10):
+        tree3.v8.factors.global_factors.hazard.observe(0.5)
+    runner = hybrid_request("run3", 32, offset=100, output=16)
+    start_hybrid_resident(owner3, runner, 32)
+    append_swa_tokens(runner, 1)
+    backed_req = hybrid_request("p3-holder", 80, offset=1000)
+    ref3 = bind_program(tree3, backed_req, "p3-prog")
+    entries3 = swa_band_entries(hy3, 5)
+    gate_6_seed(hy3, backed_req, 0, entries3)
+    gate_6_seed(hy3, backed_req, 1, entries3)
+    hy3.claim(ref3, hy3.insert(backed_req.block_hashes, 5)[-1], 5)
+    prog3 = SimpleNamespace(
+        acting_since=monotonic() - 10.0,
+        native_acting=True,
+        turns_observed=3,
+        hazard=tree3.v8.factors.global_factors.hazard,
+        open_tool_gap=True,
+        last_tokens=80,
+        hold_s=6.0,
+    )
+    tree3.v8.factors.set_program_factors(ref3, prog3)
+    tree3.v8.changed(ref3, prog3)
+    pool3.get_new_blocks(max(0, len(hy3.indexes[0].unused) - 8))
+    cold_w = hybrid_request("cold-turn0", 48, offset=5000, output=1)
+    enqueue_hybrid_waiter(owner3, cold_w)
+    pol3.state.enqueue(cold_w.request_id, monotonic() - 60.0, None)
+    assert cold_w.request_id in owner3.schedule().num_scheduled_tokens
+
+    # 4. Scale-aware _hybrid_waiting_key: Host-warm beats cold; shorter rem wins within tier.
+    k_warm = owner3._hybrid_waiting_key(
+        hybrid_request("w", 256, offset=8000), HybridPrefix(0, 128, 0), tree3.v8, use_mixed=True
+    )
+    k_cold_short = owner3._hybrid_waiting_key(
+        hybrid_request("c1", 64, offset=8100), HybridPrefix(0, 0, 0), tree3.v8, use_mixed=False
+    )
+    k_cold_long = owner3._hybrid_waiting_key(
+        hybrid_request("c2", 256, offset=8200), HybridPrefix(0, 0, 0), tree3.v8, use_mixed=False
+    )
+    k_hbm_short = owner3._hybrid_waiting_key(
+        hybrid_request("h1", 128, offset=8300), HybridPrefix(64, 64, 64), tree3.v8, use_mixed=False
+    )
+    k_hbm_long = owner3._hybrid_waiting_key(
+        hybrid_request("h2", 256, offset=8400), HybridPrefix(64, 64, 64), tree3.v8, use_mixed=False
+    )
+    assert k_hbm_short < k_hbm_long < k_warm < k_cold_short < k_cold_long
+
+    # 5. Causal Q90 output reserve drops below static 4096 while policy=None matches prefill_output_reserve.
+    long_req = hybrid_request("out", 64, offset=9000, output=4096)
+    assert owner._hybrid_output_reserve(long_req, None) == prefill_output_reserve(long_req) == 4096
+    owner._hybrid_output_window = deque([250] * 20, maxlen=128)
+    owner._hybrid_output_q90 = 250
+    assert owner._hybrid_output_reserve(long_req, policy) < 4096
+
+    # 6. Price-gated P4 SWA Host writeback: rejects hot P4, allows stale P4.
+    manager6, conn6 = hybrid_engine("gemma", capacity=128, host_pages=100, window=2)
+    owner6 = configure_owner(manager6, conn6)
+    hy6, ctrl6 = owner6.tree_cache.hybrid, conn6.scheduler_manager
+    pol6 = owner6.tree_cache.v8.v9
+    pol6.physical.page_bytes = conn6.slot_bytes
+    for _ in range(5):
+        owner6.tree_cache.v8.factors.global_factors.hazard.observe(0.5)
+        owner6.tree_cache.v8.factors.global_factors.hazard.observe(25.0)
+    owner6.tree_cache.v8.factors.global_factors.hazard.observe(600.0, returned=False)
+    owner6.tree_cache.v8.factors.global_factors.hazard.observe(600.0, returned=False)
+    stale_pages = 30
+    stale_req = hybrid_request("stale-p4", stale_pages * 16 + 1, offset=100)
+    stale_ref = bind_program(owner6.tree_cache, stale_req, "stale-p4")
+    entries6 = swa_band_entries(hy6, stale_pages)
+    assert len(hy6.indexes[1].unused) >= len(entries6)
+    gate_6_seed(hy6, stale_req, 1, entries6)
+    hy6.indexes[1].pool.get_new_blocks(len(hy6.indexes[1].unused))
+    assert not hy6.indexes[1].unused
+    hy6.claim(stale_ref, hy6.insert(stale_req.block_hashes, stale_pages)[-1], stale_pages)
+    now6 = monotonic()
+    owner6.tree_cache.v8.now = now6
+    stale_prog = SimpleNamespace(
+        acting_since=now6 - 150.0,
+        native_acting=True,
+        turns_observed=3,
+        hazard=EmpiricalHazard(),
+        open_tool_gap=True,
+        last_tokens=stale_pages * 16,
+        hold_s=6.0,
+    )
+    stale_prog.hazard.observe(600.0, returned=False)
+    stale_prog.hazard.observe(600.0, returned=False)
+    owner6.tree_cache.v8.factors.set_program_factors(stale_ref, stale_prog)
+    owner6.tree_cache.v8.changed(stale_ref, stale_prog)
+    assert hy6.plan_eviction(1, 1, max_priority=3) is None
+    src6 = hybrid_request("src6", 30 * 16 + 1, offset=5000)
+    gate_6_seed(hy6, src6, 0, [(0, 29)])
+    assert ctrl6._host_writeback_plan(src6, 1, 480, 464) is not None
+    # Now reset stale program to very hot (age=0.2s, short gaps): writeback should NOT evict hotter P4.
+    hot_h = EmpiricalHazard()
+    for _ in range(10):
+        hot_h.observe(0.5)
+    stale_prog.acting_since = now6 - 0.2
+    stale_prog.hazard = hot_h
+    pol6.state.revision += 1
+    owner6.tree_cache.v8.changed(stale_ref, stale_prog)
+    pol6.invalidate_prices()
+    ctrl6._host_wb_fail_state = None
+    assert ctrl6._host_writeback_plan(src6, 1, 480, 464) is None
+
+    # 7. Batched SWA parity + _frontier_run_floor ignores Host-only child + admission_epoch survives decode eviction.
+    manager7, conn7 = hybrid_engine("gemma", capacity=32, host_pages=32, window=2)
+    hy7 = configure_owner(manager7, conn7).tree_cache.hybrid
+    r_parent = hybrid_request("p", 64 + 1, offset=100)
+    r_c1 = hybrid_request("c1", 80 + 1, offset=100)
+    r_c2 = hybrid_request("c2", 80 + 1, offset=100)
+    r_c2.block_hashes[4] = hybrid_request("c2k", 16 + 1, offset=999).block_hashes[0]
+    gpu_parent = gate_6_seed(hy7, r_parent, 0, [(0, 0), (0, 1), (0, 2), (0, 3)])
+    gate_6_seed(hy7, r_c1, 1, [(0, 4)])
+    gate_6_seed(hy7, r_c2, 1, [(0, 4)])
+    hy7.indexes[0].pool.get_new_blocks(len(hy7.indexes[0].unused))
+    choices = []
+    orig_choose = _HybridEvictionSearch.choose
+
+    def count_choose(self):
+        choices.append(self.selected_count)
+        return orig_choose(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_HybridEvictionSearch, "choose", count_choose)
+        plan7 = hy7.plan_eviction(0, 3)
+    assert plan7 is not None and len(plan7.bundles) == 3 and len(choices) <= 2
+    assert set(plan7.allocation) == {gpu_parent[0, 1].block_id, gpu_parent[0, 2].block_id, gpu_parent[0, 3].block_id}
+    r_swa = hybrid_request("swa-batch", 32 + 1, offset=2000)
+    swa_blocks = gate_6_seed(hy7, r_swa, 0, [(1, 0), (1, 1)])
+    hy7.remove_batch(0, swa_blocks.values())
+    assert_hybrid_accounting(hy7.indexes[0])
+    cold_dec = gate_6_seed(hy7, hybrid_request("dec-cold", 16 + 1, offset=4000), 0, [(0, 0)])
+    ep = hy7.admission_epoch
+    hy7.set_admission_watch(frozenset(), False)
+    hy7.remove_batch(0, cold_dec.values())
+    assert hy7.admission_epoch == ep

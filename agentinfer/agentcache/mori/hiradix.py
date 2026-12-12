@@ -10,7 +10,6 @@ from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field, replace
 from heapq import heapify, heappop, heappush
 from itertools import chain, count, islice
-from math import expm1
 from operator import attrgetter, itemgetter, length_hint
 from time import perf_counter_ns, thread_time_ns
 from typing import TYPE_CHECKING, NamedTuple
@@ -670,8 +669,11 @@ class HybridTierIndex:
         ready_changed = old is self.ready or new is self.ready
         if ready_changed:
             self.tree.pin_epoch += 1
-            if self.tier == 0 and (hot := self.tree._hot_cache) is not None and bid in hot[1]:
-                self.tree._hot_ready += 1 if new is self.ready else -1
+            if self.tier == 0:
+                if (hot := self.tree._hot_cache) is not None and bid in hot[1]:
+                    self.tree._hot_ready += 1 if new is self.ready else -1
+                if (hard_hot := self.tree._hard_hot_cache) is not None and bid in hard_hot[1]:
+                    self.tree._hard_hot_ready += 1 if new is self.ready else -1
         return ready_changed
 
     def sync_binding_ready(self, binding):
@@ -846,16 +848,22 @@ class HybridRadix:
         self.replicas = ({}, {})
         self.topology_epoch = self.device_revision = self.pin_epoch = self.valuation_revision = 0
         self.frontier_expand_epoch = 0
+        self._benign_topology_bumps = 0
         self.confirmed = {}
         self.tips = {}
         self.prompt_tips: dict[ProgramRef | str, HybridTip] = {}
         self.waiting_tips = []
         self._hot_ready = 0
+        self._hard_hot_ready = 0
+        self._hard_hot_expiry = float("inf")
+        self._miss_watched_gpu: frozenset[int] = frozenset()
+        self._miss_watches_host = False
         self.admission_miss = None
         self.checkpoints = set()
         self.restore_disabled = set()
         self.restore_mismatches = {}
         self._hot_cache = None
+        self._hard_hot_cache = None
         self._clock = count(1)
         self._cp_generation = count(1)
         self._price_epoch = None
@@ -874,6 +882,10 @@ class HybridRadix:
     @property
     def revision(self):
         return self.topology_epoch
+
+    @property
+    def admission_epoch(self):
+        return self.topology_epoch - self._benign_topology_bumps
 
     @staticmethod
     def _match(keys, node, limit):
@@ -1344,9 +1356,11 @@ class HybridRadix:
             if (tip := tips.pop(program, None)) is not None:
                 self._remove_tip(tip)
                 self._hot_cache = None
+                self._hard_hot_cache = None
         for key, (owner, _) in tuple(self._waiter_hot.items()):
             if owner == program:
                 del self._waiter_hot[key]
+        self._benign_topology_bumps -= 1
 
     def forget_request(self, rid):
         self.cache.pop(rid, None)
@@ -1376,6 +1390,7 @@ class HybridRadix:
             tip = tips[program] = HybridTip(edge, units, program)
             self._add_tip(tip)
         self._hot_cache = None
+        self._hard_hot_cache = None
 
     def block_key(self, keys, group, index):
         tokens = (index + 1) * self.managers[group].block_size
@@ -1387,10 +1402,66 @@ class HybridRadix:
         edges = iter(path)
         edge = next(edges)
         dirty = {}
+        index = self.indexes[tier]
+        replicas = self.replicas[tier]
+        present_add: dict[tuple[CompressedHybridNode, int], int] = {}
+        ready_add: dict[tuple[CompressedHybridNode, int], int] = {}
+        swa_dev_add: dict[tuple[CompressedHybridNode, int], int] = {}
+        swa_mix_add: dict[tuple[CompressedHybridNode, int], int] = {}
+        full_dev_add: dict[CompressedHybridNode, int] = {}
+        full_mix_add: dict[CompressedHybridNode, int] = {}
+        full_group = self.full_group
+        stride = self.stride
+        count = 0
         for g, i, block in entries:
-            while i >= edge.end // self.stride:
+            while i >= edge.end // stride:
                 edge = next(edges)
-            self._bind(edge, g, i, block, tier, dirty=dirty)
+            offset = i - edge.start // stride
+            slots = self._arrays(edge, g, tier)
+            binding = edge, g, i
+            if slots[offset] is not None or binding in replicas:
+                self._bind(edge, g, i, block, tier, dirty=dirty)
+                continue
+            if not self._can_bind(tier, binding, block):
+                continue
+            bid = block.block_id
+            self._remember_binding(tier, block, binding)
+            slots[offset] = block
+            changed = index.classify(block)
+            if changed and len(self.slots[tier][bid]) > 1:
+                for ref in self.slots[tier][bid]:
+                    if ref != binding:
+                        dirty[index.sync_binding_ready(ref)] = None
+            key = edge, g
+            bit = 1 << i
+            present_add[key] = present_add.get(key, 0) | bit
+            if bid in index.ready:
+                ready_add[key] = ready_add.get(key, 0) | bit
+            lbit = 1 << offset
+            if g == full_group:
+                if not tier:
+                    full_dev_add[edge] = full_dev_add.get(edge, 0) | lbit
+                full_mix_add[edge] = full_mix_add.get(edge, 0) | lbit
+            else:
+                if not tier:
+                    swa_dev_add[key] = swa_dev_add.get(key, 0) | lbit
+                swa_mix_add[key] = swa_mix_add.get(key, 0) | lbit
+            dirty[edge] = None
+            count += 1
+        for (node, g), mask in present_add.items():
+            node.present[tier][g] = node.present[tier].get(g, 0) | mask
+        for (node, g), mask in ready_add.items():
+            index.ready_masks[(node, g)] = index.ready_masks.get((node, g), 0) | mask
+        for node, mask in full_dev_add.items():
+            node.full_device_mask |= mask
+        for node, mask in full_mix_add.items():
+            node.full_mixed_mask |= mask
+        for (node, g), mask in swa_dev_add.items():
+            node.swa_device_mask[g] = node.swa_device_mask.get(g, 0) | mask
+        for (node, g), mask in swa_mix_add.items():
+            node.swa_mixed_mask[g] = node.swa_mixed_mask.get(g, 0) | mask
+        if count:
+            self._changed(tier, count)
         self._refresh_dirty_edges(tier, dirty)
         self.claim(program, path[-1], units)
 
@@ -1639,16 +1710,49 @@ class HybridRadix:
     def free_uncached(self, tier):
         return len(self.indexes[tier].unused)
 
-    def owned_blocks(self, tip, tier):
+    def set_admission_watch(self, gpu_slots: frozenset[int], watches_host: bool) -> None:
+        self._miss_watched_gpu = gpu_slots
+        self._miss_watches_host = watches_host
+
+    def clear_admission_watch(self) -> None:
+        self._miss_watched_gpu = frozenset()
+        self._miss_watches_host = False
+
+    def owned_blocks(self, tip, tier, *, include_full: bool = True):
         edge = tip.edge
+        groups = (*self.full_groups, *self.windows) if include_full else tuple(self.windows)
         while edge is not self.root:
             base = edge.start // self.stride
             stop = min(tip.units, edge.end) // self.stride - base
-            for g in (*self.full_groups, *self.windows):
+            for g in groups:
                 start = max(0, tip.units // self.stride - self.bands[g] - base) if g in self.windows else 0
                 yield from (block for block in self._arrays(edge, g, tier)[start:stop] if block is not None)
             if self.mamba and (cp := edge.sparse_checkpoints.get(tip.units)) is not None:
                 yield from (pair[tier] for pair in cp.sparse_deps.values() if pair[tier] is not None)
+            edge = edge.parent
+
+    def unbacked_owned_blocks(self, tip, *, include_full: bool = True):
+        edge = tip.edge
+        groups = (*self.full_groups, *self.windows) if include_full else tuple(self.windows)
+        while edge is not self.root:
+            base = edge.start // self.stride
+            stop = min(tip.units, edge.end) // self.stride - base
+            present0 = edge.present[0]
+            present1 = edge.present[1]
+            for g in groups:
+                start = max(0, tip.units // self.stride - self.bands[g] - base) if g in self.windows else 0
+                if stop > start:
+                    span_mask = ((1 << (stop - start)) - 1) << (base + start)
+                    unbacked = (present0.get(g, 0) & ~present1.get(g, 0)) & span_mask
+                    while unbacked:
+                        bit = unbacked & -unbacked
+                        unbacked ^= bit
+                        pos = bit.bit_length() - 1
+                        block = self._arrays(edge, g, 0)[pos - base]
+                        if block is not None:
+                            yield block
+            if self.mamba and (cp := edge.sparse_checkpoints.get(tip.units)) is not None:
+                yield from (pair[0] for pair in cp.sparse_deps.values() if pair[0] is not None and pair[1] is None)
             edge = edge.parent
 
     def acting_hot_slots(self, index):
@@ -1662,18 +1766,77 @@ class HybridRadix:
             if scale
             else frozenset()
         )
-        key = self.revision, index, scale, index.heat_revision[scale - 1] if scale else 0, refs
+        key = self.device_revision, index, scale, index.heat_revision[scale - 1] if scale else 0, refs
         if self._hot_cache is not None and self._hot_cache[0] == key:
             return self._hot_cache[1]
-        result = frozenset(
-            block.block_id
-            for ref in refs
-            for tips in (self.tips, self.prompt_tips)
-            if (tip := tips.get(ref)) is not None
-            for block in self.owned_blocks(tip, 0)
-        )
+        slots: set[int] = set()
+        for ref in refs:
+            main_tip = self.tips.get(ref)
+            if main_tip is not None:
+                slots.update(block.block_id for block in self.owned_blocks(main_tip, 0))
+            prompt_tip = self.prompt_tips.get(ref)
+            if prompt_tip is not None and prompt_tip is not main_tip:
+                include_full = main_tip is None or prompt_tip.units > main_tip.units
+                slots.update(block.block_id for block in self.owned_blocks(prompt_tip, 0, include_full=include_full))
+        result = frozenset(slots)
         self._hot_cache = key, result
         self._hot_ready = len(result & self.ready[0])
+        return result
+
+    def hard_acting_hot_slots(self, index, policy=None):
+        if policy is None or index is None or not index.scale:
+            return self.acting_hot_slots(index) if policy is None else frozenset()
+        scale = index.scale
+        refs = frozenset(
+            ref
+            for ref in index.hot[scale - 1]
+            if (ref in self.tips or ref in self.prompt_tips) and self.tree.placement.has_program(ref)
+        )
+        key = (
+            self.device_revision,
+            index,
+            scale,
+            index.heat_revision[scale - 1],
+            policy.price_epoch,
+            policy.state.revision,
+            refs,
+        )
+        now = index.now
+        if self._hard_hot_cache is not None and self._hard_hot_cache[0] == key and now < self._hard_hot_expiry:
+            return self._hard_hot_cache[1]
+        global_h = policy.state.hazard
+        tau_burst = global_h.median_gap_s()
+        slots: set[int] = set()
+        any_timed_burst = False
+        for ref in refs:
+            prog = index.factors.for_program(ref)
+            if prog is None or prog.acting_since is None:
+                in_burst = True
+            else:
+                age = max(0.0, now - prog.acting_since)
+                exposure = age if prog.open_tool_gap else 0.0
+                if prog.turns_observed >= 1:
+                    p_burst = prog.hazard.survival_prob(
+                        age, tau_burst, global_hazard=global_h, live_exposure_s=exposure
+                    )
+                else:
+                    p_burst = global_h.survival_prob(age, tau_burst, live_exposure_s=exposure)
+                in_burst = p_burst >= 0.5 - 1e-9
+                any_timed_burst |= in_burst
+            collect = self.owned_blocks if in_burst else self.unbacked_owned_blocks
+            main_tip = self.tips.get(ref)
+            if main_tip is not None:
+                args = (main_tip, 0) if in_burst else (main_tip,)
+                slots.update(block.block_id for block in collect(*args))
+            prompt_tip = self.prompt_tips.get(ref)
+            if prompt_tip is not None and prompt_tip is not main_tip:
+                include_full = main_tip is None or prompt_tip.units > main_tip.units
+                args = (prompt_tip, 0) if in_burst else (prompt_tip,)
+                slots.update(block.block_id for block in collect(*args, include_full=include_full))
+        result = frozenset(slots)
+        self._hard_hot_cache = key, result
+        self._hard_hot_expiry = now + 0.5 if any_timed_burst else float("inf")
+        self._hard_hot_ready = len(result & self.ready[0])
         return result
 
     def waiter_hot(self, request, prefix, use_mixed=False):
@@ -1770,7 +1933,13 @@ class HybridRadix:
         )
 
     def hot_ready_count(self, index, hot):
-        if self._hot_cache is not None and self._hot_cache[1] is hot and self._hot_cache[0][0] == self.revision:
+        if (
+            self._hard_hot_cache is not None
+            and self._hard_hot_cache[1] is hot
+            and self._hard_hot_cache[0][0] == self.device_revision
+        ):
+            return self._hard_hot_ready
+        if self._hot_cache is not None and self._hot_cache[1] is hot and self._hot_cache[0][0] == self.device_revision:
             return self._hot_ready
         return len(hot & self.ready[0])
 
@@ -1927,9 +2096,12 @@ class HybridRadix:
             value = 1.0
             if prog is not None and prog.acting_since is not None:
                 age = max(0.0, policy.index.now - prog.acting_since)
-                hazard = prog.hazard if prog.turns_observed >= 2 else policy.state.hazard
                 exposure = age if prog.open_tool_gap else 0.0
-                value = -expm1(-hazard.rate(age, live_exposure_s=exposure) * horizon)
+                global_h = policy.state.hazard
+                if prog.turns_observed >= 1:
+                    value = prog.hazard.survival_prob(age, horizon, global_hazard=global_h, live_exposure_s=exposure)
+                else:
+                    value = global_h.survival_prob(age, horizon, live_exposure_s=exposure)
             self._probabilities[key] = value
         return self._probabilities[key]
 
@@ -1993,6 +2165,7 @@ class HybridRadix:
             if tip.waiting and tip in self.waiting_tips:
                 self.waiting_tips.remove(tip)
             self._hot_cache = None
+            self._hard_hot_cache = None
 
     def _ancestors(self, edge):
         while edge is not self.root:
@@ -2043,6 +2216,8 @@ class HybridRadix:
                 index.revision += 1
         elif block.block_hash is not None or bid in index.pool.cached_block_hashes_by_block:
             index.pool.discard_hybrid_hash(block)
+        elif bid in index.ready or bid in index.watched or bid in index.unindexed_hashed:
+            index.classify(block)
 
     def _unbind(self, tier, binding, block, detached, dirty):
         owner, group, pos = binding
@@ -2157,25 +2332,37 @@ class HybridRadix:
         self.remove_batch(tier, (block,))
 
     def remove_batch(self, tier, blocks):
+        start_topology = self.topology_epoch
         detached, trims, sparse = set(), set(), set()
-        holes, full_runs = {}, {}
+        holes, full_runs, swa_runs = {}, {}, {}
         dirty = ({}, {})
         index = self.indexes[tier]
         group = self.full_group
+        watched_hit = False
+        miss_watched = self._miss_watched_gpu
         for block in blocks:
             if block.is_null:
                 continue
             bid = block.block_id
+            if not tier and bid in miss_watched:
+                watched_hit = True
             detached.add((tier, bid, index.generations[bid]))
             refs = self.slots[tier].get(bid, ())
             if not self.mamba and len(refs) == 1:
                 (binding,) = refs
                 edge, g, pos = binding
-                if g == group and binding not in self.replicas[tier]:
-                    self._arrays(edge, g, tier)[pos - edge.start // self.stride] = None
-                    self._forget_binding(tier, block, binding)
-                    full_runs[edge] = full_runs.get(edge, 0) | (1 << pos)
-                    continue
+                if binding not in self.replicas[tier]:
+                    if g == group:
+                        self._arrays(edge, g, tier)[pos - edge.start // self.stride] = None
+                        self._forget_binding(tier, block, binding)
+                        full_runs[edge] = full_runs.get(edge, 0) | (1 << pos)
+                        continue
+                    if g in self.windows:
+                        self._arrays(edge, g, tier)[pos - edge.start // self.stride] = None
+                        self._forget_binding(tier, block, binding)
+                        key = edge, g
+                        swa_runs[key] = swa_runs.get(key, 0) | (1 << pos)
+                        continue
             for binding in tuple(refs):
                 owner, g, pos = binding
                 self._unbind(tier, binding, block, detached, dirty)
@@ -2184,8 +2371,8 @@ class HybridRadix:
                 elif g == group:
                     holes[owner] = holes.get(owner, 0) | (1 << pos)
                     trims.add(owner)
-        # A single Full binding has no alias or replica to reindex. Publish the
-        # suffix changes once per edge, then let hash disposal reclassify blocks.
+        # A single Full or SWA binding has no alias or replica to reindex. Publish
+        # the changes once per edge, then let hash disposal reclassify blocks.
         for edge, mask in full_runs.items():
             local = edge.present[tier]
             remaining = local[group] & ~mask
@@ -2208,11 +2395,47 @@ class HybridRadix:
             holes[edge] = holes.get(edge, 0) | mask
             trims.add(edge)
             self._changed(tier, mask.bit_count())
+        for (edge, g), mask in swa_runs.items():
+            local = edge.present[tier]
+            remaining = local[g] & ~mask
+            if remaining:
+                local[g] = remaining
+            else:
+                del local[g]
+            key = edge, g
+            ready = index.ready_masks.get(key, 0) & ~mask
+            if ready:
+                index.ready_masks[key] = ready
+            else:
+                index.ready_masks.pop(key, None)
+            base = edge.start // self.stride
+            if not tier:
+                edge.swa_device_mask[g] = edge.swa_device_mask.get(g, 0) & ~(mask >> base)
+            peer = edge.present[1 - tier].get(g, 0)
+            edge.swa_mixed_mask[g] = edge.swa_mixed_mask.get(g, 0) & ~((mask & ~peer) >> base)
+            dirty[tier][edge] = None
+            self._changed(tier, mask.bit_count())
         self._orphan_worklist(holes, detached, trims, dirty)
         for cp in sparse:
             if cp.mixed_missing and not cp.storing:
                 self._drop_checkpoint(cp, detached=detached, trims=trims, dirty=dirty)
         self._finish_removal(detached, trims, dirty)
+        if not (watched_hit or (tier and self._miss_watches_host and detached)):
+            self._benign_topology_bumps += self.topology_epoch - start_topology
+        if not tier and detached:
+            removed_bids = {bid for t, bid, _ in detached if not t}
+            if (
+                (hot := self._hot_cache) is not None
+                and hot[0][0] != self.device_revision
+                and removed_bids.isdisjoint(hot[1])
+            ):
+                self._hot_cache = ((self.device_revision, *hot[0][1:]), hot[1])
+            if (
+                (hard := self._hard_hot_cache) is not None
+                and hard[0][0] != self.device_revision
+                and removed_bids.isdisjoint(hard[1])
+            ):
+                self._hard_hot_cache = ((self.device_revision, *hard[0][1:]), hard[1])
 
     def begin_writeback(self, cp, full_positions):
         token = cp, cp.generation
@@ -2314,6 +2537,8 @@ class HybridRadix:
         self._waiter_hot.clear()
         pool = self.indexes[tier].pool
         self.remove_batch(tier, (pool.blocks[slot] for slot in tuple(self.slots[tier])))
+        self._hot_cache = None
+        self._hard_hot_cache = None
         self._changed(tier)
 
 
@@ -3150,7 +3375,7 @@ class _HybridEvictionSearch:
                     lo, (local_mask & remote_mask & below & (peer_ready if want_pinned else ~peer_ready)).bit_length()
                 )
         else:
-            if group != tree.full_group or price or edge.children or tree.mamba:
+            if group != tree.full_group or price or edge.tier_children[tier] or tree.mamba:
                 return hi
             lo = max(
                 lo,
@@ -3644,6 +3869,7 @@ class HiRadix:
         if self.v8 is not None or self.pages or self.placement.current_ref is None:
             raise RuntimeError("CleanJoint V8 requires a fresh tree with an exact-generation resolver")
         self.v8 = _V8Index(self, factors, config)
+        factors.global_factors.hazard._decay = 0.99
         if config.version == "v9":
             from agentinfer.agentcache.mori.clean_joint_v9 import NativeV9
 

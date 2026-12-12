@@ -138,6 +138,46 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         self._hybrid_worker_acks = {}
         self._hybrid_pending_keys = set()
         self.hybrid_d2h_blocks = 0
+        self._host_wb_fail_state = None
+
+    def _host_writeback_plan(self, request, needed: int, covered_tokens: int, first_tokens: int = 0):
+        hybrid, pool = self.hybrid, self.cpu_block_pool
+        plan = hybrid.plan_eviction(1, needed, protected=pool.hybrid_protected, max_priority=3)
+        if plan is not None:
+            self._host_wb_fail_state = None
+            return plan
+        policy = hybrid.tree.v8.v9 if hybrid.tree.v8 is not None else None
+        if policy is None:
+            return None
+        state_key = (hybrid.revision, hybrid.valuation_revision, policy.price_epoch, pool.get_num_free_blocks())
+        if (
+            self._host_wb_fail_state is not None
+            and self._host_wb_fail_state[:4] == state_key
+            and needed >= self._host_wb_fail_state[4]
+        ):
+            return None
+        prog = policy.index.factors.for_program(request_program(request))
+        global_h = policy.state.hazard
+        if prog is not None and prog.turns_observed >= 1:
+            p_as = prog.hazard.survival_prob(0.0, policy.h_as, global_hazard=global_h)
+            p_hbm = prog.hazard.survival_prob(0.0, policy.h_hbm, global_hazard=global_h)
+        else:
+            p_as = global_h.survival_prob(0.0, policy.h_as)
+            p_hbm = global_h.survival_prob(0.0, policy.h_hbm)
+        recomp = max(0.0, policy.physical.prefill(covered_tokens) - policy.physical.prefill(first_tokens))
+        h2d = policy.physical.transfer(needed, hybrid.tree.page_size, "h2d")
+        wb_max_price = max(0.0, p_as - p_hbm) * max(0.0, recomp - h2d)
+        if wb_max_price > 0.0:
+            candidate = hybrid.plan_eviction(
+                1, needed, protected=pool.hybrid_protected, policy=policy, max_price=wb_max_price
+            )
+            if candidate is not None and candidate.price < wb_max_price:
+                plan = candidate
+        if plan is None:
+            self._host_wb_fail_state = (*state_key, needed)
+        else:
+            self._host_wb_fail_state = None
+        return plan
 
     def register_finished_partial_tail(self, *args, **kwargs) -> bool:
         # #61281: the finished running state is not a replayable partial tail.
@@ -245,7 +285,8 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
             gpu.touch(source)
             if len(source) > pool.get_num_free_blocks():
                 return
-            plan = hybrid.plan_eviction(1, len(source), protected=pool.hybrid_protected, max_priority=3)
+            first_tokens = min(i for _, i, _, _ in positions) * hybrid.tree.page_size
+            plan = self._host_writeback_plan(request, len(source), endpoint, first_tokens)
             if plan is None:
                 return
             hybrid.prepare(plan)

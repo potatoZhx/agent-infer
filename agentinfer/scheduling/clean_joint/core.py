@@ -24,19 +24,90 @@ if TYPE_CHECKING:
 
 _DEFAULT_GAP_S = 3.5
 _REFERENCE_PREFIX_TOKENS = 32_768
+_LOG_BINS = (0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, math.inf)
 
 
 class EmpiricalHazard:
     """Return events divided by at-risk person-seconds in an elapsed-time bin."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, decay: float = 0.90) -> None:
         self._spells: deque[tuple[float, bool]] = deque(maxlen=64)
+        self._decay = decay
+        self._bin_events = [0.0] * 9
+        self._bin_exposure = [0.0] * 9
+        self._log_count = 0
 
     def observe(self, seconds: float, *, returned: bool = True) -> None:
         """Close an observed tool wait or record a right-censoring boundary."""
         if not math.isfinite(seconds) or seconds < 0:
             raise ValueError("tool exposure must be finite and non-negative")
         self._spells.append((seconds, returned))
+        decay = self._decay
+        for k in range(9):
+            self._bin_events[k] *= decay
+            self._bin_exposure[k] *= decay
+            lo = _LOG_BINS[k]
+            hi = _LOG_BINS[k + 1]
+            if seconds > lo:
+                self._bin_exposure[k] += min(hi, seconds) - lo
+            if returned and lo <= seconds < hi:
+                self._bin_events[k] += 1.0
+        self._log_count += 1
+
+    def _log_rate(
+        self,
+        k: int,
+        elapsed_s: float,
+        live_exposure_s: float,
+        global_hazard: EmpiricalHazard | None,
+    ) -> float:
+        lo = _LOG_BINS[k]
+        hi = _LOG_BINS[k + 1]
+        w = max(128.0, elapsed_s) if k == 8 else min(hi - lo, max(1.0, lo))
+        live_k = max(0.0, min(hi, live_exposure_s) - lo)
+        if global_hazard is None:
+            prior_events = w / (lo + _DEFAULT_GAP_S)
+            return (self._bin_events[k] + prior_events) / (self._bin_exposure[k] + live_k + w)
+        g_rate = global_hazard._log_rate(k, elapsed_s, 0.0, None)
+        return (self._bin_events[k] + 2.0 * g_rate * w) / (self._bin_exposure[k] + live_k + 2.0 * w)
+
+    def survival_prob(
+        self,
+        elapsed_s: float,
+        horizon_s: float,
+        *,
+        global_hazard: EmpiricalHazard | None = None,
+        live_exposure_s: float = 0.0,
+    ) -> float:
+        """Piecewise multi-bin return probability over [elapsed_s, elapsed_s + horizon_s)."""
+        if horizon_s <= 0.0:
+            return 0.0
+        integral = 0.0
+        target = elapsed_s + horizon_s
+        for k in range(9):
+            start = max(elapsed_s, _LOG_BINS[k])
+            end = min(target, _LOG_BINS[k + 1])
+            if end > start:
+                integral += self._log_rate(k, start, live_exposure_s, global_hazard) * (end - start)
+        return -math.expm1(-integral)
+
+    def median_gap_s(self) -> float:
+        """Estimated global median tool gap in seconds, clamped to [0.5, 4.0]."""
+        if self._log_count < 3:
+            return 1.5
+        cum_hazard = 0.0
+        target = math.log(2.0)
+        for k in range(8):
+            lo = _LOG_BINS[k]
+            hi = _LOG_BINS[k + 1]
+            rate = self._log_rate(k, lo, 0.0, None)
+            span_h = rate * (hi - lo)
+            if cum_hazard + span_h >= target:
+                frac = (target - cum_hazard) / max(1e-12, span_h)
+                est = lo + frac * (hi - lo)
+                return min(4.0, max(0.5, est))
+            cum_hazard += span_h
+        return 4.0
 
     def rate(self, elapsed_s: float, *, live_exposure_s: float = 0.0) -> float:
         """Estimate the instantaneous return rate in 1/s using only observed exposure."""
@@ -102,7 +173,7 @@ class CleanJointProgram:
 
 @dataclass
 class CleanJointState:
-    hazard: EmpiricalHazard = field(default_factory=EmpiricalHazard)
+    hazard: EmpiricalHazard = field(default_factory=lambda: EmpiricalHazard(decay=0.99))
     active: dict[ProgramRef, int] = field(default_factory=dict)
     acting: set[ProgramRef] = field(default_factory=set)
     warm: dict[ProgramRef, int] = field(default_factory=dict)
