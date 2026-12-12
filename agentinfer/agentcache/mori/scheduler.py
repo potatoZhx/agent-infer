@@ -1745,7 +1745,13 @@ class MoriScheduler(Scheduler):
                                     break
                         needed = max(0, demand - hybrid.free_uncached(0))
                         credit = gain = 0
-                        quote = policy is not None and first and needed
+                        drain_ready = (
+                            index is not None
+                            and index.drain is not None
+                            and index.drain.child == rid
+                            and not index.drain.blockers
+                        )
+                        quote = policy is not None and first and needed and not drain_ready
                         if quote:
                             age = now - queued.queued_since if queued is not None else 0.0
                             gain = policy.physical.admission_gain(policy.remaining(request), first, width)
@@ -1757,21 +1763,37 @@ class MoriScheduler(Scheduler):
                                 hybrid.sync_waiting_tips((r, *match) for r, match in prefixes.items())
                                 synced_waiting = True
                             excluded = higher_hot | repins
-                            if any(demand >= d0 and credit <= c0 and e0 <= excluded for d0, c0, e0 in rejected_quotes):
-                                wake_at = min(wake_at, now + 4.0)
-                                break
-                            # The planner already counts unused slots at zero price.
-                            pre_plan = hybrid.plan_eviction(
-                                0,
-                                demand,
-                                protected=higher_hot,
-                                policy=policy,
-                                repins=repins,
-                                max_price=credit,
-                                quote_only=True,
-                                max_priority=None if fallback else 4,
+                            pruned = any(
+                                demand >= d0 and credit <= c0 and e0 <= excluded for d0, c0, e0 in rejected_quotes
                             )
-                            if pre_plan is None or credit <= pre_plan.price:
+                            # The planner already counts unused slots at zero price.
+                            pre_plan = (
+                                None
+                                if pruned
+                                else hybrid.plan_eviction(
+                                    0,
+                                    demand,
+                                    protected=higher_hot,
+                                    policy=policy,
+                                    repins=repins,
+                                    max_price=credit,
+                                    quote_only=True,
+                                    max_priority=None if fallback else 4,
+                                )
+                            )
+                            if pruned or pre_plan is None or credit <= pre_plan.price:
+                                if (
+                                    index is not None
+                                    and queued is not None
+                                    and now - queued.queued_since >= index.config.swap_wait_s
+                                    and index.drain is None
+                                    and cohort
+                                    and demand + transient_swa + len(repins) <= pool.num_gpu_blocks - 1
+                                ):
+                                    index.drain = DrainWitness(rid, frozenset(cohort))
+                                if pruned:
+                                    wake_at = min(wake_at, now + 4.0)
+                                    break
                                 rejected_quotes.append((demand, credit, excluded))
                                 evict_need = max(1, demand - hybrid.free_uncached(0))
                                 if pre_plan is not None:
@@ -1785,7 +1807,7 @@ class MoriScheduler(Scheduler):
                                     if gap <= dma:
                                         if host_free >= needed:
                                             needed_age = gap * running_n
-                                            wake_at = min(wake_at, max(now + 1.0, queued.queued_since + needed_age))
+                                            wake_at = min(wake_at, max(now + 2.0, queued.queued_since + needed_age))
                                         else:
                                             host_blocked = True
                                             wake_at = min(wake_at, now + 2.0)
@@ -1862,7 +1884,7 @@ class MoriScheduler(Scheduler):
         if not admitted and (selected.tokens or self.running):
             hybrid.set_admission_watch(watched_hot, watches_host)
             if has_acting_hot and policy is not None:
-                wake_at = min(wake_at, now + max(1.0, min(4.0, policy.h_hbm / 2)))
+                wake_at = min(wake_at, now + max(2.0, min(4.0, policy.h_hbm / 2)))
             expiry = index.next_heat_expiry() if index is not None else float("inf")
             # The transient quote owners bump valuation when added and removed.
             revision = (revision[0], revision[1], hybrid.valuation_revision, *revision[3:])

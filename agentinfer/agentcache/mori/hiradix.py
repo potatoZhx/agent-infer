@@ -693,21 +693,30 @@ class HybridTierIndex:
 
     def pin_changed_batch(self, blocks, *, ready):
         tree, tier = self.tree, self.tier
+        slots = tree.slots[tier]
+        replicas = tree.replicas[tier]
+        invalid = self.invalid
+        watchers = self.pool._reuse_watchers
         dirty = {}
+        delta_masks: dict[tuple[CompressedHybridNode, int], int] = {}
+        accessed_edges: dict[CompressedHybridNode, None] = {}
         for block in blocks:
-            if ready and block.block_id in self.invalid and block.block_id not in self.pool._reuse_watchers:
+            bid = block.block_id
+            if ready and bid in invalid and bid not in watchers:
                 self.pool.discard_hybrid_hash(block)
                 continue
             changed = self.classify(block, repin=not ready)
-            bindings = tree.slots[tier].get(block.block_id, ())
+            bindings = slots.get(bid, ())
             if changed and len(bindings) == 1:
                 binding = next(iter(bindings))
                 edge, group, pos = binding
-                if not isinstance(edge, HybridCheckpoint) and binding not in tree.replicas[tier]:
-                    _set_mask_bit(self.ready_masks, (edge, group), pos, ready)
+                if not isinstance(edge, HybridCheckpoint) and binding not in replicas:
+                    key = edge, group
+                    delta_masks[key] = delta_masks.get(key, 0) | (1 << pos)
                     dirty[edge] = None
                     if not ready:
-                        edge.accessed = next(tree._clock)
+                        accessed_edges.pop(edge, None)
+                        accessed_edges[edge] = None
                     continue
             for binding in bindings:
                 owner, _, _ = binding
@@ -716,7 +725,22 @@ class HybridTierIndex:
                     self.sync_binding_ready(binding)
                     dirty[edge] = None
                 if not ready:
-                    edge.accessed = next(tree._clock)
+                    accessed_edges.pop(edge, None)
+                    accessed_edges[edge] = None
+        if delta_masks:
+            ready_masks = self.ready_masks
+            if ready:
+                for key, mask in delta_masks.items():
+                    ready_masks[key] = ready_masks.get(key, 0) | mask
+            else:
+                for key, mask in delta_masks.items():
+                    updated = ready_masks.get(key, 0) & ~mask
+                    if updated:
+                        ready_masks[key] = updated
+                    else:
+                        ready_masks.pop(key, None)
+        for edge in accessed_edges:
+            edge.accessed = next(tree._clock)
         for edge in dirty:
             self.sync_frontier(edge)
 
@@ -1057,6 +1081,17 @@ class HybridRadix:
                 edge = self._split(edge, match)
             path.append(edge)
             start, parent = min(match, end), edge
+        return path
+
+    def find_path(self, keys, units):
+        """Return matched `(base_block, stop_block, edge)` spans without splitting."""
+        node, at, hstride, path = self.root, 0, self.stride, []
+        while at < units and (edge := node.children.get(keys[at])) is not None:
+            stop = self._match(keys, edge, units)
+            path.append((edge.start // hstride, stop // hstride, edge))
+            if stop < edge.end:
+                break
+            at, node = stop, edge
         return path
 
     def copies(self, tier, binding):
@@ -1461,6 +1496,8 @@ class HybridRadix:
             offset = i - edge.start // stride
             slots = self._arrays(edge, g, tier)
             binding = edge, g, i
+            if slots[offset] is block and block.block_id not in index.invalid:
+                continue
             if slots[offset] is not None or binding in replicas:
                 self._bind(edge, g, i, block, tier, dirty=dirty)
                 continue
@@ -1876,13 +1913,11 @@ class HybridRadix:
                 continue
             main_tip = self.tips.get(ref)
             if main_tip is not None:
-                slots.update(block.block_id for block in self.unbacked_owned_blocks(main_tip))
+                slots.update(block.block_id for block in self.owned_blocks(main_tip, 0))
             prompt_tip = self.prompt_tips.get(ref)
             if prompt_tip is not None and prompt_tip is not main_tip:
                 include_full = main_tip is None or prompt_tip.units > main_tip.units
-                slots.update(
-                    block.block_id for block in self.unbacked_owned_blocks(prompt_tip, include_full=include_full)
-                )
+                slots.update(block.block_id for block in self.owned_blocks(prompt_tip, 0, include_full=include_full))
         result = frozenset(slots)
         if self._hard_hot_cache is not None and self._hard_hot_cache[1] == result:
             result = self._hard_hot_cache[1]

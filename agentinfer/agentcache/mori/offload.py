@@ -241,28 +241,27 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
             return True
         if self.slot_bytes > self.writeback_bytes:
             return False
-        p3_state = (hybrid.revision, hybrid.valuation_revision, pool.get_num_free_blocks(), pool.hybrid_protected)
+        p3_state = (hybrid.revision, hybrid.valuation_revision, hybrid.indexes[1].revision, pool.hybrid_protected)
         retained_free = sum(block.ref_cnt == 0 for block in retained)
         bound = len(source) + retained_free
+        fail_key = (id(checkpoint), len(source), retained_free)
         if (
             self._host_p3_fail_state is not None
             and self._host_p3_fail_state[:4] == p3_state
-            and len(source) >= self._host_p3_fail_state[4]
+            and (len(source) >= self._host_p3_fail_state[4] or fail_key in self._host_p3_fail_state[5])
         ):
             return False
         retained_refs = {block.block_id: (block, block.ref_cnt) for block in retained}
         source_refs = {block.block_id: (block, block.ref_cnt) for block in source}
         guard = None
         destination = None
+        p3_failed = False
         try:
             pool.touch(retained)
             gpu.touch(source)
             plan = hybrid.plan_eviction(1, len(source), protected=pool.hybrid_protected, max_priority=3)
             if plan is None:
-                if self._host_p3_fail_state is None or self._host_p3_fail_state[:4] != p3_state:
-                    self._host_p3_fail_state = (*p3_state, bound)
-                else:
-                    self._host_p3_fail_state = (*p3_state, min(bound, self._host_p3_fail_state[4]))
+                p3_failed = True
                 return False
             self._host_p3_fail_state = None
             self._host_wb_fail_state = None
@@ -280,6 +279,23 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
                 gpu.free_blocks(
                     block for block, refs in reversed(source_refs.values()) for _ in range(block.ref_cnt - refs)
                 )
+            if p3_failed:
+                post_state = (
+                    hybrid.revision,
+                    hybrid.valuation_revision,
+                    hybrid.indexes[1].revision,
+                    pool.hybrid_protected,
+                )
+                if self._host_p3_fail_state is None or self._host_p3_fail_state[:4] != p3_state:
+                    self._host_p3_fail_state = (*post_state, bound, {fail_key})
+                else:
+                    failed_keys = self._host_p3_fail_state[5]
+                    failed_keys.add(fail_key)
+                    self._host_p3_fail_state = (
+                        *post_state,
+                        min(bound, self._host_p3_fail_state[4]),
+                        failed_keys,
+                    )
         for (g, i), block in zip(locate, destination, strict=True):
             host_tables[g][i] = block
         job = HybridWriteback(
@@ -294,8 +310,23 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         if request_program(request) in hybrid.tree.forced_cold_programs or self.slot_bytes > self.writeback_bytes:
             return
         pool, gpu = self.cpu_block_pool, self._gpu_block_pool
+        spans = hybrid.find_path(request.block_hashes, endpoint // hybrid.hash_size)
+        n_spans = len(spans)
+        host_invalid = hybrid.indexes[1].invalid
+        span_idx = 0
         source, positions, retained = [], [], []
         for g, i, block in entries:
+            if span_idx >= n_spans or i < spans[span_idx][0]:
+                span_idx = 0
+            while span_idx < n_spans and i >= spans[span_idx][1]:
+                span_idx += 1
+            if span_idx < n_spans and spans[span_idx][0] <= i:
+                base_i, _, edge = spans[span_idx]
+                if (edge.present[1].get(g, 0) >> i) & 1:
+                    copy = hybrid._arrays(edge, g, 1)[i - base_i]
+                    if copy is not None and copy.block_id not in host_invalid:
+                        retained.append(copy)
+                        continue
             key, tokens = hybrid.block_key(request.block_hashes, g, i)
             copy = pool.get_exact_cached_block(request.block_hashes[tokens // hybrid.hash_size - 1], g, tokens)
             if copy is not None:

@@ -445,6 +445,60 @@ class MoriKVCacheManager(KVCacheManager):
             self._swa_retirement.append((manager, retire))
             manager.remove_skipped_blocks = retire_confirmed
 
+    def _swa_publish_entries(self, request, tables, start, end, spans):
+        hybrid = self.hiradix.hybrid
+        groups = (*hybrid.full_groups, *hybrid.sparse_groups)
+        sparse_floors = {g: end - hybrid.bands[g] for g in hybrid.sparse_groups}
+        invalid0 = hybrid.indexes[0].invalid
+        n_spans = len(spans)
+        s_idx = 0
+        for i in range(start, end):
+            while s_idx < n_spans and i >= spans[s_idx][1]:
+                s_idx += 1
+            span = spans[s_idx] if s_idx < n_spans and spans[s_idx][0] <= i else None
+            for g in groups:
+                table = tables[g]
+                cand = table[i] if i < len(table) else None
+                if cand is None or cand.is_null:
+                    if (floor := sparse_floors.get(g)) is not None and i < floor:
+                        continue
+                elif span is not None:
+                    base_i, _, edge = span
+                    if (
+                        hybrid._arrays(edge, g, 0)[i - base_i] is cand
+                        and cand.block_id not in invalid0
+                        and cand.block_hash is not None
+                    ):
+                        continue
+                if (block := self._swa_block(request, tables, g, i)) is not None:
+                    yield g, i, block
+
+    def _swa_writeback_entries(self, request, tables, u, spans):
+        hybrid = self.hiradix.hybrid
+        invalid0 = hybrid.indexes[0].invalid
+        n_spans = len(spans)
+        for g in (*hybrid.sparse_groups, *hybrid.full_groups):
+            table = tables[g]
+            tlen = len(table)
+            s_idx = 0
+            for i in range(max(0, u - hybrid.bands.get(g, u)), u):
+                while s_idx < n_spans and i >= spans[s_idx][1]:
+                    s_idx += 1
+                if i < tlen:
+                    cand = table[i]
+                    if (
+                        not cand.is_null
+                        and s_idx < n_spans
+                        and spans[s_idx][0] <= i
+                        and hybrid._arrays(spans[s_idx][2], g, 0)[i - spans[s_idx][0]] is cand
+                        and cand.block_id not in invalid0
+                        and cand.block_hash is not None
+                    ):
+                        yield g, i, cand
+                        continue
+                if (block := self._swa_block(request, tables, g, i)) is not None:
+                    yield g, i, block
+
     def _confirm_swa(self, request, processed, *, restored=False):
         tree, rid = self.hiradix, request.request_id
         hybrid, stride = tree.hybrid, tree.page_size
@@ -495,13 +549,13 @@ class MoriKVCacheManager(KVCacheManager):
                 if mask:
                     self.block_pool.cache_full_blocks(request, tables[g], start, stop, stride, g, block_mask=mask)
                 manager.num_cached_block[rid] = max(manager.num_cached_block.get(rid, 0), stop)
-            entries = (
-                (g, i, block)
-                for i in range(start, end)
-                for g in (*hybrid.full_groups, *hybrid.sparse_groups)
-                if (block := self._swa_block(request, tables, g, i)) is not None
+            spans = hybrid.find_path(request.block_hashes, endpoint // hybrid.hash_size)
+            hybrid.publish_swa(
+                request.block_hashes,
+                endpoint,
+                self._swa_publish_entries(request, tables, start, end, spans),
+                program=program,
             )
-            hybrid.publish_swa(request.block_hashes, endpoint, entries, program=program)
             hybrid.confirmed[rid] = endpoint
 
         if need_prompt_tip:
@@ -511,13 +565,10 @@ class MoriKVCacheManager(KVCacheManager):
         for crossed, bit, boundary in ((at_prompt, 1, backup_prompt), (at_finish, 2, endpoint)):
             if crossed:
                 u = boundary // stride
-                entries = (
-                    (g, i, block)
-                    for g in (*hybrid.sparse_groups, *hybrid.full_groups)
-                    for i in range(max(0, u - hybrid.bands.get(g, u)), u)
-                    if (block := self._swa_block(request, tables, g, i)) is not None
+                wb_spans = hybrid.find_path(request.block_hashes, boundary // hybrid.hash_size)
+                controller.queue_swa_writeback(
+                    request, boundary, self._swa_writeback_entries(request, tables, u, wb_spans)
                 )
-                controller.queue_swa_writeback(request, boundary, entries)
                 milestones |= bit
         if at_prompt or at_finish or need_prompt_tip:
             self._swa_milestones[rid] = milestones

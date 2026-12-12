@@ -4480,10 +4480,10 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     index.changed(ref_u, prog_u)
 
     assert b_gpu | u_gpu == hybrid.acting_hot_slots(index)
-    assert u_gpu == hybrid.hard_acting_hot_slots(index, policy)
+    assert b_gpu | u_gpu == hybrid.hard_acting_hot_slots(index, policy)
     prog_b.acting_since = now - 0.6
     index.changed(ref_b, prog_b)
-    assert u_gpu == hybrid.hard_acting_hot_slots(index, policy)
+    assert b_gpu | u_gpu == hybrid.hard_acting_hot_slots(index, policy)
     prog_b.acting_since = now - 20.0
     index.changed(ref_b, prog_b)
     assert b_gpu | u_gpu == hybrid.acting_hot_slots(index)
@@ -5045,3 +5045,128 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     hyg16.prepare(opt16)
     blks16 = mg16.block_pool.get_new_blocks(1200)
     assert len({b.block_id for b in blks16}) == 1200
+
+    # 12. v2.9 checks: m17 _host_p3_fail_state retry hit + invalidation, m18 _confirm_swa + pin_changed_batch speed/parity,
+    # m19 DrainWitness quote starvation + drain_ready bypass.
+    m17, c17 = hybrid_engine("qwen", capacity=160, host_pages=40)
+    o17 = configure_owner(m17, c17)
+    hy17, ctrl17 = o17.tree_cache.hybrid, c17.scheduler_manager
+    h17_p4 = hybrid_request("h17-p4", 784 * 25 + 1, offset=100)
+    ref17_p4 = bind_program(o17.tree_cache, h17_p4, "h17-p4-prog")
+    gate_6_seed(hy17, h17_p4, 1, [(0, pos) for pos in range(25)] + [(g, 24) for g in hy17.sparse_groups], checkpoint=25)
+    hy17.claim(ref17_p4, hy17.insert(h17_p4.block_hashes, 25)[-1], 25 * hy17.stride)
+    h17_p1 = hybrid_request("h17-p1", 784 * 1 + 1, offset=1000)
+    gate_6_seed(hy17, h17_p1, 1, [(0, 0)] + [(g, 0) for g in hy17.sparse_groups], checkpoint=1)
+    r17_a = hybrid_request("r17-a", 784 * 12 + 1, offset=2000)
+    finish_checkpoint(m17, r17_a)
+    cp17_a = hy17.probe(r17_a.block_hashes, 784 * 12).mixed
+    tabs17_a = tuple(m17.get_blocks(r17_a.request_id).blocks[g][:12] for g in range(len(hy17.managers)))
+    gate_6_seed(hy17, r17_a, 1, [(0, pos) for pos in range(6)], checkpoint=None)
+    with monkeypatch.context() as patch_setup17:
+        patch_setup17.setattr(ctrl17, "queue_hybrid_checkpoint", lambda *args, **kwargs: False)
+        r17_b = hybrid_request("r17-b", 784 * 6 + 1, offset=5000)
+        finish_checkpoint(m17, r17_b)
+        r17_c = hybrid_request("r17-c", 784 * 12 + 1, offset=7000)
+        finish_checkpoint(m17, r17_c)
+    cp17_b = hy17.probe(r17_b.block_hashes, 784 * 6).mixed
+    tabs17_b = tuple(m17.get_blocks(r17_b.request_id).blocks[g][:6] for g in range(len(hy17.managers)))
+    cp17_c = hy17.probe(r17_c.block_hashes, 784 * 12).mixed
+    tabs17_c = tuple(m17.get_blocks(r17_c.request_id).blocks[g][:12] for g in range(len(hy17.managers)))
+    extra17 = hy17.indexes[1].pool.get_new_blocks(len(hy17.indexes[1].unused))
+    ctrl17._host_p3_fail_state = None
+    assert not ctrl17.queue_hybrid_checkpoint(r17_a, cp17_a, tabs17_a)
+    assert ctrl17._host_p3_fail_state is not None and ctrl17._host_p3_fail_state[4] == 15
+    c17_calls = []
+    orig_plan17 = hy17.plan_eviction
+
+    def spy_plan17(*args, **kwargs):
+        c17_calls.append(args[1])
+        return orig_plan17(*args, **kwargs)
+
+    rev17_before = hy17.indexes[1].revision
+    with monkeypatch.context() as patch17:
+        patch17.setattr(hy17, "plan_eviction", spy_plan17)
+        # Retrying same checkpoint must hit O(1) cache without bumping Host index revision.
+        assert not ctrl17.queue_hybrid_checkpoint(r17_a, cp17_a, tabs17_a)
+        assert not ctrl17.queue_hybrid_checkpoint(r17_c, cp17_c, tabs17_c)
+        assert not c17_calls
+        assert hy17.indexes[1].revision == rev17_before
+        assert ctrl17.queue_hybrid_checkpoint(r17_b, cp17_b, tabs17_b)
+        assert c17_calls == [9]
+    # Freeing a Host block invalidates any subsequent fail cache entry cleanly.
+    hy17.indexes[1].pool.free_blocks(extra17[:1])
+
+    m18, c18 = hybrid_engine("gemma", capacity=35000, host_pages=12000, window=64, max_len=90000)
+    hy18, ctrl18 = m18.hiradix.hybrid, c18.scheduler_manager
+    r18_src = hybrid_request("g18-src", 5000 * 16 + 1, offset=100, output=16)
+    end18 = finish_checkpoint(m18, r18_src)
+    assert end18 == 5000 * 16
+    drain_writes(ctrl18)
+    m18.free(r18_src)
+    r18_hit = hybrid_request("g18-hit", 5010 * 16 + 1, offset=100, output=16)
+    prefix18 = hy18.lookup(r18_hit)
+    assert prefix18.L == 5000 * 16
+    offer18 = m18.hybrid_offer(r18_hit)
+    assert offer18.local == 5000 * 16
+    assert (
+        m18.allocate_slots(r18_hit, 10 * 16, num_new_computed_tokens=prefix18.L, new_computed_blocks=offer18.native)
+        is not None
+    )
+    r18_hit.num_computed_tokens = 5010 * 16
+    t18_0 = perf_counter_ns()
+    m18.confirm_hiradix(r18_hit, 5010 * 16)
+    confirm_ms18 = (perf_counter_ns() - t18_0) / 1e6
+    assert confirm_ms18 < 25.0
+    r18_check = hybrid_request("g18-check", 5010 * 16 + 1, offset=100, output=16)
+    assert hy18.lookup(r18_check).L == 5010 * 16
+    assert sum(len(job.source) for job in ctrl18._hybrid_writes) < 200
+    drain_writes(ctrl18)
+    m18.free(r18_hit)
+    idx18 = hy18.indexes[0]
+    for edge18, g18 in tuple(idx18.ready_masks):
+        expected_mask18 = 0
+        for pos18 in range(edge18.start // hy18.stride, edge18.end // hy18.stride):
+            if any(blk.block_id in idx18.ready for blk in hy18.copies(0, (edge18, g18, pos18))):
+                expected_mask18 |= 1 << pos18
+        assert idx18.ready_masks.get((edge18, g18), 0) == expected_mask18
+
+    m19, c19 = hybrid_engine("qwen", capacity=120, host_pages=120)
+    o19 = configure_owner(m19, c19)
+    hy19, pol19 = o19.tree_cache.hybrid, o19.tree_cache.v8.v9
+    idx19_v8 = o19.tree_cache.v8
+    pol19.physical.page_bytes = c19.slot_bytes
+    for _ in range(5):
+        idx19_v8.factors.global_factors.hazard.observe(0.5)
+        idx19_v8.factors.global_factors.hazard.observe(25.0)
+    idx19_v8.factors.global_factors.hazard.observe(600.0, returned=False)
+    now19 = monotonic()
+    idx19_v8.now = now19
+    run19 = hybrid_request("run19", 784 * 2 + 1, offset=100, output=16)
+    start_hybrid_resident(o19, run19, run19.num_prompt_tokens)
+    holder19 = hybrid_request("holder19", 784 * 30 + 1, offset=1000)
+    ref19 = bind_program(o19.tree_cache, holder19, "holder19-prog")
+    gate_6_seed(
+        hy19, holder19, 0, [(0, pos) for pos in range(30)] + [(g, 29) for g in hy19.sparse_groups], checkpoint=30
+    )
+    hy19.claim(ref19, hy19.insert(holder19.block_hashes, 30)[-1], 30 * hy19.stride)
+    prog19 = SimpleNamespace(
+        acting_since=now19 - 0.1,
+        native_acting=True,
+        turns_observed=3,
+        hazard=idx19_v8.factors.global_factors.hazard,
+        open_tool_gap=True,
+        last_tokens=784 * 30,
+        hold_s=6.0,
+    )
+    idx19_v8.factors.set_program_factors(ref19, prog19)
+    idx19_v8.changed(ref19, prog19)
+    m19.block_pool.get_new_blocks(max(0, len(hy19.indexes[0].unused) - 6))
+    w19 = hybrid_request("w19-starved", 784 * 12 + 1, offset=9000, output=2)
+    enqueue_hybrid_waiter(o19, w19)
+    pol19.state.enqueue(w19.request_id, now19 - idx19_v8.config.swap_wait_s - 5.0, None)
+    assert idx19_v8.drain is None
+    assert w19.request_id not in o19.schedule().num_scheduled_tokens
+    assert idx19_v8.drain == DrainWitness(w19.request_id, frozenset({run19.request_id}))
+    o19.finish_requests([run19.request_id], RequestStatus.FINISHED_STOPPED)
+    assert w19.request_id in o19.schedule().num_scheduled_tokens
+    assert idx19_v8.drain is None
