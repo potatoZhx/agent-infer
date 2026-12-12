@@ -4474,13 +4474,16 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
 
     assert b_gpu | u_gpu == hybrid.acting_hot_slots(index)
     assert b_gpu | u_gpu == hybrid.hard_acting_hot_slots(index, policy)
-    prog_b.acting_since = now - 4.0
+    prog_b.acting_since = now - 0.6
+    index.changed(ref_b, prog_b)
+    assert b_gpu | u_gpu == hybrid.hard_acting_hot_slots(index, policy)
+    prog_b.acting_since = now - 20.0
     index.changed(ref_b, prog_b)
     assert b_gpu | u_gpu == hybrid.acting_hot_slots(index)
     hard_aged = hybrid.hard_acting_hot_slots(index, policy)
     assert u_gpu <= hard_aged and b_gpu.isdisjoint(hard_aged)
 
-    # 3. Ski-Rental Wait Credit: cold turn0 and Host-warm displace aged backed P3, never P4 cliff.
+    # 3. Uncapped Ski-Rental Wait Credit + strictly future wake_at (>= now + 1.0).
     manager3, conn3 = hybrid_engine("gemma", capacity=80, host_pages=80)
     owner3 = configure_owner(manager3, conn3)
     tree3 = owner3.tree_cache
@@ -4498,7 +4501,7 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     gate_6_seed(hy3, backed_req, 1, entries3)
     hy3.claim(ref3, hy3.insert(backed_req.block_hashes, 5)[-1], 5)
     prog3 = SimpleNamespace(
-        acting_since=monotonic() - 10.0,
+        acting_since=monotonic() - 20.0,
         native_acting=True,
         turns_observed=3,
         hazard=tree3.v8.factors.global_factors.hazard,
@@ -4514,7 +4517,29 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     pol3.state.enqueue(cold_w.request_id, monotonic() - 60.0, None)
     assert cold_w.request_id in owner3.schedule().num_scheduled_tokens
 
-    # 4. Scale-aware _hybrid_waiting_key: Host-warm beats cold; shorter rem wins within tier.
+    # Strictly future wake_at even when rejected with stale queued_since; Host-warm local==0 excluded from pending_hot.
+    manager3b, conn3b = hybrid_engine("qwen", capacity=120, host_pages=120)
+    owner3b = configure_owner(manager3b, conn3b)
+    tree3b = owner3b.tree_cache
+    hy3b, pool3b, pol3b = tree3b.hybrid, manager3b.block_pool, tree3b.v8.v9
+    pol3b.physical.page_bytes = conn3b.slot_bytes
+    run3b = hybrid_request("run3b", 784 * 2 + 1, offset=100, output=16)
+    start_hybrid_resident(owner3b, run3b, run3b.num_prompt_tokens)
+    live_unbacked = hybrid_request("live-p4", 784 * 20 + 1, offset=1000)
+    bind_program(tree3b, live_unbacked, "live-p4-prog")
+    finish_checkpoint(manager3b, live_unbacked)
+    pool3b.get_new_blocks(max(0, len(hy3b.indexes[0].unused) - 10))
+    now3b = monotonic()
+    tree3b.v8.now = now3b
+    w_aged = hybrid_request("w-aged", 784 * 40 + 1, offset=5000, output=1)
+    enqueue_hybrid_waiter(owner3b, w_aged)
+    pol3b.state.enqueue(w_aged.request_id, now3b - 60.0, None)
+    owner3b.schedule()
+    if hy3b.admission_miss is not None:
+        assert hy3b.admission_miss[2] >= now3b + 1.0 - 0.1
+
+    # 4. Scale-aware _hybrid_waiting_key: HBM-hit > Host-warm > cold; aged cold >= 2*h_hbm promotes ahead of fresh Host-warm.
+    tree3.v8.now = monotonic()
     k_warm = owner3._hybrid_waiting_key(
         hybrid_request("w", 256, offset=8000), HybridPrefix(0, 128, 0), tree3.v8, use_mixed=True
     )
@@ -4524,13 +4549,16 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     k_cold_long = owner3._hybrid_waiting_key(
         hybrid_request("c2", 256, offset=8200), HybridPrefix(0, 0, 0), tree3.v8, use_mixed=False
     )
+    k_cold_aged = hybrid_request("c3-aged", 512, offset=8250)
+    pol3.state.enqueue(k_cold_aged.request_id, tree3.v8.now - 2.0 * pol3.h_hbm - 1.0, None)
+    k_cold_aged_key = owner3._hybrid_waiting_key(k_cold_aged, HybridPrefix(0, 0, 0), tree3.v8, use_mixed=False)
     k_hbm_short = owner3._hybrid_waiting_key(
         hybrid_request("h1", 128, offset=8300), HybridPrefix(64, 64, 64), tree3.v8, use_mixed=False
     )
     k_hbm_long = owner3._hybrid_waiting_key(
         hybrid_request("h2", 256, offset=8400), HybridPrefix(64, 64, 64), tree3.v8, use_mixed=False
     )
-    assert k_hbm_short < k_hbm_long < k_warm < k_cold_short < k_cold_long
+    assert k_hbm_short < k_hbm_long < k_cold_aged_key < k_warm < k_cold_short < k_cold_long
 
     # 5. Causal Q90 output reserve drops below static 4096 while policy=None matches prefill_output_reserve.
     long_req = hybrid_request("out", 64, offset=9000, output=4096)
@@ -4622,3 +4650,64 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     hy7.set_admission_watch(frozenset(), False)
     hy7.remove_batch(0, cold_dec.values())
     assert hy7.admission_epoch == ep
+
+    # 8. v2.5: edge.accessed > 0 & _split inheritance, Host remove_batch(1,...) keeps admission_epoch,
+    #    _batch_unbacked_zero_tail exactness & SWA/Full parity, pending_hot cap=2, and transient_swa headroom.
+    edge_p = hy7.insert(r_parent.block_hashes, 4)[-1]
+    assert edge_p.accessed > 0
+    saved_acc = edge_p.accessed
+    split_hashes = list(r_c1.block_hashes)
+    split_hashes[2] = hybrid_request("split-k", 16 + 1, offset=7777).block_hashes[0]
+    hy7.insert(split_hashes, 3)
+    assert edge_p.parent.accessed == saved_acc
+    host_cold = gate_6_seed(hy7, hybrid_request("host-cold", 16 + 1, offset=6000), 1, [(0, 0)])
+    hy7.set_admission_watch(frozenset(), True)
+    ep_host = hy7.admission_epoch
+    hy7.remove_batch(1, host_cold.values())
+    assert hy7.admission_epoch == ep_host
+
+    # _batch_unbacked_zero_tail exactness against BruteHybridEvictionSearch on dead SWA+Full unbacked tail.
+    m8, c8 = hybrid_engine("gemma", capacity=128, host_pages=256, window=3)
+    o8 = configure_owner(m8, c8)
+    hy8, p8 = o8.tree_cache.hybrid, o8.tree_cache.v8.v9
+    r8 = hybrid_request("dead-swa-tail", 16 * 16 + 1, offset=100)
+    gate_6_seed(hy8, r8, 1, swa_band_entries(hy8, 16))
+    hy8.indexes[1].pool.get_new_blocks(len(hy8.indexes[1].unused))
+    for cnt in (1, 7, 18, 60):
+        brute8 = BruteHybridEvictionSearch(hy8, 1, frozenset(), frozenset(), p8)
+        opt8 = _HybridEvictionSearch(hy8, 1, frozenset(), frozenset(), p8)
+        assert opt8.run(cnt) == brute8.run(cnt)
+        assert (opt8.selected, opt8.bundles, opt8.price) == (brute8.selected, brute8.bundles, brute8.price)
+
+    # pending_hot caps HBM-hit waiters at 2 and skips Host-warm (local == 0), letting cold admit when slack > 0.
+    m9, c9 = hybrid_engine("qwen", capacity=120, host_pages=120)
+    o9 = configure_owner(m9, c9)
+    t9 = o9.tree_cache
+    hy9, pol9 = t9.hybrid, t9.v8.v9
+    pol9.physical.page_bytes = c9.slot_bytes
+    for i in range(4):
+        src9 = hybrid_request(f"warm-src-{i}", 784 * 5 + 1, offset=100 + i * 1000)
+        finish_checkpoint(m9, src9)
+        drain_writes(c9.scheduler_manager)
+        blks9 = {b.block_id for grp in m9.get_blocks(src9.request_id).blocks for b in grp if not b.is_null}
+        m9.free(src9)
+        hy9.indexes[0].pool.evict_blocks(blks9)
+    # Seed 4 Host-warm waiters (local==0) blocked on P4 while 1 cold waiter admits when free room covers cold+1 SWA.
+    for i in range(4):
+        w9 = hybrid_request(f"warm-w-{i}", 784 * 5 + 1, offset=100 + i * 1000, output=1)
+        enqueue_hybrid_waiter(o9, w9)
+        pol9.state.enqueue(w9.request_id, monotonic() - 0.1, None)
+    r9_live = hybrid_request("live-p4-9", 784 * 50 + 1, offset=20000)
+    bind_program(t9, r9_live, "live-p4-9-prog")
+    finish_checkpoint(m9, r9_live)
+    hy9.indexes[0].pool.get_new_blocks(max(0, len(hy9.indexes[0].unused) - 8))
+    cold9 = hybrid_request("cold-w9", 784 * 2 + 1, offset=30000, output=1)
+    enqueue_hybrid_waiter(o9, cold9)
+    pol9.state.enqueue(cold9.request_id, monotonic() - 10.0, None)
+    assert cold9.request_id in o9.schedule().num_scheduled_tokens
+    n_pages_r8 = (r8.num_tokens + o8.tree_cache.page_size - 1) // o8.tree_cache.page_size
+    hy8_bands = o8.tree_cache.hybrid.bands[1] + 1
+    assert (
+        o8._hybrid_slots(r8, r8.num_prompt_tokens)
+        == min(n_pages_r8, hy8_bands) * len(o8.tree_cache.hybrid.windows) + n_pages_r8
+    )

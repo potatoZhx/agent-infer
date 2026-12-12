@@ -1639,21 +1639,25 @@ class MoriScheduler(Scheduler):
                 watermark = 0 if fallback else manager.watermark_blocks
                 ready = hybrid.ready[0]
                 skipped_hot = frozenset()
+                skipped_is_hbm = False
                 pending_hot = []
+                skipped_hbm = 0
                 synced_waiting = False
                 rejected_quotes = {}
                 for request in sorted(keys, key=keys.__getitem__):
                     # Reaching this candidate means the previous one was skipped.
-                    if not fallback and skipped_hot:
+                    if not fallback and skipped_hot and skipped_is_hbm and skipped_hbm < 2:
                         pending_hot.append(skipped_hot)
+                        skipped_hbm += 1
                     waiter_hot = skipped_hot = hot_by_request[request]
+                    prefix, use_mixed = prefixes.get(request, (None, False))
+                    skipped_is_hbm = (prefix is not None and prefix.L > 0) or request.num_computed_tokens > 0
                     rid = request.request_id
                     if request in failed or rid not in claims and slots >= self.max_num_active_reqs:
                         continue
                     if request.num_tokens + self.num_sampled_tokens_per_step > self.max_model_len:
                         self.failed_decodes.add(rid)
                         continue
-                    prefix, use_mixed = prefixes.get(request, (None, False))
                     if prefix is None:
                         full_demand = self._hybrid_outstanding(request, policy)
                     else:
@@ -1669,7 +1673,21 @@ class MoriScheduler(Scheduler):
                     attempted = False
                     while True:
                         demand = max(0, full_demand - len(waiter_hot))
-                        room_for_hot = pool.get_num_free_blocks() - (resident + demand + len(repins) + watermark)
+                        transient_swa = 0
+                        if not fallback and not hybrid.mamba and hybrid.windows:
+                            matched = (
+                                prefix.T
+                                if (prefix is not None and use_mixed)
+                                else (prefix.L if prefix is not None else request.num_computed_tokens)
+                            )
+                            chunk_toks = min(limit, max(0, request.num_prompt_tokens - matched))
+                            if chunk_toks > 0:
+                                for g in hybrid.windows:
+                                    bs = hybrid.managers[g].block_size
+                                    transient_swa += max(0, (chunk_toks + bs - 1) // bs - (hybrid.bands[g] + 1))
+                        room_for_hot = pool.get_num_free_blocks() - (
+                            resident + demand + transient_swa + len(repins) + watermark
+                        )
                         slack = room_for_hot
                         if slack >= 0:
                             for blocked_hot in pending_hot:
@@ -1689,7 +1707,7 @@ class MoriScheduler(Scheduler):
                                 and now - queued.queued_since >= index.config.swap_wait_s
                                 and index.drain is None
                                 and cohort
-                                and demand + len(repins) <= pool.num_gpu_blocks - 1
+                                and demand + transient_swa + len(repins) <= pool.num_gpu_blocks - 1
                             ):
                                 index.drain = DrainWitness(rid, frozenset(cohort))
                             break
@@ -1711,10 +1729,8 @@ class MoriScheduler(Scheduler):
                         if quote:
                             age = now - queued.queued_since if queued is not None else 0.0
                             gain = policy.physical.admission_gain(policy.remaining(request), first, width)
-                            host_free = tree.host.pool.get_num_free_blocks()
-                            dma = sum(policy.physical.transfer(needed, tree.page_size, d) for d in ("h2d", "d2h"))
-                            n_act = max(1, len(self.running) + len(remaining) + len(index.hot[1]))
-                            wait_credit = min(dma, age / n_act) if (slack >= 0 and host_free >= needed) else 0.0
+                            running_n = max(1, len(self.running))
+                            wait_credit = age / running_n if slack >= 0 else 0.0
                             credit = gain + wait_credit
                             if not fallback and not synced_waiting:
                                 hybrid.sync_waiting_tips((r, *match) for r, match in prefixes.items())
@@ -1736,15 +1752,9 @@ class MoriScheduler(Scheduler):
                             )
                             if pre_plan is None or credit <= pre_plan.price:
                                 rejected.append((demand, credit))
-                                if (
-                                    queued is not None
-                                    and pre_plan is not None
-                                    and slack >= 0
-                                    and host_free >= needed
-                                    and pre_plan.price <= gain + dma
-                                ):
-                                    needed_age = max(0.05, (pre_plan.price - gain) * n_act)
-                                    wake_at = min(wake_at, queued.queued_since + needed_age)
+                                if queued is not None and pre_plan is not None and slack >= 0:
+                                    needed_age = max(0.0, (pre_plan.price - gain) * running_n)
+                                    wake_at = min(wake_at, max(now + 1.0, queued.queued_since + needed_age))
                                 else:
                                     wake_at = min(wake_at, now + 4.0)
                                 break
@@ -1763,6 +1773,7 @@ class MoriScheduler(Scheduler):
                                 synced_waiting = False
                                 rejected_quotes.clear()
                                 hot_by_request[request] = waiter_hot = skipped_hot = validated_hot
+                                skipped_is_hbm = offer.local > 0 or request.num_computed_tokens > 0
                                 repins = {bid for bid in waiter_hot if not pool.blocks[bid].ref_cnt}
                                 continue
                         pool.hybrid_protected = higher_hot
@@ -1812,7 +1823,7 @@ class MoriScheduler(Scheduler):
         if not admitted and (selected.tokens or self.running):
             hybrid.set_admission_watch(watched_hot, watches_host)
             if has_acting_hot and policy is not None:
-                wake_at = min(wake_at, now + max(0.5, min(2.0, policy.state.hazard.median_gap_s())))
+                wake_at = min(wake_at, now + max(1.0, min(4.0, policy.h_hbm / 2)))
             expiry = index.next_heat_expiry() if index is not None else float("inf")
             # The transient quote owners bump valuation when added and removed.
             revision = (revision[0], revision[1], hybrid.valuation_revision, *revision[3:])
@@ -1828,7 +1839,7 @@ class MoriScheduler(Scheduler):
         width = sum(not r.is_prefill_chunk for r in self.running)
         return claims, sum(claims.values()), len(claims) + self.num_waiting_for_streaming_input, first, width
 
-    def _hybrid_waiting_key(self, request, prefix, index, *, holding=(), use_mixed=False):
+    def _hybrid_waiting_key(self, request, prefix, index, *, holding=(), use_mixed=False, policy=None):
         assert not use_mixed or prefix.T > prefix.L
         local = request.num_computed_tokens if prefix is None else prefix.L
         turns = 0
@@ -1840,11 +1851,15 @@ class MoriScheduler(Scheduler):
         if holds_kv or local:
             tier = 0 if holds_kv else 1
             rem = max(0, request.num_prompt_tokens - local)
-            return (not drain_head, tier, rem, -(local // page_size), -turns, request.arrival_time)
+            return (not drain_head, tier, 0, rem, -(local // page_size), -turns, request.arrival_time)
         if use_mixed:
             rem = max(0, request.num_prompt_tokens - prefix.T)
-            return (not drain_head, 2, -turns, rem, -(prefix.T // page_size), request.arrival_time)
-        return (not drain_head, 3, -turns, request.num_prompt_tokens, 0, request.arrival_time)
+            return (not drain_head, 2, 1, -turns, rem, -(prefix.T // page_size), request.arrival_time)
+        pol = policy if policy is not None else (index.v9 if index is not None else None)
+        if index is not None and pol is not None and (queued := pol.state.queued.get(request.request_id)) is not None:
+            if (index.now - queued.queued_since) >= 2.0 * pol.h_hbm:
+                return (not drain_head, 2, 0, request.arrival_time, -turns, 0, request.arrival_time)
+        return (not drain_head, 3, 1, -turns, request.num_prompt_tokens, 0, request.arrival_time)
 
     def _schedule_batch(self, chunked, decode, waiting, holding, throttle_prefills):
         tree = self.tree_cache
