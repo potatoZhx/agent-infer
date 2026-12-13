@@ -34,7 +34,13 @@ from agentinfer.agentcache.mori.block_pool import MoriBlockPool
 from agentinfer.agentcache.mori.bridge import MoriSyncSchedulerBridge
 from agentinfer.agentcache.mori.clean_joint_v9 import NativeV9
 from agentinfer.agentcache.mori.connector import HybridWorkerMetadata, MoriCPUOffloadConnector, validate_dma_layout
-from agentinfer.agentcache.mori.hiradix import HybridCheckpoint, HybridPrefix, HybridTip, _HybridEvictionSearch
+from agentinfer.agentcache.mori.hiradix import (
+    HybridCheckpoint,
+    HybridEvictionPlan,
+    HybridPrefix,
+    HybridTip,
+    _HybridEvictionSearch,
+)
 from agentinfer.agentcache.mori.kv_cache_manager import MoriKVCacheManager
 from agentinfer.agentcache.mori.offload import SWAWriteback
 from agentinfer.agentcache.mori.program_cache import HiRadixProgramCache
@@ -4582,7 +4588,7 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     hy3b.admission_miss = None
     assert w_aged_quote.request_id in owner3b.schedule().num_scheduled_tokens
 
-    # 4. Strict _hybrid_waiting_key cache ordering: holds_kv > HBM-hit > Host-warm > Aged-Cold (FIFO) > Young-Cold (SJF).
+    # 4. Strict _hybrid_waiting_key cache ordering: holds_kv > HBM-hit > Host-warm > Cold (SJF; no aged turn-0 promotion).
     tree3.v8.now = monotonic()
     k_warm = owner3._hybrid_waiting_key(
         hybrid_request("w", 256, offset=8000), HybridPrefix(0, 128, 0), tree3.v8, use_mixed=True, policy=pol3
@@ -4604,7 +4610,7 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     k_hbm_long = owner3._hybrid_waiting_key(
         hybrid_request("h2", 256, offset=8400), HybridPrefix(64, 64, 64), tree3.v8, use_mixed=False, policy=pol3
     )
-    assert k_hbm_short < k_hbm_long < k_warm < k_cold_aged_key < k_cold_short < k_cold_long
+    assert k_hbm_short < k_hbm_long < k_warm < k_cold_short < k_cold_long < k_cold_aged_key
 
     # 5. Causal Q90 output reserve drops below static 4096 while policy=None matches prefill_output_reserve.
     long_req = hybrid_request("out", 64, offset=9000, output=4096)
@@ -5311,7 +5317,7 @@ def test_v211_pin_changed_batch_parity():
     assert all(b.block_id in index.ready for b in subset)
 
 
-def test_v211_tier3_aging_fifo_and_cold_quote_cap(monkeypatch):
+def test_v213_tier3_turns_priority_and_cold_quote_cap(monkeypatch):
     manager, connector = hybrid_engine("qwen", capacity=160, host_pages=120)
     owner = configure_owner(manager, connector)
     hybrid, policy, idx_v8 = owner.tree_cache.hybrid, owner.tree_cache.v8.v9, owner.tree_cache.v8
@@ -5323,10 +5329,10 @@ def test_v211_tier3_aging_fifo_and_cold_quote_cap(monkeypatch):
     now = monotonic()
     idx_v8.now = now
 
-    runner = hybrid_request("v211-run", 784 * 2 + 1, offset=100, output=16)
+    runner = hybrid_request("v213-run", 784 * 2 + 1, offset=100, output=16)
     start_hybrid_resident(owner, runner, runner.num_prompt_tokens)
-    holder = hybrid_request("v211-p4", 784 * 30 + 1, offset=1000)
-    ref = bind_program(owner.tree_cache, holder, "v211-p4-prog")
+    holder = hybrid_request("v213-p4", 784 * 30 + 1, offset=1000)
+    ref = bind_program(owner.tree_cache, holder, "v213-p4-prog")
     gate_6_seed(
         hybrid, holder, 0, [(0, pos) for pos in range(30)] + [(g, 29) for g in hybrid.sparse_groups], checkpoint=30
     )
@@ -5344,18 +5350,34 @@ def test_v211_tier3_aging_fifo_and_cold_quote_cap(monkeypatch):
     idx_v8.changed(ref, prog)
     manager.block_pool.get_new_blocks(max(0, len(hybrid.indexes[0].unused) - 6))
 
-    # Young small cold waiters arrive later; aged 63k turn-0 cold waiter arrived earlier and must be quoted first.
-    aged = hybrid_request("v211-aged-63k", 784 * 20 + 1, offset=12000, output=2)
+    # Even an aged (> 2 * swap_wait_s) turn-0 cold waiter must NOT overtake a turn >= 1 active-program cold miss.
+    turn1_cold = hybrid_request("v213-turn1-cold", 784 * 15 + 1, offset=11000, output=2)
+    ref_t1 = bind_program(owner.tree_cache, turn1_cold, "v213-turn1-prog")
+    idx_v8.factors.set_program_factors(
+        ref_t1,
+        SimpleNamespace(
+            acting_since=now - 5.0,
+            native_acting=False,
+            turns_observed=1,
+            hazard=idx_v8.factors.global_factors.hazard,
+            open_tool_gap=False,
+            last_tokens=784 * 10,
+            hold_s=0.0,
+        ),
+    )
+    turn1_cold.arrival_time = now - 1.0
+    enqueue_hybrid_waiter(owner, turn1_cold)
+    policy.state.enqueue(turn1_cold.request_id, turn1_cold.arrival_time, None)
+
+    aged = hybrid_request("v213-aged-63k", 784 * 20 + 1, offset=12000, output=2)
     aged.arrival_time = now - 2 * idx_v8.config.swap_wait_s - 5.0
     enqueue_hybrid_waiter(owner, aged)
     policy.state.enqueue(aged.request_id, aged.arrival_time, None)
-    young = []
     for k in range(5):
-        yw = hybrid_request(f"v211-young-{k}", 784 * (8 + k) + 1, offset=20000 + k * 500, output=2)
+        yw = hybrid_request(f"v213-young-{k}", 784 * (8 + k) + 1, offset=20000 + k * 500, output=2)
         yw.arrival_time = now - 5.0 + k * 0.1
         enqueue_hybrid_waiter(owner, yw)
         policy.state.enqueue(yw.request_id, yw.arrival_time, None)
-        young.append(yw)
 
     seen_quotes = []
     orig_plan = hybrid.plan_eviction
@@ -5369,10 +5391,39 @@ def test_v211_tier3_aging_fifo_and_cold_quote_cap(monkeypatch):
         patch.setattr(hybrid, "plan_eviction", spy_plan)
         scheduled = owner.schedule().num_scheduled_tokens
     assert not scheduled
-    # First quote must belong to the aged request (highest demand=22) and cap at 3 quotes total.
-    assert 1 <= len(seen_quotes) <= 3
-    assert seen_quotes[0] == owner._hybrid_slots(aged, min(owner.max_model_len, aged.num_tokens + 2))
+    # turn1_cold must be quoted before aged turn-0, and total cold quote rejections remain bounded (<= 6).
+    assert 1 <= len(seen_quotes) <= 6
+    assert seen_quotes[0] == owner._hybrid_slots(turn1_cold, min(owner.max_model_len, turn1_cold.num_tokens + 2))
     assert idx_v8.drain is None
+
+    # Verify backed P3 admission_miss wakes at ~now + 1.0 (<= now + 1.5) when gap <= dma and host_free >= needed.
+    hybrid.admission_miss = None
+    hybrid.topology_epoch += 1
+
+    def spy_backed_p3_plan(tier, count, **kwargs):
+        if tier == 0 and kwargs.get("quote_only"):
+            return HybridEvictionPlan(
+                0,
+                manager.block_pool,
+                (),
+                (),
+                float(kwargs["max_price"]),
+                hybrid.indexes[0].version,
+                (),
+                frozenset(),
+                frozenset(),
+            )
+        return orig_plan(tier, count, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hybrid, "plan_eviction", spy_backed_p3_plan)
+        now_before = monotonic()
+        scheduled = owner.schedule().num_scheduled_tokens
+        now_after = monotonic()
+    assert not scheduled
+    assert hybrid.admission_miss is not None
+    wake_at = hybrid.admission_miss[2]
+    assert now_before + 0.8 <= wake_at <= now_after + 1.5
 
 
 def test_v211_gemma_80k_restore_and_confirm_microbenchmark():
@@ -5405,7 +5456,7 @@ def test_v211_gemma_80k_restore_and_confirm_microbenchmark():
     assert restore_ms < 80.0
 
 
-def test_v212_cold_demand_backfill_and_2x_aging(monkeypatch):
+def test_v213_cold_demand_backfill_and_turns_preservation(monkeypatch):
     manager, connector = hybrid_engine("qwen", capacity=220, host_pages=120)
     owner = configure_owner(manager, connector)
     hybrid, policy, idx_v8 = owner.tree_cache.hybrid, owner.tree_cache.v8.v9, owner.tree_cache.v8
@@ -5417,7 +5468,7 @@ def test_v212_cold_demand_backfill_and_2x_aging(monkeypatch):
     now = monotonic()
     idx_v8.now = now
 
-    # 1. Age threshold = 2 * swap_wait_s: 90s turn-0 must NOT overtake mature turn-24; 125s promotes to FIFO subtier 0.
+    # 1. No Tier-3 aging override: mature turn-24 active program strictly precedes both mid and >2*swap_wait_s turn-0.
     prog_mature = SimpleNamespace(
         acting_since=now - 10.0,
         native_acting=False,
@@ -5427,24 +5478,24 @@ def test_v212_cold_demand_backfill_and_2x_aging(monkeypatch):
         last_tokens=784 * 10,
         hold_s=0.0,
     )
-    mature_req = hybrid_request("v212-mature", 784 * 12 + 1, offset=500, output=1)
-    ref_mature = bind_program(owner.tree_cache, mature_req, "v212-mature-prog")
+    mature_req = hybrid_request("v213-mature", 784 * 12 + 1, offset=500, output=1)
+    ref_mature = bind_program(owner.tree_cache, mature_req, "v213-mature-prog")
     idx_v8.factors.set_program_factors(ref_mature, prog_mature)
-    t0_mid = hybrid_request("v212-mid-cold", 784 * 10 + 1, offset=1500, output=1)
+    t0_mid = hybrid_request("v213-mid-cold", 784 * 10 + 1, offset=1500, output=1)
     policy.state.enqueue(t0_mid.request_id, now - idx_v8.config.swap_wait_s - 30.0, None)
-    t0_old = hybrid_request("v212-old-cold", 784 * 20 + 1, offset=2500, output=1)
+    t0_old = hybrid_request("v213-old-cold", 784 * 20 + 1, offset=2500, output=1)
     policy.state.enqueue(t0_old.request_id, now - 2 * idx_v8.config.swap_wait_s - 5.0, None)
     assert (
-        owner._hybrid_waiting_key(t0_old, HybridPrefix(0, 0, 0), idx_v8, use_mixed=False, policy=policy)
-        < owner._hybrid_waiting_key(mature_req, HybridPrefix(0, 0, 0), idx_v8, use_mixed=False, policy=policy)
+        owner._hybrid_waiting_key(mature_req, HybridPrefix(0, 0, 0), idx_v8, use_mixed=False, policy=policy)
         < owner._hybrid_waiting_key(t0_mid, HybridPrefix(0, 0, 0), idx_v8, use_mixed=False, policy=policy)
+        < owner._hybrid_waiting_key(t0_old, HybridPrefix(0, 0, 0), idx_v8, use_mixed=False, policy=policy)
     )
 
-    # 2. Geometric demand-decreasing EASY backfill: 3 big aged waiters fail, 4th big pruned, small <=0.75*min backfills & admits!
-    runner = hybrid_request("v212-run", 784 * 2 + 1, offset=3000, output=2)
+    # 2. Geometric 3/4-demand backfill: 3 big multi-turn cold waiters fail, 4th big pruned, med probed, small admits!
+    runner = hybrid_request("v213-run", 784 * 2 + 1, offset=3000, output=2)
     start_hybrid_resident(owner, runner, runner.num_prompt_tokens)
-    holder = hybrid_request("v212-p4", 784 * 130 + 1, offset=4000)
-    ref_p4 = bind_program(owner.tree_cache, holder, "v212-p4-prog")
+    holder = hybrid_request("v213-p4", 784 * 130 + 1, offset=4000)
+    ref_p4 = bind_program(owner.tree_cache, holder, "v213-p4-prog")
     gate_6_seed(
         hybrid, holder, 0, [(0, pos) for pos in range(130)] + [(g, 129) for g in hybrid.sparse_groups], checkpoint=130
     )
@@ -5466,16 +5517,29 @@ def test_v212_cold_demand_backfill_and_2x_aging(monkeypatch):
     if to_take:
         manager.block_pool.get_new_blocks(to_take)
 
-    for idx_big, pages in enumerate((80, 75, 70, 68)):
-        bw = hybrid_request(f"v212-big-{idx_big}", 784 * pages + 1, offset=10000 + idx_big * 1000, output=2)
-        bw.arrival_time = now - 2 * idx_v8.config.swap_wait_s - 50.0 + idx_big
+    for idx_big, (pages, turns) in enumerate(((80, 20), (75, 18), (70, 16), (68, 14))):
+        bw = hybrid_request(f"v213-big-{idx_big}", 784 * pages + 1, offset=10000 + idx_big * 1000, output=2)
+        ref_big = bind_program(owner.tree_cache, bw, f"v213-big-prog-{idx_big}")
+        idx_v8.factors.set_program_factors(
+            ref_big,
+            SimpleNamespace(
+                acting_since=now - 10.0,
+                native_acting=False,
+                turns_observed=turns,
+                hazard=idx_v8.factors.global_factors.hazard,
+                open_tool_gap=False,
+                last_tokens=784 * 10,
+                hold_s=0.0,
+            ),
+        )
+        bw.arrival_time = now - 5.0 + idx_big
         enqueue_hybrid_waiter(owner, bw)
         policy.state.enqueue(bw.request_id, bw.arrival_time, None)
-    med_w = hybrid_request("v212-med-backfill", 784 * 20 + 1, offset=18000, output=2)
+    med_w = hybrid_request("v213-med-backfill", 784 * 20 + 1, offset=18000, output=2)
     med_w.arrival_time = now - 2.0
     enqueue_hybrid_waiter(owner, med_w)
     policy.state.enqueue(med_w.request_id, med_w.arrival_time, None)
-    small_w = hybrid_request("v212-small-backfill", 784 * 8 + 1, offset=20000, output=2)
+    small_w = hybrid_request("v213-small-backfill", 784 * 8 + 1, offset=20000, output=2)
     small_w.arrival_time = now - 5.0
     enqueue_hybrid_waiter(owner, small_w)
     policy.state.enqueue(small_w.request_id, small_w.arrival_time, None)
@@ -5491,7 +5555,7 @@ def test_v212_cold_demand_backfill_and_2x_aging(monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(hybrid, "plan_eviction", spy_plan)
         scheduled = owner.schedule().num_scheduled_tokens
-    # First 3 big (84, 79, 74) fail -> 4th big (72 > 74*0.75=55) pruned; med (24 <= 55) still probed; small admits!
+    # First 3 big multi-turn (84, 79, 74) fail -> 4th big (72 > 74*3//4=55) pruned; med (24 <= 55) probed; small admits!
     assert small_w.request_id in scheduled
     assert med_w.request_id not in scheduled
     assert 72 not in seen_demands
