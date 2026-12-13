@@ -1656,6 +1656,7 @@ class MoriScheduler(Scheduler):
                 skipped_hbm = 0
                 synced_waiting = False
                 rejected_quotes: list[tuple[int, float, frozenset[int]]] = []
+                cold_quote_rejects = 0
                 min_deficit = None
                 min_quote_gap = None
                 non_slack_block = False
@@ -1745,14 +1746,13 @@ class MoriScheduler(Scheduler):
                                     break
                         needed = max(0, demand - hybrid.free_uncached(0))
                         credit = gain = 0
-                        drain_ready = (
-                            index is not None
-                            and index.drain is not None
-                            and index.drain.child == rid
-                            and not index.drain.blockers
-                        )
-                        quote = policy is not None and first and needed and not drain_ready
+                        quote = policy is not None and first and needed
                         if quote:
+                            is_cold = (
+                                request not in holding
+                                and request.num_computed_tokens == 0
+                                and (prefix is None or (prefix.L == 0 and not use_mixed))
+                            )
                             age = now - queued.queued_since if queued is not None else 0.0
                             gain = policy.physical.admission_gain(policy.remaining(request), first, width)
                             host_free = tree.host.pool.get_num_free_blocks()
@@ -1763,38 +1763,26 @@ class MoriScheduler(Scheduler):
                                 hybrid.sync_waiting_tips((r, *match) for r, match in prefixes.items())
                                 synced_waiting = True
                             excluded = higher_hot | repins
-                            pruned = any(
+                            if (is_cold and cold_quote_rejects >= 2) or any(
                                 demand >= d0 and credit <= c0 and e0 <= excluded for d0, c0, e0 in rejected_quotes
-                            )
+                            ):
+                                wake_at = min(wake_at, now + 4.0)
+                                break
                             # The planner already counts unused slots at zero price.
-                            pre_plan = (
-                                None
-                                if pruned
-                                else hybrid.plan_eviction(
-                                    0,
-                                    demand,
-                                    protected=higher_hot,
-                                    policy=policy,
-                                    repins=repins,
-                                    max_price=credit,
-                                    quote_only=True,
-                                    max_priority=None if fallback else 4,
-                                )
+                            pre_plan = hybrid.plan_eviction(
+                                0,
+                                demand,
+                                protected=higher_hot,
+                                policy=policy,
+                                repins=repins,
+                                max_price=credit,
+                                quote_only=True,
+                                max_priority=None if fallback else 4,
                             )
-                            if pruned or pre_plan is None or credit <= pre_plan.price:
-                                if (
-                                    index is not None
-                                    and queued is not None
-                                    and now - queued.queued_since >= index.config.swap_wait_s
-                                    and index.drain is None
-                                    and cohort
-                                    and demand + transient_swa + len(repins) <= pool.num_gpu_blocks - 1
-                                ):
-                                    index.drain = DrainWitness(rid, frozenset(cohort))
-                                if pruned:
-                                    wake_at = min(wake_at, now + 4.0)
-                                    break
+                            if pre_plan is None or credit <= pre_plan.price:
                                 rejected_quotes.append((demand, credit, excluded))
+                                if is_cold:
+                                    cold_quote_rejects += 1
                                 evict_need = max(1, demand - hybrid.free_uncached(0))
                                 if pre_plan is not None:
                                     h2d_1 = max(1e-9, policy.physical.transfer(1, tree.page_size, "h2d"))

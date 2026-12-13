@@ -452,20 +452,26 @@ class MoriKVCacheManager(KVCacheManager):
         invalid0 = hybrid.indexes[0].invalid
         n_spans = len(spans)
         s_idx = 0
+        cached_idx = -1
+        span_arrays = ()
+        base_i = 0
         for i in range(start, end):
             while s_idx < n_spans and i >= spans[s_idx][1]:
                 s_idx += 1
-            span = spans[s_idx] if s_idx < n_spans and spans[s_idx][0] <= i else None
-            for g in groups:
+            in_span = s_idx < n_spans and spans[s_idx][0] <= i
+            if in_span and s_idx != cached_idx:
+                base_i, _, edge = spans[s_idx]
+                span_arrays = tuple(hybrid._arrays(edge, g, 0) for g in groups)
+                cached_idx = s_idx
+            for g_idx, g in enumerate(groups):
                 table = tables[g]
                 cand = table[i] if i < len(table) else None
                 if cand is None or cand.is_null:
                     if (floor := sparse_floors.get(g)) is not None and i < floor:
                         continue
-                elif span is not None:
-                    base_i, _, edge = span
+                elif in_span:
                     if (
-                        hybrid._arrays(edge, g, 0)[i - base_i] is cand
+                        span_arrays[g_idx][i - base_i] is cand
                         and cand.block_id not in invalid0
                         and cand.block_hash is not None
                     ):
@@ -549,12 +555,16 @@ class MoriKVCacheManager(KVCacheManager):
                 if mask:
                     self.block_pool.cache_full_blocks(request, tables[g], start, stop, stride, g, block_mask=mask)
                 manager.num_cached_block[rid] = max(manager.num_cached_block.get(rid, 0), stop)
-            spans = hybrid.find_path(request.block_hashes, endpoint // hybrid.hash_size)
+            units = endpoint // hybrid.hash_size
+            path = hybrid.insert(request.block_hashes, units)
+            hstride = hybrid.stride
+            spans = [(e.start // hstride, min(e.end, units) // hstride, e) for e in path]
             hybrid.publish_swa(
                 request.block_hashes,
                 endpoint,
                 self._swa_publish_entries(request, tables, start, end, spans),
                 program=program,
+                path=path,
             )
             hybrid.confirmed[rid] = endpoint
 

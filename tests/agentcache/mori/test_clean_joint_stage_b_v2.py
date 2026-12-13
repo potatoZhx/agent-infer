@@ -5130,7 +5130,21 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
                 expected_mask18 |= 1 << pos18
         assert idx18.ready_masks.get((edge18, g18), 0) == expected_mask18
 
-    m19, c19 = hybrid_engine("qwen", capacity=120, host_pages=120)
+    # Edge-split divergence regression: confirm_hiradix on a forking branch splits the parent edge safely.
+    ms18, cs18 = hybrid_engine("gemma", capacity=512, host_pages=512, window=4)
+    hys18 = ms18.hiradix.hybrid
+    rs18_a = hybrid_request("g18-split-a", 12 * 16 + 1, offset=100, output=16)
+    finish_checkpoint(ms18, rs18_a)
+    ms18.free(rs18_a)
+    fork_hashes = list(range(100, 108)) + list(range(5000, 5004))
+    rs18_b = _request("g18-split-b", fork_hashes, 12 * 16 + 1, max_tokens=16)
+    assert ms18.allocate_slots(rs18_b, 12 * 16) is not None
+    rs18_b.num_computed_tokens = 12 * 16
+    ms18.confirm_hiradix(rs18_b, 12 * 16)
+    assert hys18.lookup(_request("g18-split-b-chk", fork_hashes, 12 * 16 + 1, max_tokens=16)).L == 12 * 16
+    assert hys18.lookup(hybrid_request("g18-split-a-chk", 12 * 16 + 1, offset=100, output=16)).L == 12 * 16
+
+    m19, c19 = hybrid_engine("qwen", capacity=160, host_pages=120)
     o19 = configure_owner(m19, c19)
     hy19, pol19 = o19.tree_cache.hybrid, o19.tree_cache.v8.v9
     idx19_v8 = o19.tree_cache.v8
@@ -5161,12 +5175,23 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     idx19_v8.factors.set_program_factors(ref19, prog19)
     idx19_v8.changed(ref19, prog19)
     m19.block_pool.get_new_blocks(max(0, len(hy19.indexes[0].unused) - 6))
-    w19 = hybrid_request("w19-starved", 784 * 12 + 1, offset=9000, output=2)
-    enqueue_hybrid_waiter(o19, w19)
-    pol19.state.enqueue(w19.request_id, now19 - idx19_v8.config.swap_wait_s - 5.0, None)
-    assert idx19_v8.drain is None
-    assert w19.request_id not in o19.schedule().num_scheduled_tokens
-    assert idx19_v8.drain == DrainWitness(w19.request_id, frozenset({run19.request_id}))
-    o19.finish_requests([run19.request_id], RequestStatus.FINISHED_STOPPED)
-    assert w19.request_id in o19.schedule().num_scheduled_tokens
+    waiters19 = []
+    for k19 in range(10):
+        w19 = hybrid_request(f"w19-cold-{k19}", 784 * (10 + k19) + 1, offset=9000 + k19 * 500, output=2)
+        enqueue_hybrid_waiter(o19, w19)
+        pol19.state.enqueue(w19.request_id, now19 - idx19_v8.config.swap_wait_s - 5.0, None)
+        waiters19.append(w19.request_id)
+    quote_calls19 = []
+    orig_plan19 = hy19.plan_eviction
+
+    def spy_plan19(*args, **kwargs):
+        if kwargs.get("quote_only"):
+            quote_calls19.append(args[1])
+        return orig_plan19(*args, **kwargs)
+
+    with monkeypatch.context() as patch19:
+        patch19.setattr(hy19, "plan_eviction", spy_plan19)
+        sched19 = o19.schedule().num_scheduled_tokens
+    assert all(wid not in sched19 for wid in waiters19)
+    assert 1 <= len(quote_calls19) <= 2
     assert idx19_v8.drain is None

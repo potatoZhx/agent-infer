@@ -1473,9 +1473,9 @@ class HybridRadix:
         tokens = (index + 1) * self.managers[group].block_size
         return make_block_hash_with_group_id(keys[tokens // self.hash_size - 1], group), tokens
 
-    def publish_swa(self, keys, endpoint, entries, *, tier=0, program=None):
+    def publish_swa(self, keys, endpoint, entries, *, tier=0, program=None, path=None):
         units = endpoint // self.hash_size
-        path = self.insert(keys, units)
+        path = self.insert(keys, units) if path is None else path
         edges = iter(path)
         edge = next(edges)
         dirty = {}
