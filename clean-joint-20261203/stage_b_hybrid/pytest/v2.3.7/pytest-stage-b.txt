@@ -1,0 +1,36 @@
++ export CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= PYTHONUNBUFFERED=1
++ CUDA_VISIBLE_DEVICES=
++ HIP_VISIBLE_DEVICES=
++ PYTHONUNBUFFERED=1
++ taskset -c 24-31 /data/zx-envs/agentinfer-vllm-0.31.0/bin/pytest -q -s tests/agentcache/mori/test_clean_joint_stage_b_v2.py
+W1212 09:02:34.447000 215148 torch/utils/cpp_extension.py:178] No CUDA runtime is found, using CUDA_HOME='/usr/local/cuda'
+..............Gemma 49k / 10 waiters: lookup median 17.28 us, decode schedule median 81.97 us
+Gemma 49k / pure decode: schedule median 57.19 us
+.Gemma 60K / 8 waiters: 32-step decode median 177.03 us, backing-loss ranking median 509.08 us, max 540.25 us, rejected native lookups 0
+Gemma 60K / fragmented reclaim: three-victim plan median 263.04 us
+..........................................................................Gate 6 closure: 6,000 Host blocks 24.459 ms, pinned 0.033 ms, quote pin 0.022 ms
+...Gate 6 Gemma 49K backed: bulk 44.864 ms, decode median 0.085 ms, rejected quote 0.099 ms
+.Gate 6 Gemma 49K unbacked: bulk 6.971 ms, decode median 0.772 ms, rejected quote 0.776 ms
+....Gate 7 interior: protected guard 0.091 ms, pinned-tail heap 6.836 ms
+..Gate 7 Cell B lifecycle: total 603.476 ms, requests 198.839 ms, 200.239 ms, 204.398 ms
+.Gate 7 Cell B scheduler: admission 27.392 ms, decode-only 0.372 ms, 0.318 ms, 0.332 ms (3 protected quotes)
+.Gate 8a local: GPU quote 0.525 ms, Host quote 0.769 ms
+.Gate 8a restored: GPU quote 0.716 ms, Host quote 0.434 ms
+.Gate 8b warm decode: 1.259 ms, 1.004 ms, 0.881 ms (3 rejected quotes, 0 native lookups)
+.Gate 8b cold decode: 0.785 ms
+.Gate 8c unbacked dead cliff: 3.788 ms
+....Gate 9c quotes: HBM cold 6.078 ms, HBM repeat 5.465 ms, Host 5.744 ms
+Gate 9c decode interior pin churn (ms): 0.540, 0.480, 0.463, 0.466, 0.456, 0.440, 0.443, 0.446
+Gate 9c decode revision bumped (ms): 10.218, 9.952, 9.967, 9.965, 10.191, 10.016, 12.988, 6.770
+Gate 9c remove_batch unbacked Full: 12.080 ms
+..Gate 9e HBM 3500 victims: plan 6.009 ms, quote-only 1.858 ms
+Gate 9e decode with 10 distinct waiters (ms/step): 6.697, 5.869, 5.849, 5.880, 5.853, 5.901, 5.853, 5.851
+Gate 9e Host 3500 victims: plan 5.430 ms
+...
+=============================== warnings summary ===============================
+../../../../zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/torch/jit/_script.py:365: 14 warnings
+  /data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+114 passed, 14 warnings in 76.87s (0:01:16)

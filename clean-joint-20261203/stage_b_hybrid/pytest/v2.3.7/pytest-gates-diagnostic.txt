@@ -1,0 +1,12 @@
+W1212 08:50:30.014000 183625 torch/utils/cpp_extension.py:178] No CUDA runtime is found, using CUDA_HOME='/usr/local/cuda'
+.Gate 9e HBM 3500 victims: plan 8.858 ms, quote-only 1.867 ms
+Gate 9e Host 3500 victims: plan 7.903 ms
+Gate 9e decode with 10 distinct waiters (ms/step): 6.924, 5.961, 6.015, 5.834, 5.872, 6.002, 5.837, 5.886
+..
+=============================== warnings summary ===============================
+../../../../zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/torch/jit/_script.py:365: 14 warnings
+  /data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+3 passed, 111 deselected, 14 warnings in 40.99s

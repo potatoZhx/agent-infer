@@ -1,0 +1,84 @@
+W1212 08:51:38.979000 189508 torch/utils/cpp_extension.py:178] No CUDA runtime is found, using CUDA_HOME='/usr/local/cuda'
+..............Gemma 49k / 10 waiters: lookup median 17.30 us, decode schedule median 80.09 us
+Gemma 49k / pure decode: schedule median 56.72 us
+.Gemma 60K / 8 waiters: 32-step decode median 182.79 us, backing-loss ranking median 504.46 us, max 539.80 us, rejected native lookups 0
+Gemma 60K / fragmented reclaim: three-victim plan median 267.18 us
+..........................................................................Gate 6 closure: 6,000 Host blocks 24.683 ms, pinned 0.032 ms, quote pin 0.021 ms
+...Gate 6 Gemma 49K backed: bulk 51.330 ms, decode median 0.092 ms, rejected quote 0.100 ms
+FGate 6 Gemma 49K unbacked: bulk 10.176 ms, decode median 0.770 ms, rejected quote 0.778 ms
+....Gate 7 interior: protected guard 0.099 ms, pinned-tail heap 7.561 ms
+..Gate 7 Cell B lifecycle: total 618.565 ms, requests 199.071 ms, 200.528 ms, 218.966 ms
+.Gate 7 Cell B scheduler: admission 27.611 ms, decode-only 0.388 ms, 0.325 ms, 0.314 ms (3 protected quotes)
+.Gate 8a local: GPU quote 0.646 ms, Host quote 0.844 ms
+.Gate 8a restored: GPU quote 0.798 ms, Host quote 0.534 ms
+.Gate 8b warm decode: 1.605 ms, 1.030 ms, 0.878 ms (3 rejected quotes, 0 native lookups)
+.Gate 8b cold decode: 0.836 ms
+.Gate 8c unbacked dead cliff: 6.632 ms
+....Gate 9c quotes: HBM cold 9.342 ms, HBM repeat 8.202 ms, Host 8.756 ms
+Gate 9c decode interior pin churn (ms): 0.617, 0.482, 0.469, 0.464, 0.475, 0.452, 0.457, 0.470
+Gate 9c decode revision bumped (ms): 10.335, 10.164, 10.178, 10.169, 10.157, 10.225, 12.939, 6.843
+Gate 9c remove_batch unbacked Full: 12.314 ms
+..Gate 9e HBM 3500 victims: plan 8.664 ms, quote-only 1.871 ms
+Gate 9e decode with 10 distinct waiters (ms/step): 6.780, 6.081, 5.926, 5.938, 6.093, 5.984, 6.030, 5.963
+Gate 9e Host 3500 victims: plan 7.923 ms
+...
+=================================== FAILURES ===================================
+_____________ test_astra_gate_6_gemma_49k_eviction_budget[backed] ______________
+
+backed = True
+
+    @pytest.mark.parametrize("backed", [True, False], ids=["backed", "unbacked"])
+    def test_astra_gate_6_gemma_49k_eviction_budget(backed):
+        manager, connector = hybrid_engine("gemma", capacity=49_000, host_pages=8000, window=3)
+        hybrid, pool = manager.hiradix.hybrid, manager.block_pool
+        policy = configure_owner(manager, connector).tree_cache.v8.v9
+        pages = 921
+        for i in range(8):
+            request = hybrid_request(f"bulk-{i}", pages * 16 + 1, offset=1 + 1000 * i)
+            gate_6_seed(hybrid, request, 0, ((0, pos) for pos in range(pages)))
+            host_entries = [(group, pos) for pos in range(pages - 4, pages) for group in hybrid.windows]
+            if backed:
+                host_entries.extend((0, pos) for pos in range(pages))
+                host_entries.sort(key=lambda item: item[1])
+            gate_6_seed(hybrid, request, 1, host_entries)
+            gate_6_tip(hybrid, request)
+        index = hybrid.indexes[0]
+        pool.get_new_blocks(len(index.unused))
+        assert not index.unused and len(index.ready) == 7368
+    
+        def timed(count, **kwargs):
+            started = perf_counter_ns()
+            result = hybrid.plan_eviction(0, count, policy=policy, **kwargs)
+            return result, (perf_counter_ns() - started) / 1e6
+    
+        collect()
+        plan, bulk_ms = timed(3500)
+        assert plan is not None and len(plan.allocation) == len(plan.bundles) == 3500 and plan.price > 0
+        decode = [timed(1) for _ in range(61)]
+        assert all(quote is not None and len(quote.bundles) == 1 for quote, _ in decode)
+        decode_ms = median(elapsed for _, elapsed in decode)
+        credit = decode[0][0].price
+        assert credit > 0
+        rejected, reject_ms = timed(3500, max_price=credit)
+        assert rejected is None
+        manager.hybrid_admission_quote = policy, credit
+        assert not manager._prepare_hybrid(3500) and index.prepared is None
+        print(
+            f"Gate 6 Gemma 49K {'backed' if backed else 'unbacked'}: "
+            f"bulk {bulk_ms:.3f} ms, decode median {decode_ms:.3f} ms, rejected quote {reject_ms:.3f} ms"
+        )
+>       assert bulk_ms < (50 if backed else 200)
+E       assert 51.32964 < 50
+
+tests/agentcache/mori/test_clean_joint_stage_b_v2.py:2758: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  vllm.distributed.kv_transfer.kv_connector.v1.base:base.py:209 Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+=============================== warnings summary ===============================
+../../../../zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/torch/jit/_script.py:365: 14 warnings
+  /data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/agentcache/mori/test_clean_joint_stage_b_v2.py::test_astra_gate_6_gemma_49k_eviction_budget[backed]
+1 failed, 113 passed, 14 warnings in 82.40s (0:01:22)

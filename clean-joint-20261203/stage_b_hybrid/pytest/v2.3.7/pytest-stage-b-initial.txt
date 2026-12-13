@@ -1,0 +1,271 @@
+W1212 08:48:20.148000 178785 torch/utils/cpp_extension.py:178] No CUDA runtime is found, using CUDA_HOME='/usr/local/cuda'
+..............Gemma 49k / 10 waiters: lookup median 17.45 us, decode schedule median 80.24 us
+Gemma 49k / pure decode: schedule median 57.18 us
+.Gemma 60K / 8 waiters: 32-step decode median 178.82 us, backing-loss ranking median 499.64 us, max 508.84 us, rejected native lookups 0
+Gemma 60K / fragmented reclaim: three-victim plan median 261.83 us
+..........................................................................Gate 6 closure: 6,000 Host blocks 24.156 ms, pinned 0.044 ms, quote pin 0.022 ms
+...Gate 6 Gemma 49K backed: bulk 48.660 ms, decode median 0.092 ms, rejected quote 0.102 ms
+.Gate 6 Gemma 49K unbacked: bulk 9.360 ms, decode median 0.755 ms, rejected quote 0.765 ms
+....Gate 7 interior: protected guard 0.101 ms, pinned-tail heap 7.594 ms
+..Gate 7 Cell B lifecycle: total 604.050 ms, requests 197.814 ms, 202.666 ms, 203.569 ms
+.Gate 7 Cell B scheduler: admission 27.637 ms, decode-only 0.364 ms, 0.327 ms, 0.303 ms (3 protected quotes)
+.Gate 8a local: GPU quote 0.606 ms, Host quote 0.823 ms
+.Gate 8a restored: GPU quote 0.798 ms, Host quote 0.519 ms
+.Gate 8b warm decode: 1.272 ms, 1.010 ms, 0.912 ms (3 rejected quotes, 0 native lookups)
+.Gate 8b cold decode: 0.924 ms
+.Gate 8c unbacked dead cliff: 5.986 ms
+...FGate 9c quotes: HBM cold 9.151 ms, HBM repeat 8.120 ms, Host 8.501 ms
+Gate 9c decode interior pin churn (ms): 0.595, 0.499, 0.489, 0.475, 0.458, 0.440, 0.458, 0.441
+Gate 9c decode revision bumped (ms): 10.241, 10.099, 10.014, 10.060, 10.010, 10.235, 12.954, 6.743
+Gate 9c remove_batch unbacked Full: 12.136 ms
+..Gate 9e HBM 3500 victims: plan 8.898 ms, quote-only 1.853 ms
+Gate 9e Host 3500 victims: plan 137.013 ms
+Gate 9e decode with 10 distinct waiters (ms/step): 6.835, 6.003, 6.074, 5.974, 5.949, 6.046, 6.016, 5.969
+F.F
+=================================== FAILURES ===================================
+____ test_clean_joint_stage_b_gate_9b_host_anti_inversion_and_swa_retained _____
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7f472ac28c50>
+
+    def test_clean_joint_stage_b_gate_9b_host_anti_inversion_and_swa_retained(monkeypatch):
+        manager, connector = hybrid_engine("gemma", capacity=32, host_pages=32, window=2)
+        hybrid = configure_owner(manager, connector).tree_cache.hybrid
+        host = hybrid.indexes[1]
+        paths = [hybrid_request(f"host-{i}", 4 * 16 + 1, offset=1 + i * 100) for i in range(6)]
+        slots = []
+        for i, request in enumerate(paths):
+            tail = 3 if i in (2, 4, 5) else 0
+            entries = [(0, tail)]
+            if i == 2:
+                entries.append((1, 0))
+            slots.append(gate_6_seed(hybrid, request, 1, entries))
+            if i in (1, 2, 4, 5):
+                gate_6_seed(hybrid, request, 0, [(0, tail)], free=i != 2)
+            if i >= 2:
+                gate_6_tip(hybrid, request)
+        host.pool.get_new_blocks(len(host.unused))
+        plan = hybrid.plan_eviction(1, 7)
+        expected = [
+            slots[1][0, 0],
+            slots[0][0, 0],
+            slots[2][1, 0],
+            slots[2][0, 3],
+            slots[5][0, 3],
+            slots[4][0, 3],
+            slots[3][0, 0],
+        ]
+>       assert plan.allocation == tuple(block.block_id for block in expected)
+E       assert (2, 1, 4, 3, 6, 7, ...) == (2, 1, 4, 3, 7, 6, ...)
+E         
+E         At index 4 diff: 6 != 7
+E         Use -v to get more diff
+
+tests/agentcache/mori/test_clean_joint_stage_b_v2.py:3652: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  vllm.distributed.kv_transfer.kv_connector.v1.base:base.py:209 Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+__ test_clean_joint_stage_b_gate_9e_multigroup_swa_tail_batch_and_quote_only ___
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7f4728e139e0>
+
+        protected_search = check(800, frozenset((bid,)))
+        assert len(protected_search.selected) == 800 and bid not in protected_search.selected
+    
+    
+    def test_clean_joint_stage_b_gate_9e_multigroup_swa_tail_batch_and_quote_only(monkeypatch):
+        check_gate_9e_swa_tail_order()
+        for kind in ("gemma", "qwen"):
+            check_randomized_eviction(kind, range(18, 22), extended=True, quotes=True)
+    
+        manager, connector = hybrid_engine("gemma", capacity=49151, host_pages=106093)
+        owner = configure_owner(manager, connector)
+        tree, controller = owner.tree_cache, connector.scheduler_manager
+        hybrid, pool, policy = tree.hybrid, manager.block_pool, tree.v8.v9
+        index, host = hybrid.indexes
+        pages, runner_pages, local_pages, size = 3500, 3400, 140, tree.page_size
+        assert (len(hybrid.managers), pool.num_gpu_blocks - 1, host.pool.num_gpu_blocks - 1) == (6, 49151, 106093)
+        assert set(hybrid.bands.values()) == {96}
+        policy.physical.page_bytes = connector.slot_bytes
+        for i in range(10):
+            runner = hybrid_request(f"gate-9e-runner-{i}", runner_pages * size, offset=1 + i * 10000, output=128)
+            bind_program(tree, runner, runner.request_id)
+            run_chunked(manager, runner)
+            append_swa_tokens(runner, 1)
+            process_swa(manager, runner, runner.num_tokens)
+            owner.running.append(runner)
+            owner.requests[runner.request_id] = runner
+            drain_writes(controller)
+        pool.evict_blocks(index.ready.copy())
+        assert len(owner.running) == 10
+        assert all(
+            block.ref_cnt
+            for runner in owner.running
+            for group in manager.get_blocks(runner.request_id).blocks
+            for block in group
+            if not block.is_null
+        )
+    
+        history = hybrid_request("gate-9e-backed-history", (pages + 1) * size, offset=300001)
+        history_entries = swa_band_entries(hybrid, pages + 1)
+        victims = gate_6_seed(hybrid, history, 0, history_entries)
+        gate_6_seed(hybrid, history, 1, history_entries)
+        gate_6_tip(hybrid, history)
+    
+        waiters, matches = [], []
+        prefix = swa_band_entries(hybrid, local_pages)
+        host_entries = swa_band_entries(hybrid, pages)
+        backed = sorted(host_entries + [entry for entry in prefix if entry[0]], key=lambda entry: entry[1])
+        for i in range(10):
+            waiter = hybrid_request(f"gate-9e-waiter-{i}", pages * size + 1, offset=100001 + i * 10000, output=1)
+            gate_6_seed(hybrid, waiter, 1, backed)
+            local = gate_6_seed(hybrid, waiter, 0, prefix)
+            tail = local[0, local_pages - 1]
+            pool.touch([tail])
+            pool.free_blocks([tail])
+            ref = bind_program(tree, waiter, waiter.request_id)
+            match = hybrid.lookup(waiter)
+            assert (match.L, match.T) == (local_pages * size, pages * size)
+            hybrid.claim(ref, match.path[-1], pages * hybrid.stride)
+            enqueue_hybrid_waiter(owner, waiter)
+            waiters.append(waiter)
+            matches.append((waiter, match, True))
+        assert len({(request_program(waiter), waiter.block_hashes[0]) for waiter in waiters}) == 10
+        for i in range(10):
+            length = len(host.unused) // (10 - i)
+            cold = hybrid_request(f"gate-9e-host-{i}", length * size, offset=400001 + i * 10000)
+            gate_6_seed(hybrid, cold, 1, ((0, p) for p in range(length)))
+        pool.get_new_blocks(len(index.unused) + len(index.unindexed_hashed))
+        assert not index.unused and not index.unindexed_hashed and not host.unused
+        hybrid.sync_waiting_tips(matches)
+    
+        def timed(action):
+            started = perf_counter_ns()
+            result = action()
+            return result, (perf_counter_ns() - started) / 1e6
+    
+        collect()
+        plan, plan_ms = timed(lambda: hybrid.plan_eviction(0, pages, policy=policy, max_price=1.0))
+        quote, quote_ms = timed(lambda: hybrid.plan_eviction(0, pages, policy=policy, max_price=1.0, quote_only=True))
+        host_plan, host_ms = timed(lambda: hybrid.plan_eviction(1, pages, policy=policy))
+        print(f"Gate 9e HBM 3500 victims: plan {plan_ms:.3f} ms, quote-only {quote_ms:.3f} ms")
+        print(f"Gate 9e Host 3500 victims: plan {host_ms:.3f} ms")
+        assert host_plan is not None and len(host_plan.allocation) == pages
+        assert plan is not None and quote is not None and 0 < plan.price == quote.price < 1.0
+        assert quote.allocation == quote.bundles == quote.generations == ()
+        expected = [
+            bid for pos in range(pages, pages - 96, -1) for bid in sorted(victims[g, pos].block_id for g in range(6))
+        ]
+        assert plan.allocation[: len(expected)] == tuple(expected) and len(plan.allocation) == pages
+    
+        plan_eviction, observed = hybrid.plan_eviction, []
+    
+        def observe(tier, count, **kwargs):
+            result = plan_eviction(tier, count, **kwargs)
+            if tier == 0 and kwargs.get("max_price") is not None:
+                assert kwargs["quote_only"]
+                assert result is None or result.price >= kwargs["max_price"]
+                observed.append(kwargs["repins"])
+            return result
+    
+        monkeypatch.setattr(hybrid, "plan_eviction", observe)
+        tokens = {request.request_id: 1 for request in owner.running}
+        elapsed = []
+        for _ in range(8):
+            hybrid.topology_epoch += 1
+            observed.clear()
+            for runner in owner.running:
+                runner.num_in_flight_tokens = 0
+                append_swa_tokens(runner, 1)
+            step, ms = timed(owner.schedule)
+            elapsed.append(ms)
+>           assert step.num_scheduled_tokens == tokens and list(owner.waiting) == waiters
+        ^^^^^^^^^^^^^^^^^^^
+E           assert 137.013265 < 12
+
+tests/agentcache/mori/test_clean_joint_stage_b_v2.py:4068: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  vllm.distributed.kv_transfer.kv_connector.v1.base:base.py:209 Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+WARNING  vllm.distributed.kv_transfer.kv_connector.v1.base:base.py:209 Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+WARNING  vllm.distributed.kv_transfer.kv_connector.v1.base:base.py:209 Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+WARNING  vllm.distributed.kv_transfer.kv_connector.v1.base:base.py:209 Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+WARNING  vllm.distributed.kv_transfer.kv_connector.v1.base:base.py:209 Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+WARNING  vllm.distributed.kv_transfer.kv_connector.v1.base:base.py:209 Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+WARNING  vllm.distributed.kv_transfer.kv_connector.v1.base:base.py:209 Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+WARNING  vllm.distributed.kv_transfer.kv_connector.v1.base:base.py:209 Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+WARNING  vllm.distributed.kv_transfer.kv_connector.v1.base:base.py:209 Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+WARNING  vllm.distributed.kv_transfer.kv_connector.v1.base:base.py:209 Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+_ test_clean_joint_stage_b_gate_9g_host_exclusive_p3a_p3b_and_mamba_d2h_dedup __
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7f472ac2b410>
+
+>   ???
+
+tests/agentcache/mori/test_clean_joint_stage_b_v2.py:4363: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+kind = 'gemma'
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7f472ac2b410>
+
+            manager.free(attempt)
+            assert temporary.orphaned and temporary.owners == set() and hybrid.checkpoints == {previous, newest}
+    
+    
+    def check_host_exclusive_oracle(kind, monkeypatch):
+        pages = 12
+        for seed in range(8):
+            rng = Random(seed)
+            manager, connector = hybrid_engine(kind, capacity=240, host_pages=240, window=(3, 3, 4, 4, 5))
+            hybrid = configure_owner(manager, connector).tree_cache.hybrid
+            gpu, host = hybrid.indexes
+            policy = hybrid.tree.v8.v9
+            heat = {}
+            monkeypatch.setattr(hybrid, "_hit_probability", lambda tip, *_, heat=heat: heat[tip.program])
+            for i in range(4):
+                request = hybrid_request(f"host-fork-{i}", pages * hybrid.tree.page_size + 1, offset=1 + 1000 * i)
+                program = bind_program(hybrid.tree, request, request.request_id)
+                heat[program] = rng.choice((0.125, 0.25, 0.5))
+                checkpoint = pages if hybrid.mamba else None
+                entries = (
+                    [(0, pos) for pos in range(pages)] + [(g, pages - 1) for g in hybrid.sparse_groups]
+                    if hybrid.mamba
+                    else swa_band_entries(hybrid, pages)
+                )
+                local = gate_6_seed(hybrid, request, 1, entries, checkpoint=checkpoint)
+                if i < 3:
+                    present = [entry for entry in entries if i != 2 or rng.random() < 0.8]
+                    peer = gate_6_seed(hybrid, request, 0, present, checkpoint=checkpoint)
+                    # Mix pinned and unpinned peers within both groups and compressed edges.
+                    gpu.pool.touch([block for (g, pos), block in peer.items() if (pos + g + i + seed // 2) % 4 < 2])
+                edge = hybrid.insert(request.block_hashes, pages * hybrid.stride)[-1]
+                if not hybrid.mamba:
+                    hybrid.claim(program, edge, pages * hybrid.stride)
+                edge.accessed = rng.randrange(4)
+                assert edge.end - edge.start > hybrid.stride and all(block.ref_cnt == 0 for block in local.values())
+            host.pool.get_new_blocks(len(host.unused))
+    
+            uncapped = _HybridEvictionSearch(hybrid, 1, frozenset(), frozenset(), policy)
+            brute = BruteHybridEvictionSearch(hybrid, 1, frozenset(), frozenset(), policy)
+            classes = set()
+            for bid in sorted(host.ready):
+                block = host.pool.blocks[bid]
+>               (binding,) = hybrid.slots[1][bid]
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E               AssertionError: assert ((3, 0, 0.0, ...set(), set())) == ((3, 0, 0.0, ...ting=False)}))
+E                 
+E                 At index 5 diff: ({}, {}, {}, set(), set()) != ({}, {}, {}, set(), {HybridTip(edge=CompressedHybridNode(parent=CompressedHybridNode(parent=None, start=0, keys=[], length=0, children={b'\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01': ..., b'\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\xe9': CompressedHybridNode(parent=..., start=0, keys=[b'\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00...
+E                 
+E                 ...Full output truncated, use '-vv' to show
+
+tests/agentcache/mori/test_clean_joint_stage_b_v2.py:4220: AssertionError
+------------------------------ Captured log call -------------------------------
+WARNING  vllm.distributed.kv_transfer.kv_connector.v1.base:base.py:209 Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+=============================== warnings summary ===============================
+../../../../zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/torch/jit/_script.py:365: 14 warnings
+  /data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.
+    warnings.warn(
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/agentcache/mori/test_clean_joint_stage_b_v2.py::test_clean_joint_stage_b_gate_9b_host_anti_inversion_and_swa_retained
+FAILED tests/agentcache/mori/test_clean_joint_stage_b_v2.py::test_clean_joint_stage_b_gate_9e_multigroup_swa_tail_batch_and_quote_only
+FAILED tests/agentcache/mori/test_clean_joint_stage_b_v2.py::test_clean_joint_stage_b_gate_9g_host_exclusive_p3a_p3b_and_mamba_d2h_dedup
+3 failed, 111 passed, 14 warnings in 85.49s (0:01:25)

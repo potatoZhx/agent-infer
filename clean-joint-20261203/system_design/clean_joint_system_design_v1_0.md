@@ -10,7 +10,9 @@
 
 ---
 
-> **最新修订 `v3.1 — Stage B v2.2 双模型实测对齐 & Dense/Hybrid 驱逐断裂审计`（2026-12-11，工作树 `local/clean-joint-stage-b-v2 @ 90889ba`）**。记录 Stage B 独立分支 `v2.0 (ef0cdec)` $\to$ `v2.1c (eae9b05)` $\to$ `v2.2 (90889ba)` 的完整工程实装、双模型 L20X 回放结果与 `MORI 11 (e13f421)` 深度对位审计：① `Gemma-3 Cell B`：`v2.1c (eae9b05)` 以 `2,939.05 s`（均值 JCT `1,162.92 s`，`50.86%` HBM / `82.96%` Total）全面胜出 `Vanilla / PT / MORI 11`；`v2.2 (90889ba)` 叠入的调度与热上限补丁造成 `Att06` 严重回退（在途 `5,622.7 s` 仅 `1,187/1,402`，HBM `16.48%`、SM `33.61%`）。② `Qwen3.8 64×32`：`v2.2 (90889ba)` 压低 makespan 至 `6,103.79 s`（`26.81%` HBM / `83.85%` Total），胜 Vanilla/PT/`MORI 04/05/08`，但落后同期 `MORI 11 (5,314.82 s, 70.72% HBM / 89.09% Total)` 达 `788.97 s`。源码审计锁定四大架构断层（核心为 Hybrid 退回 `MoriBlockPool` 盲目 FIFO/LRU、缺孤儿级联清理与 Mamba Last-2/补写，外加 `v2.2` 调度热补丁致 Gemma 回退）。**当前决定**：暂停调度修改，优先按第 9.4 节孤立重构 Hybrid 缓存管理底座以与 Stage A 重新统一。
+> **最新修订 `v3.3 — Stage B Phase 2 联合调度迭代（v2.4–v2.13）与最优轮次 v2.13 (5589521) 系统定型`（2026-12-13）**。在 `v2.3.8 (f6a3949)` 树权威缓存管理底座之上，完成 `v2.4 (cd86298)` $\to$ `v2.13 (5589521)` 共十轮独立迭代与 L20X 双模型实证对照：**`v2.13 (5589521)` 以总通过门栏 `6/8`、全周期最快 Makespan（Gemma `2,661.81 s` 胜 `MORI 11` `-343.52 s`，Qwen `5,170.45 s` 胜 `MORI 11` `-144.37 s`）与最高归一化综合得分获选当前最优轮次**（详尽演进台账、不变量列表、CPU/GPU 复现命令及未决 2 项微观 Gap 见新增 [第 11 节](#11-stage-b-phase-2-联合调度迭代v24v213-系统演进与最优配置归档v33代码-v24v213)）。
+
+> **历史修订 `v3.1 — Stage B v2.2 双模型实测对齐 & Dense/Hybrid 驱逐断裂审计`（2026-12-11，工作树 `local/clean-joint-stage-b-v2 @ 90889ba`）**。记录 Stage B 独立分支 `v2.0 (ef0cdec)` $\to$ `v2.1c (eae9b05)` $\to$ `v2.2 (90889ba)` 的完整工程实装、双模型 L20X 回放结果与 `MORI 11 (e13f421)` 深度对位审计：① `Gemma-3 Cell B`：`v2.1c (eae9b05)` 以 `2,939.05 s`（均值 JCT `1,162.92 s`，`50.86%` HBM / `82.96%` Total）全面胜出 `Vanilla / PT / MORI 11`；`v2.2 (90889ba)` 叠入的调度与热上限补丁造成 `Att06` 严重回退（在途 `5,622.7 s` 仅 `1,187/1,402`，HBM `16.48%`、SM `33.61%`）。② `Qwen3.8 64×32`：`v2.2 (90889ba)` 压低 makespan 至 `6,103.79 s`（`26.81%` HBM / `83.85%` Total），胜 Vanilla/PT/`MORI 04/05/08`，但落后同期 `MORI 11 (5,314.82 s, 70.72% HBM / 89.09% Total)` 达 `788.97 s`。源码审计锁定四大架构断层（核心为 Hybrid 退回 `MoriBlockPool` 盲目 FIFO/LRU、缺孤儿级联清理与 Mamba Last-2/补写，外加 `v2.2` 调度热补丁致 Gemma 回退）。**当前决定**：暂停调度修改，优先按第 9.4 节孤立重构 Hybrid 缓存管理底座以与 Stage A 重新统一。
 
 > **历史修订 `v2.0 — Stage B Hybrid Architecture`（2026-12-10，三方架构收敛）**。承接 `Stage A R6.3d (a1ffb99)` 冻结里程碑与并行分支 [`local/mori-hybrid-safe @ eb49937`](file:///data/zx/agent-kvc/.worktrees/mori-hybrid-safe) 的 `v4.1 / attempt 07` L20X 实测取证，确立 **Stage B CleanJoint 混合注意力系统架构**：① **分叉拓扑**：自 `eb49937` 派生工作树 `local/clean-joint-stage-b-hybrid`，直接复用已验证的 `HybridHiRadix`（权威查找 + `(node, group)` 分歧恢复）、`HybridKVAdmissionBudget` 与混合测试集，迁入 `CleanJoint` 单决策经济器（对比早期 `Model β` 仅做旁路查表的设计演进）；② **单门统一裁决**：废除 L3 `admission_room` 阻塞与恐慌 `force_cold`，统一至 L2 单快照（含 `WAITING_FOR_REMOTE_KVS` 在途恢复与全局 `max_in_flight_tokens`）；③ **3-Zone 字节加权定价 + 不变量 A/B**：Zone 0 免费覆盖过期稀疏槽，Zone 1a 有界尾部降级，Zone 1b 按存活跨度重算悬崖定价并在冷驱逐时原子闭合回收、修 `_full_priority` 任意组备份判定并禁止静默 `unbacked_overflow` 丢弃；④ **全双工分向 DMA 与请求局部 Decode 让步**：拆分独立 H2D/D2H 工作线程与流、按字节约束 D2H 批量、清理异步备份死锁门限并预留 `decode_headroom`。详情见 [§7](#7-stage-b-混合注意力统一架构规范v20基于-localmori-hybrid-safe--eb49937)。
 
@@ -511,3 +513,81 @@ $$\text{bucket.dev\_backed} + \text{bucket.dev\_unbacked} \equiv \text{bucket.re
    - **Gemma-3 12B IT Cell B (`v2.3.5 Att12`, GPU 7)**：`1,402 / 1,402` 请求、`40 / 40` 程序、`49,151` GPU 槽、**`2,814.46 s`** makespan、Mean JCT **`1,090.47 s`**、**`64.00% HBM / 26.01% Ext / 90.01% Total`**、`1,386,538` H2D、`5` 抢占、`85.78%` 活跃 SM（全文含 58s 尾空窗 `83.91%`）、`0` 错误/外来 PID；全面超越 `Att05 (2,939.05 s)`、`MORI 11 (3,005.33 s)`、`Vanilla (3,038.60 s)`、`PT (3,114.32 s)`。报告：`GEMMA3_CELLB_V2_ATTEMPT12_REPORT.md`。
    - **Qwen3.8-27B AgentX 64/32 (`v2.3.8 Att05`, GPU 3)**：`2,151 / 2,151` 请求、`64 / 64` 程序、`1,483` GPU 槽、**`5,351.12 s`** makespan、Mean JCT **`2,041.16 s`（全场第 1）**、**`74.04% HBM / 15.98% Ext / 90.02% Total`（全场第 1）**、`24,394` H2D（比 MORI 11 少 `27.7%`）、`0` 抢占、TTFT P50/P95/P99/Max `0.87 / 154.09 / 535.83 / 1,640.30 s`、TPOT P50/P95 `42.176 / 103.815 ms`、Mean SM `95.28%`、`0` 错误/外来 PID；相比 `Att03 (8,914.35 s, 66.33%)` 降时 `-39.97%`、相比 `Att02 (6,103.79 s, 83.85%)` 降时 `-12.33%`，并在命中率、JCT、TPOT、H2D 与 P99/Max 尾 TTFT 全面优于 `MORI 11 (5,314.82 s)`（Makespan 微差 `+36.31 s / +0.68%` 归因于 Phase 2 待解的满序列全额准入排队保守性，Waiting mean `11.70 vs 0.44`）。报告：`QWEN38_64X32_V2_ATTEMPT05_REPORT.md`。
    - **Non-Run 声明**：Gemma-3 Cell B 在 `v2.3.5 (58f3a32)` 已完赛定稿，未在 `v2.3.8 (f6a3949)` 重复消费 1 张 L20X 重跑（仅由 CPU `Gate 9a/9b/9e/9g` 回归覆盖 `v2.3.6–v2.3.8`）；Phase 2 调度调整尚未编码或上卡，待用户评审后决定。
+
+---
+
+## 11. Stage B Phase 2 联合调度迭代、`v2.4–v2.13` 系统演进与最优配置归档（`v3.3`，代码 `v2.4–v2.13`）
+
+本节在完整保留第 1–10 节历史演进的基础上，按**追加式版本管理（Append-Only Versioning）**记录 Stage B Phase 2 在独立分支 `local/clean-joint-stage-b-v2`（[`/data/zx/agent-kvc/.worktrees/clean-joint-stage-b-v2`](file:///data/zx/agent-kvc/.worktrees/clean-joint-stage-b-v2)）自 `v2.3.8 (f6a3949)` 到 `v2.13 (5589521)` 的系统代码演进、源码模块修改边界、可审计双模型 L20X 实证账本与复现命令。全程继续保持 Stage A 冻结核 `agentinfer/scheduling/clean_joint/v8.py`（Git blob `93dab54a56a658f744ab3c0e0e18a4a81969242b`）、`v9.py` 与 `clean_joint_v9.py` 零改动。
+
+### 11.1 `v2.4–v2.13` 提交阶梯、核心机制变化与全量实测账本
+
+| 版本 | Commit SHA | 主要修改模块 | 核心机制演进说明 | Gemma-3 Cell B（`Att` / `MK` / `SM` / `HBM` / `Pre` / 门槛） | Qwen3.8 64/32（`Att` / `MK` / `JCT` / `TotHit` / `SM` / 门槛） | 系统裁决与工程教训 |
+|---|---|---|---|---|---|---|
+| `v2.3.8` *(基线)* | `f6a3949` | `hiradix.py` | Phase 1 树权威独占缓存定版 | `Att13`: `2,882.66 s` / `82.70%` / `65.16%` / `6` (`1/4`) | `Att05`: `5,351.12 s` / `2,041.16 s` / `90.02%` / `95.28%` (`2/4`) | Phase 1 收官，确认全序列占坑限制 Qwen 并发 |
+| **`v2.4`** | `cd86298` | `core.py`, `scheduler.py`, `offload.py`, `hiradix.py` | 9 箱对数 `EmpiricalHazard`；两级 `hard_acting_hot_slots`；`_hybrid_output_q90`；4 层排队序；`age / n_act` 等待信用与 `_host_writeback_plan` | `Att14`: `2,912.07 s` / `81.53%` / `41.28%` / `7` (**`0/4`**) | `Att06`: `5,648.65 s` / `2,240.32 s` / **`90.95%`** / `86.33%` (**`1/4`**) | 对数风箱与 `Q90` 首推 Qwen 总命中 `90.95%`；但 `n_act` 过度稀释信用 + 队步失效拖低 SM |
+| **`v2.5`** | `fb3b998` | `hiradix.py`, `scheduler.py` | 新增 SWA `transient_swa` 与 `skipped_hbm < 2`；`wait_credit` 去 `dma` 上界改 `age/running_n`；Tier-3 首加 `2*h_hbm` FIFO 老化；`_batch_unbacked_zero_tail` | `Att15`: `2,842.31 s` / `84.76%` / `63.78%` / `2` (**`1/4`**) | `Att07`: `7,861.46 s` / `3,263.24 s` / `74.03%` / `96.63%`, `4` 抢 (**外来PID FAIL**, `0/4`) | 证明无封顶 `age/running_n` 会使冷启强拆活 `P4` Mamba 导致灾难塌方 |
+| **`v2.6`** | `85b951b` | `hiradix.py`, `kv_cache_manager.py`, `offload.py`, `scheduler.py` | `max_priority=4` 护栏；恢复 `min(dma, age/running_n)` 封顶；`(demand, credit)` 剪枝与 `min_deficit - 1`；`_host_p3_fail_state`；Tier-3 `min(swap_wait, 0.5*h_as)` | `Att16`: `2,840.08 s` / `83.19%` / **`66.25%`** / `3` (**`1/4`**) | `Att08`: **`5,077.84 s` Host 分配断言崩溃**（前 `86.82%` / `82.91%` SM, **CRASH `0/4`**) | 恢复有界封顶稳住 Gemma HBM；写回/分配交界断言缺陷致 Qwen 崩溃 |
+| **`v2.7`** | `31de082` | `block_pool.py`, `hiradix.py`, `kv_cache_manager.py`, `offload.py`, `scheduler.py` | 修复 Host 先 `plan_eviction` 再 `begin_writeback` 与释放回滚；`_swa_leases` 批量化；引入 `n_prog` 与 `0.25*h_as` 老化；`wake_at >= 2.0 s` | `Att17`: `2,851.87 s` / `86.05%` / `65.76%` / **`0`** (**`2/4`**) | `Att09`: `6,343.38 s` / `2,590.93 s` / `82.83%` / **`97.35%`** (**`1/4`**) | 崩溃清零；`0.25*h_as` + `n_prog` 让 `turn-0` 过早插队砸坏多轮缓存 |
+| **`v2.8`** | `ddce432` | `block_pool.py`, `hiradix.py`, `offload.py`, `scheduler.py` | 移除 Tier-3 老化与 `n_prog`；`wake_at = 1.0 s`；`_batch_unbacked_live_tail`；**从 `hard_acting_hot` 移除 Host-backed `P3`** | `Att18`: `2,850.90 s` / `83.70%` / **`32.40%`** / `4` (**`0/4`**) | `Att10`: **`5,176.10 s`** / **`1,992.79 s`** / **`91.26%`** / `94.08%` (**`3/4`**) | Qwen 首次 `5,176 s` (`3/4` 过门)；Gemma 证实突发思考期 Host-backed `P3` 绝不可去保护 |
+| **`v2.9`** | `11558df` | `hiradix.py`, `kv_cache_manager.py`, `offload.py`, `scheduler.py` | 恢复 burst Host-backed `P3` 硬保护；**误引入 `drain_ready`（报价拒单触发 `DrainWitness`）**；加回 `swap_wait_s` 老化；`_swa_publish_entries` | `Att19`: **`33.02 s` `IndexError` 崩溃** (**CRASH `0/4`**) | `Att11`: `5,823.69 s` / `2,271.45 s` / `88.90%` / `92.10%` (**`0/4`**) | 否决 `drain_ready` 误伤并发与 `P4`；修复发布前须 `insert()` 获取路径 |
+| **`v2.10`** | `6ae1f6a` | `hiradix.py`, `kv_cache_manager.py`, `scheduler.py` | 废除 `drain_ready` 与 Tier-3 老化；修复 `_swa_publish_entries` 并预取 `span_arrays`；新增 `cold_quote_rejects >= 2` | `Att21`: **`2,732.65 s`** / `88.76%` / `64.47%` / `1` (**`3/4`**) | `Att13`: `5,213.15 s` / **`1,987.81 s`** / `91.24%` / `93.09%` (`In-flt 98.66%`, **`2/4`**) | **`5/8` 双胜 MORI 11**；Gemma 仍受 CPU 调度卡顿牵制，Qwen `rejects>=2` 堵死短冷回填 |
+| **`v2.11`** | `ba57a87` | `block_pool.py`, `hiradix.py`, `kv_cache_manager.py`, `scheduler.py` | 合入 **4 项 Gemma CPU 无损并行加速**；`wake_at = 1.0 s`；`cold_quote_rejects >= 3`；**加回 Tier-3 `60 s` 老化** | `Att22`: **`2,707.63 s`** / `89.36%` (`In-flt 93.59%`) / **`65.92%`** / `2` (**`3/4`**) | `Att14`: `5,362.14 s` / `2,089.43 s` / **`91.38%`** / **`95.44%`** (**`2/4`**) | 4 项 CPU 优化使 Gemma 前 3/4 达 `92.5–94.5%`；但 `60 s` 老化拖垮 Qwen 步长与工期 |
+| **`v2.12`** | `aff1311` | `scheduler.py` | Tier-3 老化提至 `120 s`；新增 **`3/4` 几何需求递减冷回填（上限 `6`）**；`wake_at` 退回 `2.0 s` | `Att23`: **`2,699.39 s`** / `89.58%` / `64.19%` / `1` (**`3/4`**) | `Att15`: *(12/13 释放竞态未评分)* `5,647.89 s` / `2,186.28 s` / `89.91%` / `93.71%` (**`0/4`**) | `120 s` 老化仍破坏 Qwen 多轮（`+26` `t>0` 冷 miss）；`wake_at=2.0` 压低 Gemma Q1–Q3 SM |
+| **`v2.13` (最优)** | **`5589521`** | `scheduler.py` *(纯 3 处策略回正)* | **彻底回退所有 Tier-3 老化**；**保留 `3/4` 几何冷回填（上限 `6`）与精确单调 `rejected_quotes`**；**恢复 backed `P3` `wake_at = 1.0 s`**；保留 `v2.11` 全套 CPU 优化 | **`Att24`**: **`2,661.81 s`** / **`90.54%`** / **`64.55%`** / `3` (**`3/4`, 11/11 PASS**) | **`Att16`**: **`5,170.45 s`** / `2,038.37 s` / **`90.84%`** / **`96.36%`** (`0` 抢, **`3/4`, 13/13 PASS**) | **现阶段唯一 `6/8` 最优收敛（归一化 Makespan `1.8585`），全面击败 MORI 11**；待讨论剩余 2 项 Gap |
+
+### 11.2 最优轮次 `v2.13` 核心系统设计与已否决路径归档
+
+1. **决策核与不变量列表（`scheduler.py`, `core.py`, `hiradix.py`, `offload.py`）**：
+   - **因果估值层（`core.py`）**：`EmpiricalHazard` 维护 `decay=0.90` 的 9 区间对数时间分箱（`[0, 1, 2, 4, 8, 16, 32, 64, 128, +∞)`），支持开区间在线老化暴露累加与全域先验平滑。
+   - **保护边界层（`hiradix.py` `hard_acting_hot_slots`）**：处于 `in_burst` 突发工具期（`age <= min(median_gap, 0.5 * h_hbm)`）的活跃持有者全体 GPU 槽位（含 Host 备份）受硬保护；超期仅保 `unbacked` 独本，已备份进入 `P3` 与等待队列公平竞价。
+   - **准入排队与冷回填层（`scheduler.py`）**：
+     - `_hybrid_output_reserve` 用最近 `128` 完成请求的 `Q90`（含 `[max(256, 2*page_size), _MAX_NEW_TOKENS]` 安全边界）估算残余槽需求；
+     - `_hybrid_waiting_key` 四层严守 `(not drain_head, tier, 0, ...)`：`holds_kv (0) > HBM-hit (1) > Host-warm (2) > Cold (-turns, num_prompt_tokens, arrival_time) (3)`；
+     - 在 `_hybrid_prefills` 对需要驱逐（`needed > 0`）的候选以 `credit = gain + min(dma, age/running_n) * I[slack>=0 and host_free>=needed]` 对标 `plan_eviction(..., quote_only=True, max_priority=4)`；
+     - 冷请求报价剪枝：精确单调 `(demand >= d0 and credit <= c0 and e0 <= excluded)` + 几何递减回填（`cold_quote_rejects >= 3` 后仅放行 `demand <= 3/4 * min_rejected` 且上限 `6`）；
+     - 分层 `wake_at`：`1.0 s`（backed `P3` 达标窗口） / `2.0 s`（`host_blocked`） / `4.0 s`（硬悬崖）。
+   - **CPU 热路径无损优化（`v2.11` 保留于 `v2.13`）**：`_HybridSimpleRun` 连续同价页批合并 + 懒展开 `.bundles`、`discard_detached_hashes_batch`、`pin_changed_batch` 内联 `classify` 与 `publish_swa` $O(1)$ 守卫、移除 `_allocate_hybrid_restore` 冗余 `_valid_mixed_tables`。
+
+2. **已正式否决（Rejected）的路线记录**：
+   - ✘ **Tier-3 `turn-0` FIFO 老化插队（`v2.5 / v2.7 / v2.9 / v2.11 / v2.12` 多次负例实证）**：均导致多轮活跃程序被冷启抢占工作集、引擎步数膨胀 `+18k–22k` 与更差 Makespan；
+   - ✘ **报价拒单时 arm `DrainWitness`（`v2.9`）**：锁死并行批宽与强杀 `P4`；
+   - ✘ **突发期去掉 Host-backed `P3` 硬保护（`v2.8`）**：直接引起 Gemma `3.34M` H2D 风暴与 `32.40%` HBM 崩塌；
+   - ✘ **凸性报价剪枝 `credit * d0 <= c0 * demand`**：经 Opus/Astra 给出 `30`-block Mamba 阶跃闭合反例证伪（会合法放行却被错误剪枝），保留绝对单调 `credit <= c0`。
+
+### 11.3 可复现验证命令、证据清单与非全胜说明
+
+1. **CPU 静态检查与全量回归（`v2.13 @ 5589521`）**：
+   ```bash
+   cd /data/zx/agent-kvc/.worktrees/clean-joint-stage-b-v2
+   /tmp/omni-ce-dev-tools/bin/ruff check agentinfer/agentcache/mori/scheduler.py tests/agentcache/mori/test_clean_joint_stage_b_v2.py
+   /tmp/omni-ce-dev-tools/bin/ruff format --check agentinfer/agentcache/mori/scheduler.py tests/agentcache/mori/test_clean_joint_stage_b_v2.py
+   PYTHONPATH=/data/zx/agent-kvc/.worktrees/clean-joint-stage-b-v2:/tmp/clean-joint-v234-test-deps.qpGVpg:/tmp/clean-joint-v234-extra-deps.t2rKno \
+     /data/zx-envs/agentinfer-vllm-0.31.0/bin/pytest -q tests/agentcache/mori/test_clean_joint_stage_b_v2.py
+   # -> 122 passed in 76.55s
+   TMPDIR=/dev/shm/p213 PYTHONPATH=/data/zx/agent-kvc/.worktrees/clean-joint-stage-b-v2:/tmp/clean-joint-v234-test-deps.qpGVpg:/tmp/clean-joint-v234-extra-deps.t2rKno \
+     /data/zx-envs/agentinfer-vllm-0.31.0/bin/pytest -m cpu --basetemp=/dev/shm/p213/b -q \
+     2>&1 | tee /data/zx/agent-kvc/results/clean-joint-stage-b-v2.13/pytest-full-summary.txt
+   # -> 2,435 passed, 45 skipped, 32 deselected, 0 failed in 435.00s
+   ```
+   *(全套 `v2.4–v2.13` 汇总日志存放于 `results/clean-joint-stage-b-v2.{4..13}/pytest-full-summary.txt`，并在 `clean-joint-artifacts-20261203` 分支备份。)*
+
+2. **L20X 双模型实卡阻断式验证命令（由 Codex 执行并验证，严格单卡隔离）**：
+   ```bash
+   # Gemma-3 12B IT Cell B (GPU 4)
+   /usr/bin/gpu run -G 4 -t 20m -n CleanJoint-v2.13-gemma3-probe -w 60s -- \
+     /data/zx-envs/agentinfer-vllm-0.31.0/bin/python /data/zx/agent-kvc/results/clean-joint-20261203/stage_b_hybrid/probe_gemma3_v2.py 25
+   /usr/bin/gpu run -G 4 -t 2h -n CleanJoint-v2.13-gemma3-replay -w 60s -- \
+     /data/zx-envs/agentinfer-vllm-0.31.0/bin/python /data/zx/agent-kvc/results/clean-joint-20261203/stage_b_hybrid/run_stage_b_v2.py gemma3-40x20-cellB clean_joint 24
+
+   # Qwen3.8-27B AgentX 64/32 (GPU 7)
+   /usr/bin/gpu run -G 7 -t 30m -n CleanJoint-v2.13-qwen38-probe -w 60s -- \
+     /data/zx-envs/agentinfer-vllm-0.31.0/bin/python /data/zx/agent-kvc/results/clean-joint-20261203/stage_b_hybrid/probe_qwen38_v2.py 16
+   /usr/bin/gpu run -G 7 -t 3h -n CleanJoint-v2.13-qwen38-replay -w 60s -- \
+     /data/zx-envs/agentinfer-vllm-0.31.0/bin/python /data/zx/agent-kvc/results/clean-joint-20261203/stage_b_hybrid/run_stage_b_v2.py qwen38-64x32 clean_joint 16
+   ```
+
+3. **最终验证证据路径**：
+   - 联合摘要：[v213_dual_codex_summary.md](file:///data/zx/agent-kvc/results/clean-joint-20261203/stage_b_hybrid/v213_dual_codex_summary.md)（及镜像 `results/clean-joint-stage-b-v2.13/v213_dual_codex_summary.md`）
+   - 分模型完整审计报告：[GEMMA3_CELLB_V2_ATTEMPT24_REPORT.md](file:///data/zx/agent-kvc/results/clean-joint-20261203/stage_b_hybrid/GEMMA3_CELLB_V2_ATTEMPT24_REPORT.md) · [QWEN38_64X32_V2_ATTEMPT16_REPORT.md](file:///data/zx/agent-kvc/results/clean-joint-20261203/stage_b_hybrid/QWEN38_64X32_V2_ATTEMPT16_REPORT.md)
+   - 非全胜与限制说明：`v2.13` 未实现 `8/8`（Gemma `Preemptions = 3 > 2`，Qwen `Mean JCT = 2,038.37 s > 2,000 s`）；同时 Prometheus 导出未包含 `Completed D2H blocks` 与直接写入/空闲细分时序（采用独立 NVML 采样与零 SM Proxy 口径替代）。已按用户要求于本轮收敛暂停，暂不实施 `v2.14` 改动。

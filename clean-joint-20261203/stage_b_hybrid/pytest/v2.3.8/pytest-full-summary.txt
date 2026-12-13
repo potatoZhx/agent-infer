@@ -1,0 +1,206 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0
+rootdir: /data/zx/agent-kvc/.worktrees/clean-joint-stage-b-v2
+configfile: pyproject.toml
+plugins: xdist-3.9.0, timeout-2.4.0, anyio-4.15.1
+collected 2503 items / 32 deselected / 1 skipped / 2471 selected
+
+tests/agentbench/agents/claude/test_artifacts.py .                       [  0%]
+tests/agentbench/agents/claude/test_interaction.py ..................... [  0%]
+...............                                                          [  1%]
+tests/agentbench/agents/claude/test_profiles.py ....                     [  1%]
+tests/agentbench/agents/claude/test_runner.py ..........                 [  2%]
+tests/agentbench/agents/claude/test_settings.py ....                     [  2%]
+tests/agentbench/agents/claude/test_tmux.py .....                        [  2%]
+tests/agentbench/agents/claude/test_transcript.py ..............         [  2%]
+tests/agentbench/agents/dsh/test_dsh_benchmark_integration.py ssssssssss [  3%]
+                                                                         [  3%]
+tests/agentbench/agents/dsh/test_dsh_instance.py ..................      [  4%]
+tests/agentbench/agents/dsh/test_dsh_profiles.py .....                   [  4%]
+tests/agentbench/agents/dsh/test_dsh_runner.py ........................  [  5%]
+tests/agentbench/agents/dsh/test_dsh_runtime.py .......                  [  5%]
+tests/agentbench/agents/dsh/test_dsh_sandbox_integration.py s            [  5%]
+tests/agentbench/agents/dsh/test_dsh_transcript.py .................     [  6%]
+tests/agentbench/agents/jiuwenswarm/test_extension.py ....               [  6%]
+tests/agentbench/agents/jiuwenswarm/test_instance.py .............       [  7%]
+tests/agentbench/agents/jiuwenswarm/test_jiuwenswarm_runner.py ......... [  7%]
+...............                                                          [  7%]
+tests/agentbench/agents/jiuwenswarm/test_limits.py ........              [  8%]
+tests/agentbench/agents/test_preflight_errors.py ..........              [  8%]
+tests/agentbench/agents/test_runtime_contract.py ......................  [  9%]
+tests/agentbench/agents/zcode/test_zcode_bridge.py .................     [ 10%]
+tests/agentbench/agents/zcode/test_zcode_integration.py sssss            [ 10%]
+tests/agentbench/agents/zcode/test_zcode_subagents.py ssss               [ 10%]
+tests/agentbench/agents/zcode/test_zcode_transport.py .s....             [ 10%]
+tests/agentbench/artifacts/test_finalizer.py ........                    [ 11%]
+tests/agentbench/artifacts/test_summary.py ...                           [ 11%]
+tests/agentbench/artifacts/test_task_index.py ...........                [ 11%]
+tests/agentbench/collectors/test_collectors.py .........                 [ 12%]
+tests/agentbench/metrics/test_aggregation.py ....                        [ 12%]
+tests/agentbench/metrics/test_request.py .....                           [ 12%]
+tests/agentbench/metrics/test_vllm.py .......................            [ 13%]
+tests/agentbench/replay/test_agentx.py ................................. [ 14%]
+.....                                                                    [ 14%]
+tests/agentbench/replay/test_analyzer.py ...............                 [ 15%]
+tests/agentbench/replay/test_clock.py .........                          [ 15%]
+tests/agentbench/replay/test_cold_start.py ........                      [ 16%]
+tests/agentbench/replay/test_config.py ................................. [ 17%]
+...........................                                              [ 18%]
+tests/agentbench/replay/test_converter_retry.py ..........               [ 19%]
+tests/agentbench/replay/test_current_turn_calibration.py ............... [ 19%]
+.........                                                                [ 20%]
+tests/agentbench/replay/test_default_sources.py ..................       [ 20%]
+tests/agentbench/replay/test_executor.py .............                   [ 21%]
+tests/agentbench/replay/test_http_dependencies.py ..............         [ 21%]
+tests/agentbench/replay/test_local_tokenizer.py .......                  [ 22%]
+tests/agentbench/replay/test_plan_loader.py ............................ [ 23%]
+........................................................................ [ 26%]
+........................................................................ [ 29%]
+............................                                             [ 30%]
+tests/agentbench/replay/test_plan_validation.py ...                      [ 30%]
+tests/agentbench/replay/test_planner.py .............                    [ 30%]
+tests/agentbench/replay/test_prompt.py ..........................        [ 31%]
+tests/agentbench/replay/test_timing.py .....                             [ 32%]
+tests/agentbench/replay/test_tracelab.py .....................s.         [ 33%]
+tests/agentbench/replay/test_tracelab_source.py ....                     [ 33%]
+tests/agentbench/replay/test_transport.py ..............                 [ 33%]
+tests/agentbench/replay/test_unified_trace_ir.py ....................... [ 34%]
+....                                                                     [ 34%]
+tests/agentbench/replay/test_validation.py ........                      [ 35%]
+tests/agentbench/request_proxy/test_lifecycle.py .........               [ 35%]
+tests/agentbench/request_proxy/test_request_trace.py .........           [ 35%]
+tests/agentbench/request_proxy/test_server.py .......................... [ 37%]
+..                                                                       [ 37%]
+tests/agentbench/test_benchmark_smoke.py ..                              [ 37%]
+tests/agentbench/test_cli.py ........................................... [ 38%]
+...............                                                          [ 39%]
+tests/agentbench/test_compare.py ..............................          [ 40%]
+tests/agentbench/test_config.py ........................................ [ 42%]
+...............                                                          [ 42%]
+tests/agentbench/test_correctness_ci.py ................................ [ 44%]
+..............................................................           [ 46%]
+tests/agentbench/test_correctness_evaluation.py ........................ [ 47%]
+........................................................................ [ 50%]
+..........                                                               [ 51%]
+tests/agentbench/test_dataset.py ..........                              [ 51%]
+tests/agentbench/test_entrypoints.py .......                             [ 51%]
+tests/agentbench/test_extension_py_reserved.py .                         [ 51%]
+tests/agentbench/test_headers.py .......                                 [ 52%]
+tests/agentbench/test_isolation_boundary.py ..sss                        [ 52%]
+tests/agentbench/test_isolation_config.py ......s........                [ 52%]
+tests/agentbench/test_isolation_preflight.py ......                      [ 53%]
+tests/agentbench/test_local_smoke_inputs.py .........................    [ 54%]
+tests/agentbench/test_mock_server.py ...............                     [ 54%]
+tests/agentbench/test_module_contracts.py .                              [ 54%]
+tests/agentbench/test_package_exports.py ..                              [ 54%]
+tests/agentbench/test_prompts.py ..                                      [ 54%]
+tests/agentbench/test_router_metrics.py ......                           [ 55%]
+tests/agentbench/test_runner_lifecycle.py ............................   [ 56%]
+tests/agentbench/test_session_analysis.py ...........                    [ 56%]
+tests/agentbench/test_summarize.py ........                              [ 57%]
+tests/agentbench/test_terminalbench.py ....................              [ 57%]
+tests/agentbench/test_terminalbench_images.py ...................        [ 58%]
+tests/agentbench/test_terminalbench_jiuwenswarm.py .....                 [ 58%]
+tests/agentbench/test_workspace.py ..................................... [ 60%]
+                                                                         [ 60%]
+tests/agentcache/core/test_mori_admission_api.py ....                    [ 60%]
+tests/agentcache/core/test_mori_program_scheduling.py .................. [ 61%]
+..................                                                       [ 61%]
+tests/agentcache/core/test_vllm_adapter.py ..............                [ 62%]
+tests/agentcache/core/test_vllm_api_adapter.py ........................  [ 63%]
+tests/agentcache/core/test_vllm_controller.py .......................... [ 64%]
+.                                                                        [ 64%]
+tests/agentcache/core/test_vllm_logging.py ....                          [ 64%]
+tests/agentcache/entrypoints/test_serve_profile.py ..................... [ 65%]
+............                                                             [ 66%]
+tests/agentcache/mori/test_clean_joint_stage_b_v2.py ................... [ 66%]
+........................................................................ [ 69%]
+.......................                                                  [ 70%]
+tests/agentcache/mori/test_clean_joint_v8_engine.py .................... [ 71%]
+.....................................................................    [ 74%]
+tests/agentcache/mori/test_hiradix.py ...................                [ 75%]
+tests/agentcache/mori/test_kv_cache_manager.py ......................... [ 76%]
+....                                                                     [ 76%]
+tests/agentcache/mori/test_offload.py .............................      [ 77%]
+tests/agentcache/mori/test_scheduler.py ................................ [ 78%]
+...............                                                          [ 79%]
+tests/agentcache/mori/test_worker.py .............................       [ 80%]
+tests/agentcache/test_entrypoints.py ...                                 [ 80%]
+tests/agentcache/test_mori_compat.py ...........                         [ 81%]
+tests/agentcache/test_mori_direct_api.py .........                       [ 81%]
+tests/agentcache/test_mori_embedded_engine.py ..............             [ 82%]
+tests/agentcache/test_mori_published_touch.py ....                       [ 82%]
+tests/agentcache/test_mori_sse_framing.py .........                      [ 82%]
+tests/agentcache/test_mori_transfer_layout.py ..................         [ 83%]
+tests/agentcache/test_mori_vllm_components.py .......................    [ 84%]
+tests/e2e/acc/test_correctness.py ss                                     [ 84%]
+tests/e2e/function/agentbench/jiuwenswarm/test_live_swebench.py ss       [ 84%]
+tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py sssssss [ 84%]
+sssssss                                                                  [ 84%]
+tests/helpers/test_marks.py ............................................ [ 86%]
+...........                                                              [ 87%]
+tests/scheduling/test_clean_joint_v4.py .............................    [ 88%]
+tests/scheduling/test_clean_joint_v8.py ..............                   [ 88%]
+tests/scheduling/test_clean_joint_v9.py ......                           [ 89%]
+tests/scheduling/test_identity.py .............................          [ 90%]
+tests/scheduling/test_program_runtime.py ...................             [ 91%]
+tests/scheduling/test_progress_ttl_rolling_stats.py .................... [ 91%]
+................                                                         [ 92%]
+tests/scheduling/test_progress_ttl_runtime.py ...............            [ 93%]
+tests/scheduling/test_progress_ttl_strategy.py ......................... [ 94%]
+.........................................                                [ 95%]
+tests/scheduling/test_scheduling_contracts.py .......                    [ 96%]
+tests/scheduling/test_strategy_contracts.py ............................ [ 97%]
+..........                                                               [ 97%]
+tests/tools/test_calibration.py ........................................ [ 99%]
+..............                                                           [ 99%]
+tests/tools/test_sr_config_tool.py ....                                  [100%]
+
+=============================== warnings summary ===============================
+../../../../zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/torch/jit/_script.py:365: 14 warnings
+  /data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.
+    warnings.warn(
+
+tests/agentcache/mori/test_clean_joint_v8_engine.py::test_peek_is_read_only_and_host_warmth_erodes_within_epoch
+  /data/zx/agent-kvc/.worktrees/clean-joint-stage-b-v2/tests/agentcache/mori/test_clean_joint_v8_engine.py:762: DeprecationWarning: Pickle, copy, and deepcopy support will be removed from itertools in Python 3.14.
+    clock = tree.clock.__reduce__()
+
+tests/agentcache/mori/test_clean_joint_v8_engine.py::test_peek_is_read_only_and_host_warmth_erodes_within_epoch
+  /data/zx/agent-kvc/.worktrees/clean-joint-stage-b-v2/tests/agentcache/mori/test_clean_joint_v8_engine.py:766: DeprecationWarning: Pickle, copy, and deepcopy support will be removed from itertools in Python 3.14.
+    assert tree.clock.__reduce__() == clock
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+SKIPPED [1] tests/agentbench/test_terminalbench_offline.py:21: could not import 'harbor': No module named 'harbor'
+SKIPPED [2] tests/agentbench/agents/dsh/test_dsh_benchmark_integration.py:58: Pinned DSH is not installed
+SKIPPED [2] tests/agentbench/agents/dsh/test_dsh_benchmark_integration.py:146: Pinned DSH is not installed
+SKIPPED [1] tests/agentbench/agents/dsh/test_dsh_benchmark_integration.py:203: Pinned DSH is not installed
+SKIPPED [5] tests/agentbench/agents/dsh/test_dsh_benchmark_integration.py:220: Pinned DSH is not installed
+SKIPPED [1] tests/agentbench/agents/dsh/test_dsh_sandbox_integration.py:94: dsh is not installed
+SKIPPED [2] tests/agentbench/agents/zcode/test_zcode_integration.py:91: Set ZCODE_TEST_EXECUTABLE to the pinned ZCode launcher
+SKIPPED [2] tests/agentbench/agents/zcode/test_zcode_integration.py:145: Set ZCODE_TEST_EXECUTABLE to the pinned ZCode launcher
+SKIPPED [1] tests/agentbench/agents/zcode/test_zcode_integration.py:189: Set ZCODE_TEST_EXECUTABLE to the pinned ZCode launcher
+SKIPPED [2] tests/agentbench/agents/zcode/test_zcode_subagents.py:155: Set ZCODE_TEST_EXECUTABLE to the pinned ZCode launcher
+SKIPPED [2] tests/agentbench/agents/zcode/test_zcode_subagents.py:221: Set ZCODE_TEST_EXECUTABLE to the pinned ZCode launcher
+SKIPPED [1] tests/agentbench/agents/zcode/test_zcode_transport.py:60: Set ZCODE_TEST_EXECUTABLE to the pinned launcher
+SKIPPED [1] tests/agentbench/replay/test_tracelab.py:636: set REPLAY_LIVE_BASE_URL to run against a live vLLM server
+SKIPPED [1] tests/agentbench/test_isolation_boundary.py:190: requires Linux + AGENTBENCH_VLLM_URL + AGENTBENCH_VLLM_MODEL; run on L20; Claude also requires bwrap+socat
+SKIPPED [1] tests/agentbench/test_isolation_boundary.py:227: requires Linux + AGENTBENCH_VLLM_URL + AGENTBENCH_VLLM_MODEL; run on L20; Jiuwen also requires jiuwenbox-server
+SKIPPED [1] tests/agentbench/test_isolation_boundary.py:272: requires Linux + AGENTBENCH_VLLM_URL + AGENTBENCH_VLLM_MODEL; run on L20; Claude also requires bwrap+socat
+SKIPPED [1] tests/agentbench/test_isolation_config.py:86: symlink creation requires privilege on Windows; verified on L20 Linux
+SKIPPED [1] tests/e2e/acc/test_correctness.py:84: provide --correctness-run-dir to score existing artifacts
+SKIPPED [1] tests/e2e/acc/test_correctness.py:102: provide baseline and candidate correctness.json paths
+SKIPPED [2] tests/e2e/function/agentbench/jiuwenswarm/test_live_swebench.py:25: requires AGENTBENCH_VLLM_URL and AGENTBENCH_VLLM_MODEL
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:245: requires the WorkSwarm 0.2.8 environment
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:270: requires the WorkSwarm 0.2.8 environment
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:308: requires the WorkSwarm 0.2.8 environment
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:332: requires the WorkSwarm 0.2.8 environment
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:341: requires the WorkSwarm 0.2.8 environment
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:368: requires the WorkSwarm 0.2.8 environment
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:428: requires the WorkSwarm 0.2.8 environment
+SKIPPED [2] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:486: requires the WorkSwarm 0.2.8 environment
+SKIPPED [2] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:521: requires the WorkSwarm 0.2.8 environment
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:572: requires the WorkSwarm 0.2.8 environment
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:590: requires the WorkSwarm 0.2.8 environment
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:650: requires the WorkSwarm 0.2.8 environment
+=== 2427 passed, 45 skipped, 32 deselected, 16 warnings in 419.39s (0:06:59) ===

@@ -1,0 +1,977 @@
++ export CUDA_VISIBLE_DEVICES= HIP_VISIBLE_DEVICES= PYTHONUNBUFFERED=1
++ CUDA_VISIBLE_DEVICES=
++ HIP_VISIBLE_DEVICES=
++ PYTHONUNBUFFERED=1
++ export PYTHONPATH=/tmp/clean-joint-v234-test-deps.qpGVpg:/tmp/clean-joint-v234-extra-deps.t2rKno
++ PYTHONPATH=/tmp/clean-joint-v234-test-deps.qpGVpg:/tmp/clean-joint-v234-extra-deps.t2rKno
+++ mktemp -d /var/tmp/cj37.XXXXXX
++ TMPDIR=/var/tmp/cj37.qItE6f
++ export TMPDIR
++ taskset -c 24-31 /data/zx-envs/agentinfer-vllm-0.31.0/bin/pytest tests/ -m cpu -s -ra --basetemp /var/tmp/cj-v237
+============================= test session starts ==============================
+platform linux -- Python 3.12.13, pytest-9.2.0, pluggy-1.7.0
+rootdir: /data/zx/agent-kvc/.worktrees/clean-joint-stage-b-v2
+configfile: pyproject.toml
+plugins: xdist-3.9.0, timeout-2.4.0, anyio-4.15.1
+W1212 09:04:04.182000 217790 torch/utils/cpp_extension.py:178] No CUDA runtime is found, using CUDA_HOME='/usr/local/cuda'
+collected 2503 items / 32 deselected / 1 skipped / 2471 selected
+
+tests/agentbench/agents/claude/test_artifacts.py .
+tests/agentbench/agents/claude/test_interaction.py ....................................
+tests/agentbench/agents/claude/test_profiles.py ....
+tests/agentbench/agents/claude/test_runner.py ..........
+tests/agentbench/agents/claude/test_settings.py ....
+tests/agentbench/agents/claude/test_tmux.py .....
+tests/agentbench/agents/claude/test_transcript.py ..............
+tests/agentbench/agents/dsh/test_dsh_benchmark_integration.py ssssssssss
+tests/agentbench/agents/dsh/test_dsh_instance.py ..................
+tests/agentbench/agents/dsh/test_dsh_profiles.py .....
+tests/agentbench/agents/dsh/test_dsh_runner.py ........................
+tests/agentbench/agents/dsh/test_dsh_runtime.py .......
+tests/agentbench/agents/dsh/test_dsh_sandbox_integration.py s
+tests/agentbench/agents/dsh/test_dsh_transcript.py .................
+tests/agentbench/agents/jiuwenswarm/test_extension.py ....
+tests/agentbench/agents/jiuwenswarm/test_instance.py .............
+tests/agentbench/agents/jiuwenswarm/test_jiuwenswarm_runner.py ........................
+tests/agentbench/agents/jiuwenswarm/test_limits.py ........
+tests/agentbench/agents/test_preflight_errors.py ..........
+tests/agentbench/agents/test_runtime_contract.py ......................
+tests/agentbench/agents/zcode/test_zcode_bridge.py .................
+tests/agentbench/agents/zcode/test_zcode_integration.py sssss
+tests/agentbench/agents/zcode/test_zcode_subagents.py ssss
+tests/agentbench/agents/zcode/test_zcode_transport.py .s....
+tests/agentbench/artifacts/test_finalizer.py ........
+tests/agentbench/artifacts/test_summary.py ...
+tests/agentbench/artifacts/test_task_index.py ...........
+tests/agentbench/collectors/test_collectors.py .........
+tests/agentbench/metrics/test_aggregation.py ....
+tests/agentbench/metrics/test_request.py .....
+tests/agentbench/metrics/test_vllm.py .......................
+tests/agentbench/replay/test_agentx.py ......................................
+tests/agentbench/replay/test_analyzer.py ...............
+tests/agentbench/replay/test_clock.py .........
+tests/agentbench/replay/test_cold_start.py ........
+tests/agentbench/replay/test_config.py ............................................................
+tests/agentbench/replay/test_converter_retry.py ..........
+tests/agentbench/replay/test_current_turn_calibration.py ........................
+tests/agentbench/replay/test_default_sources.py ..................
+tests/agentbench/replay/test_executor.py .............
+tests/agentbench/replay/test_http_dependencies.py ..............
+tests/agentbench/replay/test_local_tokenizer.py .......
+tests/agentbench/replay/test_plan_loader.py ........................................................................................................................................................................................................
+tests/agentbench/replay/test_plan_validation.py ...
+tests/agentbench/replay/test_planner.py .............
+tests/agentbench/replay/test_prompt.py ..........................
+tests/agentbench/replay/test_timing.py .....
+tests/agentbench/replay/test_tracelab.py .....................s.
+tests/agentbench/replay/test_tracelab_source.py ....
+tests/agentbench/replay/test_transport.py ..............
+tests/agentbench/replay/test_unified_trace_ir.py ...........................
+tests/agentbench/replay/test_validation.py ........
+tests/agentbench/request_proxy/test_lifecycle.py .........
+tests/agentbench/request_proxy/test_request_trace.py .........
+tests/agentbench/request_proxy/test_server.py ............................
+tests/agentbench/test_benchmark_smoke.py benchmark:   0%|          | 0/1 [00:00<?, ?task/s]benchmark: 100%|██████████| 1/1 [00:00<00:00,  5.13task/s]benchmark: 100%|██████████| 1/1 [00:00<00:00,  5.13task/s, last=task-a]benchmark: 100%|██████████| 1/1 [00:00<00:00,  5.13task/s, last=task-a]
+.benchmark:   0%|          | 0/2 [00:00<?, ?task/s]benchmark:  50%|█████     | 1/2 [00:00<00:00,  4.10task/s]benchmark:  50%|█████     | 1/2 [00:00<00:00,  4.10task/s, last=task-b]benchmark: 100%|██████████| 2/2 [00:00<00:00,  2.50task/s, last=task-b]benchmark: 100%|██████████| 2/2 [00:00<00:00,  2.50task/s, last=task-a]benchmark: 100%|██████████| 2/2 [00:00<00:00,  2.66task/s, last=task-a]
+.
+tests/agentbench/test_cli.py ..............usage: pytest [-h]
+              {prepare,run,replay,summarize,compare,evaluate,compare-correctness}
+              ...
+pytest: error: unrecognized arguments: --prompt-shape agentinfer_synthetic
+.usage: pytest [-h]
+              {prepare,run,replay,summarize,compare,evaluate,compare-correctness}
+              ...
+pytest: error: unrecognized arguments: --enabled
+.usage: pytest [-h]
+              {prepare,run,replay,summarize,compare,evaluate,compare-correctness}
+              ...
+pytest: error: unrecognized arguments: --no-enabled
+.usage: pytest [-h]
+              {prepare,run,replay,summarize,compare,evaluate,compare-correctness}
+              ...
+pytest: error: unrecognized arguments: --router-url http://router
+................usage: pytest [-h]
+              {prepare,run,replay,summarize,compare,evaluate,compare-correctness}
+              ...
+pytest: error: [Errno 2] No such file or directory: '/var/tmp/cj-v237/test_run_rejects_invalid_evalu1/evaluation.yaml'
+.usage: pytest [-h]
+              {prepare,run,replay,summarize,compare,evaluate,compare-correctness}
+              ...
+pytest: error: 1 validation error for EvaluationConfig
+unknown_setting
+  Extra inputs are not permitted [type=extra_forbidden, input_value=True, input_type=bool]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+.usage: pytest [-h]
+              {prepare,run,replay,summarize,compare,evaluate,compare-correctness}
+              ...
+pytest: error: invalid evaluation YAML: while parsing a flow node
+expected the node content, but found '<stream end>'
+  in "<unicode string>", line 2, column 1:
+    
+    ^
+.......................
+tests/agentbench/test_compare.py ..............................
+tests/agentbench/test_config.py .......................................................
+tests/agentbench/test_correctness_ci.py .[benchmark:agentinfer] hardware slug: test-hardware
+.....[benchmark:baseline] warming repo-cache as root (2 tasks)
+.[benchmark:baseline] warming repo-cache as root (2 tasks)
+.[benchmark:baseline] warming repo-cache as root (2 tasks)
+.[benchmark:baseline] warming repo-cache as root (2 tasks)
+.[benchmark:baseline] warming repo-cache as root (2 tasks)
+.[benchmark:baseline] warming repo-cache as root (2 tasks)
+.[benchmark:baseline] warming repo-cache as root (2 tasks)
+.[benchmark:baseline] warming repo-cache as root (2 tasks)
+...                                                                       [100%]
+2 passed in 0.01s
+....................................                                                                        [100%]
+1 passed in 0.01s
+.                                                                        [100%]
+1 passed in 0.00s
+..                                                                        [100%]
+1 passed in 0.00s
+....[correctness] agent=claude scenario=agentinfer
+.[correctness] agent=dsh scenario=agentinfer
+.[correctness] agent=zcode scenario=agentinfer
+.[correctness] agent=jiuwenswarm scenario=agentinfer
+.[correctness] agent=claude scenario=baseline
+.[correctness] agent=dsh scenario=baseline
+.[correctness] agent=zcode scenario=baseline
+.[correctness] agent=jiuwenswarm scenario=baseline
+.[correctness] agent=claude scenario=agentinfer
+.[correctness] agent=dsh scenario=agentinfer
+.[correctness] agent=zcode scenario=agentinfer
+.[correctness] agent=jiuwenswarm scenario=agentinfer
+.[correctness] agent=claude scenario=baseline
+.[correctness] agent=dsh scenario=baseline
+.[correctness] agent=zcode scenario=baseline
+.[correctness] agent=jiuwenswarm scenario=baseline
+.[correctness] agent=claude scenario=agentinfer
+.[correctness] agent=claude scenario=agentinfer
+[correctness] result=/var/tmp/cj-v237/test_automatic_scoring_require1/results/claude-agentinfer-20261212-090744-ef8347/correctness.json
+.[correctness] agent=claude scenario=agentinfer
+[correctness] result=/var/tmp/cj-v237/test_score_export_preserves_or0/tests/result/acc/claude-agentinfer-20261212-090744-75392f/correctness.json
+.[correctness] agent=claude scenario=agentinfer
+[correctness] result=/var/tmp/cj-v237/test_score_export_preserves_or1/tests/result/acc/claude-agentinfer-20261212-090744-e6ea0b/correctness.json
+.............F..                                                                 [100%]
+=================================== FAILURES ===================================
+__________ test_agents[qwen3_coder_fp8_2x1_baseline_correctness-dsh] ___________
+
+case_file = PosixPath('/var/tmp/cj-v237/test_grouped_pytest_reuses_server_and_continues_after_agent_failure0/cases/qwen3_coder_fp8_2x1_baseline_correctness.json')
+benchmark_case = BenchmarkCase(test_name='qwen3_coder_fp8_2x1_baseline_correctness-dsh', scenario=<PerfScenario.BASELINE: 'baseline'>, ...t': 3600, 'with-correctness': True, 'agent-type': 'dsh', 'endpoint': '/v1/chat/completions'}, wait_for_vllm_ready=True)
+correctness_server = <function correctness_server.<locals>.use at 0x7f17a8fd47c0>
+
+    def test_agents(case_file, benchmark_case, correctness_server):
+        config = correctness_server(E2EConfig.from_case(benchmark_case))
+        _record_test_request(config)
+        agent = benchmark_case.benchmark_params['agent-type']
+        ready = agent == 'jiuwenswarm' and config.scenario.value == 'agentinfer'
+        assert benchmark_case.mark['ci'] == ('ready' if ready else 'nightly')
+        assert 'mark' not in benchmark_case.benchmark_params
+>       assert not (agent == 'dsh' and config.scenario.value == 'baseline'), 'simulated agent failure'
+E       AssertionError: simulated agent failure
+E       assert not ('dsh' == 'dsh'
+E         
+E           dsh and 'baseline' == 'baseline'
+E         
+E           baseline)
+
+test_grouped_pytest_reuses_server_and_continues_after_agent_failure.py:12: AssertionError
+=========================== short test summary info ============================
+FAILED test_grouped_pytest_reuses_server_and_continues_after_agent_failure.py::test_agents[qwen3_coder_fp8_2x1_baseline_correctness-dsh]
+1 failed, 7 passed in 0.06s
+..F                                                                       [100%]
+=================================== FAILURES ===================================
+__________ test_agents[qwen3_coder_fp8_2x1_baseline_correctness-dsh] ___________
+
+case_file = PosixPath('/var/tmp/cj-v237/test_grouped_pytest_reuses_server_and_continues_after_agent_failure1/cases/qwen3_coder_fp8_2x1_baseline_correctness.json')
+benchmark_case = BenchmarkCase(test_name='qwen3_coder_fp8_2x1_baseline_correctness-dsh', scenario=<PerfScenario.BASELINE: 'baseline'>, ...t': 3600, 'with-correctness': True, 'agent-type': 'dsh', 'endpoint': '/v1/chat/completions'}, wait_for_vllm_ready=True)
+correctness_server = <function correctness_server.<locals>.use at 0x7f17a9c69a80>
+
+    def test_agents(case_file, benchmark_case, correctness_server):
+        config = correctness_server(E2EConfig.from_case(benchmark_case))
+        _record_test_request(config)
+        agent = benchmark_case.benchmark_params['agent-type']
+        ready = agent == 'jiuwenswarm' and config.scenario.value == 'agentinfer'
+        assert benchmark_case.mark['ci'] == ('ready' if ready else 'nightly')
+        assert 'mark' not in benchmark_case.benchmark_params
+>       assert not (agent == 'dsh' and config.scenario.value == 'baseline'), 'simulated agent failure'
+E       AssertionError: simulated agent failure
+E       assert not ('dsh' == 'dsh'
+E         
+E           dsh and 'baseline' == 'baseline'
+E         
+E           baseline)
+
+test_grouped_pytest_reuses_server_and_continues_after_agent_failure.py:12: AssertionError
+=========================== short test summary info ============================
+FAILED test_grouped_pytest_reuses_server_and_continues_after_agent_failure.py::test_agents[qwen3_coder_fp8_2x1_baseline_correctness-dsh]
+1 failed, 1 passed, 6 deselected in 0.02s
+..F..                                                                     [100%]
+=================================== FAILURES ===================================
+__________ test_agents[qwen3_coder_fp8_2x1_baseline_correctness-dsh] ___________
+
+case_file = PosixPath('/var/tmp/cj-v237/test_grouped_pytest_reuses_server_and_continues_after_agent_failure2/cases/qwen3_coder_fp8_2x1_baseline_correctness.json')
+benchmark_case = BenchmarkCase(test_name='qwen3_coder_fp8_2x1_baseline_correctness-dsh', scenario=<PerfScenario.BASELINE: 'baseline'>, ...t': 3600, 'with-correctness': True, 'agent-type': 'dsh', 'endpoint': '/v1/chat/completions'}, wait_for_vllm_ready=True)
+correctness_server = <function correctness_server.<locals>.use at 0x7f17a8fd51c0>
+
+    def test_agents(case_file, benchmark_case, correctness_server):
+        config = correctness_server(E2EConfig.from_case(benchmark_case))
+        _record_test_request(config)
+        agent = benchmark_case.benchmark_params['agent-type']
+        ready = agent == 'jiuwenswarm' and config.scenario.value == 'agentinfer'
+        assert benchmark_case.mark['ci'] == ('ready' if ready else 'nightly')
+        assert 'mark' not in benchmark_case.benchmark_params
+>       assert not (agent == 'dsh' and config.scenario.value == 'baseline'), 'simulated agent failure'
+E       AssertionError: simulated agent failure
+E       assert not ('dsh' == 'dsh'
+E         
+E           dsh and 'baseline' == 'baseline'
+E         
+E           baseline)
+
+test_grouped_pytest_reuses_server_and_continues_after_agent_failure.py:12: AssertionError
+=========================== short test summary info ============================
+FAILED test_grouped_pytest_reuses_server_and_continues_after_agent_failure.py::test_agents[qwen3_coder_fp8_2x1_baseline_correctness-dsh]
+1 failed, 3 passed, 4 deselected in 0.03s
+.....                                                                     [100%]
+4 passed, 4 deselected in 0.02s
+...                                                                       [100%]
+2 passed, 6 deselected in 0.01s
+..                                                                        [100%]
+1 passed, 7 deselected in 0.01s
+.....F..                                                                  [100%]
+=================================== FAILURES ===================================
+__________ test_agents[qwen3_coder_fp8_2x1_baseline_correctness-dsh] ___________
+
+case_file = PosixPath('/var/tmp/cj-v237/test_grouped_pytest_reuses_server_and_continues_after_agent_failure6/cases/qwen3_coder_fp8_2x1_baseline_correctness.json')
+benchmark_case = BenchmarkCase(test_name='qwen3_coder_fp8_2x1_baseline_correctness-dsh', scenario=<PerfScenario.BASELINE: 'baseline'>, ...t': 3600, 'with-correctness': True, 'agent-type': 'dsh', 'endpoint': '/v1/chat/completions'}, wait_for_vllm_ready=True)
+correctness_server = <function correctness_server.<locals>.use at 0x7f17a9c68720>
+
+    def test_agents(case_file, benchmark_case, correctness_server):
+        config = correctness_server(E2EConfig.from_case(benchmark_case))
+        _record_test_request(config)
+        agent = benchmark_case.benchmark_params['agent-type']
+        ready = agent == 'jiuwenswarm' and config.scenario.value == 'agentinfer'
+        assert benchmark_case.mark['ci'] == ('ready' if ready else 'nightly')
+        assert 'mark' not in benchmark_case.benchmark_params
+>       assert not (agent == 'dsh' and config.scenario.value == 'baseline'), 'simulated agent failure'
+E       AssertionError: simulated agent failure
+E       assert not ('dsh' == 'dsh'
+E         
+E           dsh and 'baseline' == 'baseline'
+E         
+E           baseline)
+
+test_grouped_pytest_reuses_server_and_continues_after_agent_failure.py:12: AssertionError
+=========================== short test summary info ============================
+FAILED test_grouped_pytest_reuses_server_and_continues_after_agent_failure.py::test_agents[qwen3_coder_fp8_2x1_baseline_correctness-dsh]
+1 failed, 6 passed, 1 deselected in 0.03s
+..F..                                                                     [100%]
+=================================== FAILURES ===================================
+__________ test_agents[qwen3_coder_fp8_2x1_baseline_correctness-dsh] ___________
+
+case_file = PosixPath('/var/tmp/cj-v237/test_grouped_pytest_reuses_server_and_continues_after_agent_failure7/cases/qwen3_coder_fp8_2x1_baseline_correctness.json')
+benchmark_case = BenchmarkCase(test_name='qwen3_coder_fp8_2x1_baseline_correctness-dsh', scenario=<PerfScenario.BASELINE: 'baseline'>, ...t': 3600, 'with-correctness': True, 'agent-type': 'dsh', 'endpoint': '/v1/chat/completions'}, wait_for_vllm_ready=True)
+correctness_server = <function correctness_server.<locals>.use at 0x7f17b85f9b20>
+
+    def test_agents(case_file, benchmark_case, correctness_server):
+        config = correctness_server(E2EConfig.from_case(benchmark_case))
+        _record_test_request(config)
+        agent = benchmark_case.benchmark_params['agent-type']
+        ready = agent == 'jiuwenswarm' and config.scenario.value == 'agentinfer'
+        assert benchmark_case.mark['ci'] == ('ready' if ready else 'nightly')
+        assert 'mark' not in benchmark_case.benchmark_params
+>       assert not (agent == 'dsh' and config.scenario.value == 'baseline'), 'simulated agent failure'
+E       AssertionError: simulated agent failure
+E       assert not ('dsh' == 'dsh'
+E         
+E           dsh and 'baseline' == 'baseline'
+E         
+E           baseline)
+
+test_grouped_pytest_reuses_server_and_continues_after_agent_failure.py:12: AssertionError
+=========================== short test summary info ============================
+FAILED test_grouped_pytest_reuses_server_and_continues_after_agent_failure.py::test_agents[qwen3_coder_fp8_2x1_baseline_correctness-dsh]
+1 failed, 3 passed, 4 deselected in 0.03s
+....                                                                      [100%]
+3 passed, 5 deselected in 0.02s
+.....
+tests/agentbench/test_correctness_evaluation.py ........................{
+  "status": "failed",
+  "reasons": [],
+  "baseline": {
+    "schema_version": "1",
+    "source_run_id": "source",
+    "evaluation_id": "eval-2a94b727d50d4f3b9229eaa59310708f",
+    "scope": "swebench_verified/test/completed_tasks",
+    "counts": {
+      "total": 2,
+      "resolved": 1,
+      "unresolved": 1,
+      "empty_patch": 0,
+      "error": 0
+    },
+    "resolved_rate": 0.5,
+    "manifest_path": "evaluation_manifest.json",
+    "task_results_path": "task_results.jsonl"
+  },
+  "candidate": {
+    "schema_version": "1",
+    "source_run_id": "source",
+    "evaluation_id": "eval-b343a76d74f640f6a863706e169f2f40",
+    "scope": "swebench_verified/test/completed_tasks",
+    "counts": {
+      "total": 2,
+      "resolved": 1,
+      "unresolved": 1,
+      "empty_patch": 0,
+      "error": 0
+    },
+    "resolved_rate": 0.5,
+    "manifest_path": "evaluation_manifest.json",
+    "task_results_path": "task_results.jsonl"
+  },
+  "regressions": [
+    "astropy__astropy-0"
+  ],
+  "improvements": [
+    "astropy__astropy-1"
+  ],
+  "unchanged_resolved": [],
+  "unchanged_not_resolved": [],
+  "delta_resolved_rate": 0.0
+}
+.usage: pytest [-h]
+              {prepare,run,replay,summarize,compare,evaluate,compare-correctness}
+              ...
+pytest: error: unrecognized arguments: --max-regressions 1
+............................................{
+  "status": "insufficient_evidence",
+  "reasons": [
+    "scored result lacks hashed patch or test output"
+  ]
+}
+.{
+  "status": "insufficient_evidence",
+  "reasons": [
+    "scored result lacks hashed patch or test output"
+  ]
+}
+.{
+  "status": "insufficient_evidence",
+  "reasons": [
+    "scored result lacks hashed patch or test output"
+  ]
+}
+.{
+  "status": "insufficient_evidence",
+  "reasons": [
+    "scored result lacks hashed patch or test output"
+  ]
+}
+.{
+  "status": "insufficient_evidence",
+  "reasons": [
+    "scored result lacks report or patch identity"
+  ]
+}
+.{
+  "status": "insufficient_evidence",
+  "reasons": [
+    "scored result lacks report or patch identity"
+  ]
+}
+.{
+  "status": "insufficient_evidence",
+  "reasons": [
+    "scored result lacks report or patch identity"
+  ]
+}
+.{
+  "status": "insufficient_evidence",
+  "reasons": [
+    "scored result lacks report or patch identity"
+  ]
+}
+.{
+  "status": "insufficient_evidence",
+  "reasons": [
+    "report patch does not match submitted patch"
+  ]
+}
+.{
+  "status": "insufficient_evidence",
+  "reasons": [
+    "report patch does not match submitted patch"
+  ]
+}
+...................usage: pytest [-h]
+              {prepare,run,replay,summarize,compare,evaluate,compare-correctness}
+              ...
+pytest: error: 1 validation error for EvaluationConfig
+unknown_setting
+  Extra inputs are not permitted [type=extra_forbidden, input_value=True, input_type=bool]
+    For further information visit https://errors.pydantic.dev/2.14/v/extra_forbidden
+........{
+  "status": "passed",
+  "reasons": [],
+  "baseline": {
+    "schema_version": "1",
+    "source_run_id": "source",
+    "evaluation_id": "eval-49fe755388ff4bc4aea83c0c5b702f1e",
+    "scope": "swebench_verified/test/completed_tasks",
+    "counts": {
+      "total": 2,
+      "resolved": 1,
+      "unresolved": 1,
+      "empty_patch": 0,
+      "error": 0
+    },
+    "resolved_rate": 0.5,
+    "manifest_path": "evaluation_manifest.json",
+    "task_results_path": "task_results.jsonl"
+  },
+  "candidate": {
+    "schema_version": "1",
+    "source_run_id": "source",
+    "evaluation_id": "eval-49fe755388ff4bc4aea83c0c5b702f1e",
+    "scope": "swebench_verified/test/completed_tasks",
+    "counts": {
+      "total": 2,
+      "resolved": 1,
+      "unresolved": 1,
+      "empty_patch": 0,
+      "error": 0
+    },
+    "resolved_rate": 0.5,
+    "manifest_path": "evaluation_manifest.json",
+    "task_results_path": "task_results.jsonl"
+  },
+  "regressions": [],
+  "improvements": [],
+  "unchanged_resolved": [
+    "astropy__astropy-0"
+  ],
+  "unchanged_not_resolved": [
+    "astropy__astropy-1"
+  ],
+  "delta_resolved_rate": 0.0
+}
+.
+tests/agentbench/test_dataset.py ..........
+tests/agentbench/test_entrypoints.py .......
+tests/agentbench/test_extension_py_reserved.py .
+tests/agentbench/test_headers.py .......
+tests/agentbench/test_isolation_boundary.py ..sss
+tests/agentbench/test_isolation_config.py ......s........
+tests/agentbench/test_isolation_preflight.py ......
+tests/agentbench/test_local_smoke_inputs.py .......................claude functional artifacts: /var/tmp/cj-v237/test_completed_runtime_require0/run
+.claude functional artifacts: /var/tmp/cj-v237/test_completed_runtime_require1/run
+.
+tests/agentbench/test_mock_server.py ...............
+tests/agentbench/test_module_contracts.py .
+tests/agentbench/test_package_exports.py ..
+tests/agentbench/test_prompts.py ..
+tests/agentbench/test_router_metrics.py ......
+tests/agentbench/test_runner_lifecycle.py ......................benchmark:   0%|          | 0/1 [00:00<?, ?task/s]benchmark: 100%|██████████| 1/1 [00:01<00:00,  1.00s/task]benchmark: 100%|██████████| 1/1 [00:01<00:00,  1.00s/task, last=instance]benchmark: 100%|██████████| 1/1 [00:01<00:00,  1.00s/task, last=instance]
+...benchmark:   0%|          | 0/1 [00:00<?, ?task/s]benchmark: 100%|██████████| 1/1 [00:00<00:00, 1668.38task/s, last=instance]benchmark: 100%|██████████| 1/1 [00:00<00:00, 1419.39task/s, last=instance]
+...
+tests/agentbench/test_session_analysis.py ...........
+tests/agentbench/test_summarize.py ........
+tests/agentbench/test_terminalbench.py ...........Terminal-Bench:   0%|          | 0/3 [00:00<?, ?task/s]Terminal-Bench:   0%|          | 0/3 [00:00<?, ?task/s, running=a]Terminal-Bench:  33%|███▎      | 1/3 [00:00<00:00, 17.73task/s, running=b]Terminal-Bench:  67%|██████▋   | 2/3 [00:00<00:00, 19.32task/s, running=-]Terminal-Bench:  67%|██████▋   | 2/3 [00:00<00:00, 19.32task/s, running=c]Terminal-Bench: 100%|██████████| 3/3 [00:00<00:00, 19.90task/s, running=-]
+.........
+tests/agentbench/test_terminalbench_images.py ...................
+tests/agentbench/test_terminalbench_jiuwenswarm.py ..Prepared JiuwenSwarm runtime at /var/tmp/cj-v237/test_build_runtime_bundles_man0/bundle
+...
+tests/agentbench/test_workspace.py .....................................
+tests/agentcache/core/test_mori_admission_api.py ....
+tests/agentcache/core/test_mori_program_scheduling.py ....................................
+tests/agentcache/core/test_vllm_adapter.py ..............
+tests/agentcache/core/test_vllm_api_adapter.py ........................
+tests/agentcache/core/test_vllm_controller.py ...........................
+tests/agentcache/core/test_vllm_logging.py ....
+tests/agentcache/entrypoints/test_serve_profile.py .........[agentinfer] --agentinfer injected: --async-scheduling --scheduler-cls agentinfer.agentcache.core.scheduler.AgentCacheAsyncSchedulerBridge --middleware agentinfer.agentcache.core.api_adapter.AgentCacheIdentityMiddleware --middleware agentinfer.agentcache.core.api_adapter.AgentCacheLifecycleMiddleware
+..[agentinfer] --agentinfer injected: --async-scheduling --scheduler-cls agentinfer.agentcache.core.scheduler.AgentCacheAsyncSchedulerBridge --middleware agentinfer.agentcache.core.api_adapter.AgentCacheIdentityMiddleware --middleware agentinfer.agentcache.core.api_adapter.AgentCacheLifecycleMiddleware
+[agentinfer] defaulting AGENTCACHE_VLLM_LIFECYCLE_SOCKET=/tmp/agentinfer-vllm-lifecycle.sock
+.....[agentinfer] --agentinfer injected: --async-scheduling --scheduler-cls agentinfer.agentcache.core.scheduler.AgentCacheAsyncSchedulerBridge --middleware agentinfer.agentcache.core.api_adapter.AgentCacheIdentityMiddleware --middleware agentinfer.agentcache.core.api_adapter.AgentCacheLifecycleMiddleware
+..[agentinfer] --agentinfer injected: --scheduler-cls agentinfer.agentcache.mori.bridge.MoriSyncSchedulerBridge --middleware agentinfer.agentcache.mori.admission_api.MoriSchedulingMiddleware
+.[agentinfer] --agentinfer injected: --scheduler-cls agentinfer.agentcache.mori.bridge.MoriSyncSchedulerBridge --middleware agentinfer.agentcache.mori.admission_api.MoriSchedulingMiddleware
+.[agentinfer] --agentinfer injected: --async-scheduling --scheduler-cls agentinfer.agentcache.mori.bridge.MoriAsyncSchedulerBridge --middleware agentinfer.agentcache.mori.admission_api.MoriSchedulingMiddleware
+.[agentinfer] --agentinfer injected: --async-scheduling --scheduler-cls agentinfer.agentcache.mori.bridge.MoriAsyncSchedulerBridge --middleware agentinfer.agentcache.mori.admission_api.MoriSchedulingMiddleware
+.[agentinfer] --agentinfer injected: --scheduler-cls agentinfer.agentcache.mori.bridge.MoriSyncSchedulerBridge --middleware agentinfer.agentcache.mori.admission_api.MoriSchedulingMiddleware
+.[agentinfer] --agentinfer injected: --scheduler-cls agentinfer.agentcache.mori.bridge.MoriSyncSchedulerBridge --middleware agentinfer.agentcache.mori.admission_api.MoriSchedulingMiddleware
+.[agentinfer] --agentinfer injected: --async-scheduling --scheduler-cls agentinfer.agentcache.mori.bridge.MoriAsyncSchedulerBridge --middleware agentinfer.agentcache.mori.admission_api.MoriSchedulingMiddleware
+.[agentinfer] --agentinfer injected: --async-scheduling --scheduler-cls agentinfer.agentcache.mori.bridge.MoriAsyncSchedulerBridge --middleware agentinfer.agentcache.mori.admission_api.MoriSchedulingMiddleware
+........
+tests/agentcache/mori/test_clean_joint_stage_b_v2.py ..............Gemma 49k / 10 waiters: lookup median 17.38 us, decode schedule median 80.14 us
+Gemma 49k / pure decode: schedule median 56.15 us
+.Gemma 60K / 8 waiters: 32-step decode median 179.49 us, backing-loss ranking median 517.50 us, max 533.68 us, rejected native lookups 0
+Gemma 60K / fragmented reclaim: three-victim plan median 259.02 us
+..........................................................................Gate 6 closure: 6,000 Host blocks 24.852 ms, pinned 0.031 ms, quote pin 0.024 ms
+...Gate 6 Gemma 49K backed: bulk 47.261 ms, decode median 0.088 ms, rejected quote 0.099 ms
+.Gate 6 Gemma 49K unbacked: bulk 7.228 ms, decode median 0.814 ms, rejected quote 0.856 ms
+....Gate 7 interior: protected guard 0.076 ms, pinned-tail heap 6.883 ms
+..Gate 7 Cell B lifecycle: total 620.313 ms, requests 205.657 ms, 210.860 ms, 203.796 ms
+.Gate 7 Cell B scheduler: admission 27.382 ms, decode-only 0.372 ms, 0.331 ms, 0.307 ms (3 protected quotes)
+.Gate 8a local: GPU quote 0.529 ms, Host quote 0.741 ms
+.Gate 8a restored: GPU quote 0.723 ms, Host quote 0.436 ms
+.Gate 8b warm decode: 1.314 ms, 1.028 ms, 0.944 ms (3 rejected quotes, 0 native lookups)
+.Gate 8b cold decode: 0.829 ms
+.Gate 8c unbacked dead cliff: 3.933 ms
+....Gate 9c quotes: HBM cold 6.330 ms, HBM repeat 5.692 ms, Host 6.015 ms
+Gate 9c decode interior pin churn (ms): 0.563, 0.484, 0.463, 0.462, 0.451, 0.468, 0.472, 0.459
+Gate 9c decode revision bumped (ms): 10.342, 10.015, 9.977, 10.014, 9.882, 10.044, 12.761, 6.791
+Gate 9c remove_batch unbacked Full: 12.162 ms
+..Gate 9e HBM 3500 victims: plan 6.017 ms, quote-only 1.813 ms
+Gate 9e decode with 10 distinct waiters (ms/step): 6.714, 5.928, 5.886, 5.861, 5.903, 5.874, 5.840, 5.823
+Gate 9e Host 3500 victims: plan 5.575 ms
+...
+tests/agentcache/mori/test_clean_joint_v8_engine.py .........................................................................................
+tests/agentcache/mori/test_hiradix.py ...................
+tests/agentcache/mori/test_kv_cache_manager.py .............................
+tests/agentcache/mori/test_offload.py .............................
+tests/agentcache/mori/test_scheduler.py ...............................................
+tests/agentcache/mori/test_worker.py .............................
+tests/agentcache/test_entrypoints.py ...
+tests/agentcache/test_mori_compat.py ...........
+tests/agentcache/test_mori_direct_api.py .........
+tests/agentcache/test_mori_embedded_engine.py ..............
+tests/agentcache/test_mori_published_touch.py ....
+tests/agentcache/test_mori_sse_framing.py .........
+tests/agentcache/test_mori_transfer_layout.py ..................
+tests/agentcache/test_mori_vllm_components.py .......................
+tests/e2e/acc/test_correctness.py ss
+tests/e2e/function/agentbench/jiuwenswarm/test_live_swebench.py ss
+tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py ssssssssssssss
+tests/helpers/test_marks.py .......................running: /data/zx-envs/agentinfer-vllm-0.31.0/bin/python -mpytest --basetemp=/var/tmp/cj-v237/test_collection_rejects_invalid_marks0/runpytest-0 tests --collect-only -q -p no:cacheprovider
+     in: /var/tmp/cj-v237/test_collection_rejects_invalid_marks0
+tests/test_sample.py::test_sample
+
+=============================== warnings summary ===============================
+tests/test_sample.py:2
+  /var/tmp/cj-v237/test_collection_rejects_invalid_marks0/tests/test_sample.py:2: PytestUnknownMarkWarning: Unknown pytest.mark.cards_8 - is this a typo?  You can register custom marks to avoid this warning - for details, see https://docs.pytest.org/en/stable/how-to/mark.html
+    pytestmark = [pytest.mark.cpu, pytest.mark.cards_8]
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+1 test collected in 0.01s
+ERROR: tests/test_sample.py::test_sample: unregistered marker 'cards_8'
+
+.running: /data/zx-envs/agentinfer-vllm-0.31.0/bin/python -mpytest --basetemp=/var/tmp/cj-v237/test_collection_rejects_invalid_marks1/runpytest-0 tests --collect-only -q -p no:cacheprovider
+     in: /var/tmp/cj-v237/test_collection_rejects_invalid_marks1
+tests/test_sample.py::test_sample
+
+1 test collected in 0.01s
+ERROR: tests/test_sample.py::test_sample: multiple model markers: ['cpu', 'L20']
+
+.running: /data/zx-envs/agentinfer-vllm-0.31.0/bin/python -mpytest --basetemp=/var/tmp/cj-v237/test_collection_rejects_invalid_marks2/runpytest-0 tests --collect-only -q -p no:cacheprovider
+     in: /var/tmp/cj-v237/test_collection_rejects_invalid_marks2
+tests/test_sample.py::test_sample
+
+1 test collected in 0.01s
+ERROR: tests/test_sample.py::test_sample: missing model declaration; use test_marks(hardware=..., ci=...) or a case JSON mark object
+
+.running: /data/zx-envs/agentinfer-vllm-0.31.0/bin/python -mpytest --basetemp=/var/tmp/cj-v237/test_core_declarations_excluded_from_ready0/runpytest-0 tests -q -m cpu and ready -p no:cacheprovider
+     in: /var/tmp/cj-v237/test_core_declarations_excluded_from_ready0
+.                                                                        [100%]
+1 passed, 6 deselected in 0.01s
+.running: /data/zx-envs/agentinfer-vllm-0.31.0/bin/python -mpytest --basetemp=/var/tmp/cj-v237/test_e2e_json_collection0/runpytest-0 tests/e2e --collect-only -q -p no:cacheprovider
+     in: /var/tmp/cj-v237/test_e2e_json_collection0
+tests/e2e/test_sample.py::test_sample[sample]
+
+1 test collected in 0.01s
+.running: /data/zx-envs/agentinfer-vllm-0.31.0/bin/python -mpytest --basetemp=/var/tmp/cj-v237/test_e2e_json_collection1/runpytest-0 tests/e2e --collect-only -q -p no:cacheprovider
+     in: /var/tmp/cj-v237/test_e2e_json_collection1
+tests/e2e/test_sample.py::test_sample[sample]
+
+1 test collected in 0.01s
+.running: /data/zx-envs/agentinfer-vllm-0.31.0/bin/python -mpytest --basetemp=/var/tmp/cj-v237/test_e2e_json_collection2/runpytest-0 tests/e2e --collect-only -q -p no:cacheprovider
+     in: /var/tmp/cj-v237/test_e2e_json_collection2
+tests/e2e/test_sample.py::test_sample[sample]
+
+1 test collected in 0.01s
+.running: /data/zx-envs/agentinfer-vllm-0.31.0/bin/python -mpytest --basetemp=/var/tmp/cj-v237/test_e2e_json_collection3/runpytest-0 tests/e2e --collect-only -q -p no:cacheprovider
+     in: /var/tmp/cj-v237/test_e2e_json_collection3
+
+==================================== ERRORS ====================================
+__________________ ERROR collecting tests/e2e/test_sample.py ___________________
+tests/e2e/conftest.py:64: in pytest_generate_tests
+    marks = resolve_pytest_marks(payload.get("mark"), metafunc.config)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/helpers/marks.py:97: in resolve_pytest_marks
+    _validate_timeout(mark_field["timeout"])
+tests/helpers/marks.py:62: in _validate_timeout
+    raise ValueError("timeout must be a finite positive number of seconds")
+E   ValueError: timeout must be a finite positive number of seconds
+
+The above exception was the direct cause of the following exception:
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/pluggy/_caller.py:197: in __call__
+    return self._hookexec(
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/pluggy/_manager.py:183: in _hookexec
+    return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/_pytest/python.py:270: in pytest_pycollect_makeitem
+    return list(collector._genfunctions(name, obj))
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/_pytest/python.py:496: in _genfunctions
+    self.ihook.pytest_generate_tests.call_extra(methods, dict(metafunc=metafunc))
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/pluggy/_caller.py:262: in call_extra
+    return self._hookexec(self.name, hookimpls, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/pluggy/_manager.py:183: in _hookexec
+    return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/e2e/conftest.py:83: in pytest_generate_tests
+    raise pytest.UsageError(f"{metafunc.definition.nodeid} [{path}]: {exc}") from exc
+E   pytest.UsageError: tests/e2e/test_sample.py::test_sample [/var/tmp/cj-v237/test_e2e_json_collection3/tests/e2e/cases/sample.json]: timeout must be a finite positive number of seconds
+=========================== short test summary info ============================
+ERROR tests/e2e/test_sample.py - pytest.UsageError: tests/e2e/test_sample.py:...
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+no tests collected, 1 error in 0.10s
+.running: /data/zx-envs/agentinfer-vllm-0.31.0/bin/python -mpytest --basetemp=/var/tmp/cj-v237/test_e2e_json_collection4/runpytest-0 tests/e2e --collect-only -q -p no:cacheprovider
+     in: /var/tmp/cj-v237/test_e2e_json_collection4
+
+==================================== ERRORS ====================================
+__________________ ERROR collecting tests/e2e/test_sample.py ___________________
+tests/e2e/conftest.py:64: in pytest_generate_tests
+    marks = resolve_pytest_marks(payload.get("mark"), metafunc.config)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/helpers/marks.py:101: in resolve_pytest_marks
+    validate_marks([mark.mark for mark in marks], config)
+tests/helpers/marks.py:72: in validate_marks
+    raise ValueError(f"unregistered marker {name!r}")
+E   ValueError: unregistered marker 'cards_8'
+
+The above exception was the direct cause of the following exception:
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/pluggy/_caller.py:197: in __call__
+    return self._hookexec(
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/pluggy/_manager.py:183: in _hookexec
+    return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/_pytest/python.py:270: in pytest_pycollect_makeitem
+    return list(collector._genfunctions(name, obj))
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/_pytest/python.py:496: in _genfunctions
+    self.ihook.pytest_generate_tests.call_extra(methods, dict(metafunc=metafunc))
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/pluggy/_caller.py:262: in call_extra
+    return self._hookexec(self.name, hookimpls, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/pluggy/_manager.py:183: in _hookexec
+    return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/e2e/conftest.py:83: in pytest_generate_tests
+    raise pytest.UsageError(f"{metafunc.definition.nodeid} [{path}]: {exc}") from exc
+E   pytest.UsageError: tests/e2e/test_sample.py::test_sample [/var/tmp/cj-v237/test_e2e_json_collection4/tests/e2e/cases/sample.json]: unregistered marker 'cards_8'
+=============================== warnings summary ===============================
+tests/helpers/marks.py:48
+  /var/tmp/cj-v237/test_e2e_json_collection4/tests/helpers/marks.py:48: PytestUnknownMarkWarning: Unknown pytest.mark.cards_8 - is this a typo?  You can register custom marks to avoid this warning - for details, see https://docs.pytest.org/en/stable/how-to/mark.html
+    marks.append(getattr(pytest.mark, f"cards_{num_cards}"))
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+ERROR tests/e2e/test_sample.py - pytest.UsageError: tests/e2e/test_sample.py:...
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+no tests collected, 1 error in 0.10s
+.running: /data/zx-envs/agentinfer-vllm-0.31.0/bin/python -mpytest --basetemp=/var/tmp/cj-v237/test_e2e_json_collection5/runpytest-0 tests/e2e --collect-only -q -p no:cacheprovider
+     in: /var/tmp/cj-v237/test_e2e_json_collection5
+
+==================================== ERRORS ====================================
+__________________ ERROR collecting tests/e2e/test_sample.py ___________________
+tests/e2e/conftest.py:64: in pytest_generate_tests
+    marks = resolve_pytest_marks(payload.get("mark"), metafunc.config)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/helpers/marks.py:95: in resolve_pytest_marks
+    raise ValueError("mark requires hardware")
+E   ValueError: mark requires hardware
+
+The above exception was the direct cause of the following exception:
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/pluggy/_caller.py:197: in __call__
+    return self._hookexec(
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/pluggy/_manager.py:183: in _hookexec
+    return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/_pytest/python.py:270: in pytest_pycollect_makeitem
+    return list(collector._genfunctions(name, obj))
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/_pytest/python.py:496: in _genfunctions
+    self.ihook.pytest_generate_tests.call_extra(methods, dict(metafunc=metafunc))
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/pluggy/_caller.py:262: in call_extra
+    return self._hookexec(self.name, hookimpls, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/pluggy/_manager.py:183: in _hookexec
+    return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/e2e/conftest.py:83: in pytest_generate_tests
+    raise pytest.UsageError(f"{metafunc.definition.nodeid} [{path}]: {exc}") from exc
+E   pytest.UsageError: tests/e2e/test_sample.py::test_sample [/var/tmp/cj-v237/test_e2e_json_collection5/tests/e2e/cases/sample.json]: mark requires hardware
+=========================== short test summary info ============================
+ERROR tests/e2e/test_sample.py - pytest.UsageError: tests/e2e/test_sample.py:...
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+no tests collected, 1 error in 0.10s
+.running: /data/zx-envs/agentinfer-vllm-0.31.0/bin/python -mpytest --basetemp=/var/tmp/cj-v237/test_e2e_json_collection6/runpytest-0 tests/e2e --collect-only -q -p no:cacheprovider
+     in: /var/tmp/cj-v237/test_e2e_json_collection6
+
+==================================== ERRORS ====================================
+__________________ ERROR collecting tests/e2e/test_sample.py ___________________
+tests/e2e/conftest.py:64: in pytest_generate_tests
+    marks = resolve_pytest_marks(payload.get("mark"), metafunc.config)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/helpers/marks.py:93: in resolve_pytest_marks
+    raise ValueError("mark must be an object containing hardware and optional num_cards/ci/timeout")
+E   ValueError: mark must be an object containing hardware and optional num_cards/ci/timeout
+
+The above exception was the direct cause of the following exception:
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/pluggy/_caller.py:197: in __call__
+    return self._hookexec(
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/pluggy/_manager.py:183: in _hookexec
+    return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/_pytest/python.py:270: in pytest_pycollect_makeitem
+    return list(collector._genfunctions(name, obj))
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/_pytest/python.py:496: in _genfunctions
+    self.ihook.pytest_generate_tests.call_extra(methods, dict(metafunc=metafunc))
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/pluggy/_caller.py:262: in call_extra
+    return self._hookexec(self.name, hookimpls, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/pluggy/_manager.py:183: in _hookexec
+    return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/e2e/conftest.py:83: in pytest_generate_tests
+    raise pytest.UsageError(f"{metafunc.definition.nodeid} [{path}]: {exc}") from exc
+E   pytest.UsageError: tests/e2e/test_sample.py::test_sample [/var/tmp/cj-v237/test_e2e_json_collection6/tests/e2e/cases/sample.json]: mark must be an object containing hardware and optional num_cards/ci/timeout
+=========================== short test summary info ============================
+ERROR tests/e2e/test_sample.py - pytest.UsageError: tests/e2e/test_sample.py:...
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+no tests collected, 1 error in 0.10s
+.running: /data/zx-envs/agentinfer-vllm-0.31.0/bin/python -mpytest --basetemp=/var/tmp/cj-v237/test_e2e_benchmark_array_expands_with_marks_and_filtering0/runpytest-0 tests/e2e -q -m L20 and cards_2 and ready -p no:cacheprovider
+     in: /var/tmp/cj-v237/test_e2e_benchmark_array_expands_with_marks_and_filtering0
+...                                                                      [100%]
+3 passed in 0.01s
+running: /data/zx-envs/agentinfer-vllm-0.31.0/bin/python -mpytest --basetemp=/var/tmp/cj-v237/test_e2e_benchmark_array_expands_with_marks_and_filtering0/runpytest-1 tests/e2e --test-config-file tests/e2e/cases/matrix.json -q -k zcode and plan -p no:cacheprovider
+     in: /var/tmp/cj-v237/test_e2e_benchmark_array_expands_with_marks_and_filtering0
+.                                                                        [100%]
+1 passed, 2 deselected in 0.01s
+.running: /data/zx-envs/agentinfer-vllm-0.31.0/bin/python -mpytest --basetemp=/var/tmp/cj-v237/test_agentbench_session_owns_one_model_process0/runpytest-0 tests/e2e/agentbench -q -p no:cacheprovider
+     in: /var/tmp/cj-v237/test_agentbench_session_owns_one_model_process0
+.......                                                                  [100%]
+7 passed in 0.02s
+.running: /data/zx-envs/agentinfer-vllm-0.31.0/bin/python -mpytest --basetemp=/var/tmp/cj-v237/test_agentbench_session_owns_one_model_process1/runpytest-0 tests/e2e/agentbench -q -p no:cacheprovider -k claude and single
+     in: /var/tmp/cj-v237/test_agentbench_session_owns_one_model_process1
+F                                                                        [100%]
+=================================== FAILURES ===================================
+______________________ test_shared[matrix/claude/single] _______________________
+
+pytestconfig = <_pytest.config.Config object at 0x7f71fbd5ae40>
+case_file = PosixPath('/var/tmp/cj-v237/test_agentbench_session_owns_one_model_process1/tests/e2e/agentbench/cases/matrix.json')
+benchmark_index = 0
+agentbench_server = <function agentbench_server.<locals>.use at 0x7f71fa7d5ee0>
+
+    def test_shared(pytestconfig, case_file, benchmark_index, agentbench_server):
+        config = load_pytest_case(pytestconfig, case_file, benchmark_index=benchmark_index)
+        if False and benchmark_index == 1:
+            config = replace(config, host='localhost')
+>       bound = agentbench_server(config)
+                ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/e2e/agentbench/test_shared.py:8: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/e2e/agentbench/conftest.py:26: in use
+    server.start()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <tests.e2e.agentbench.conftest.FakeVllmServer object at 0x7f71fb0655e0>
+
+    def start(self):
+        with Path('server-events.txt').open('a') as f: f.write('start\n')
+>       if True: raise RuntimeError('model startup failed')
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       RuntimeError: model startup failed
+
+tests/e2e/agentbench/conftest.py:56: RuntimeError
+=========================== short test summary info ============================
+FAILED tests/e2e/agentbench/test_shared.py::test_shared[matrix/claude/single]
+1 failed, 6 deselected in 0.03s
+.running: /data/zx-envs/agentinfer-vllm-0.31.0/bin/python -mpytest --basetemp=/var/tmp/cj-v237/test_agentbench_session_owns_one_model_process2/runpytest-0 tests/e2e/agentbench -q -p no:cacheprovider
+     in: /var/tmp/cj-v237/test_agentbench_session_owns_one_model_process2
+.F.....                                                                  [100%]
+=================================== FAILURES ===================================
+___________________ test_shared[matrix/claude/plan-subagent] ___________________
+
+pytestconfig = <_pytest.config.Config object at 0x7fa7af0eed50>
+case_file = PosixPath('/var/tmp/cj-v237/test_agentbench_session_owns_one_model_process2/tests/e2e/agentbench/cases/matrix.json')
+benchmark_index = 1
+agentbench_server = <function agentbench_server.<locals>.use at 0x7fa7ad6b9e40>
+
+    def test_shared(pytestconfig, case_file, benchmark_index, agentbench_server):
+        config = load_pytest_case(pytestconfig, case_file, benchmark_index=benchmark_index)
+        if True and benchmark_index == 1:
+            config = replace(config, host='localhost')
+>       bound = agentbench_server(config)
+                ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/e2e/agentbench/test_shared.py:8: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+config = E2EConfig(case=BenchmarkCase(test_name='qwen3_coder_agents_1x1', scenario=<PerfScenario.BASELINE: 'baseline'>, descrip...ts/function/agentbench/vllm-logs'), run_tag='1212-091016-d51d2d', wait_for_vllm_ready=True, benchmark_run_as_user=None)
+
+    def use(config: E2EConfig) -> E2EConfig:
+        """Bind each benchmark entry to the session's one deployment."""
+        nonlocal server
+        if server is None:
+            server = VllmServer(config=config)
+            server.start()
+        elif (
+            config.case.deploy != server.config.case.deploy
+            or config.host != server.config.host
+            or config.case.benchmark_params.get("port") != server.config.case.benchmark_params.get("port")
+        ):
+>           raise ValueError("functional benchmarks in one pytest session must share the same deployment")
+E           ValueError: functional benchmarks in one pytest session must share the same deployment
+
+tests/e2e/agentbench/conftest.py:32: ValueError
+=========================== short test summary info ============================
+FAILED tests/e2e/agentbench/test_shared.py::test_shared[matrix/claude/plan-subagent]
+1 failed, 6 passed in 0.05s
+..................
+tests/scheduling/test_clean_joint_v4.py .............................
+tests/scheduling/test_clean_joint_v8.py ..............
+tests/scheduling/test_clean_joint_v9.py ......
+tests/scheduling/test_identity.py .............................
+tests/scheduling/test_program_runtime.py ...................
+tests/scheduling/test_progress_ttl_rolling_stats.py ....................................
+tests/scheduling/test_progress_ttl_runtime.py ...............
+tests/scheduling/test_progress_ttl_strategy.py ..................................................................
+tests/scheduling/test_scheduling_contracts.py .......
+tests/scheduling/test_strategy_contracts.py ......................................
+tests/tools/test_calibration.py .......................................usage: pytest [-h] [--base-url BASE_URL] --model MODEL
+              [--output-dir OUTPUT_DIR]
+              [--data-parallel-rank DATA_PARALLEL_RANK]
+              [--prompt-lengths PROMPT_LENGTHS] [--repeats REPEATS]
+              [--shuffle-seed SHUFFLE_SEED] [--timeout TIMEOUT] [--overwrite]
+pytest: error: argument --repeats: expected a positive integer
+.usage: pytest [-h] [--base-url BASE_URL] --model MODEL
+              [--output-dir OUTPUT_DIR]
+              [--data-parallel-rank DATA_PARALLEL_RANK]
+              [--prompt-lengths PROMPT_LENGTHS] [--repeats REPEATS]
+              [--shuffle-seed SHUFFLE_SEED] [--timeout TIMEOUT] [--overwrite]
+pytest: error: argument --timeout: expected a finite positive number
+.usage: pytest [-h] [--base-url BASE_URL] --model MODEL
+              [--output-dir OUTPUT_DIR]
+              [--data-parallel-rank DATA_PARALLEL_RANK]
+              [--prompt-lengths PROMPT_LENGTHS] [--repeats REPEATS]
+              [--shuffle-seed SHUFFLE_SEED] [--timeout TIMEOUT] [--overwrite]
+pytest: error: argument --data-parallel-rank: expected a non-negative integer
+.usage: pytest [-h] [--base-url BASE_URL] --model MODEL
+              [--output-dir OUTPUT_DIR]
+              [--data-parallel-rank DATA_PARALLEL_RANK]
+              [--batch-sizes BATCH_SIZES] [--context-lengths CONTEXT_LENGTHS]
+              [--output-tokens OUTPUT_TOKENS]
+              [--warmup-settle-seconds WARMUP_SETTLE_SECONDS]
+              [--repeats REPEATS] [--max-kv-fraction MAX_KV_FRACTION]
+              [--shuffle-seed SHUFFLE_SEED] [--timeout TIMEOUT] [--overwrite]
+pytest: error: argument --output-tokens: expected a positive integer
+.usage: pytest [-h] [--base-url BASE_URL] --model MODEL
+              [--output-dir OUTPUT_DIR]
+              [--data-parallel-rank DATA_PARALLEL_RANK]
+              [--batch-sizes BATCH_SIZES] [--context-lengths CONTEXT_LENGTHS]
+              [--output-tokens OUTPUT_TOKENS]
+              [--warmup-settle-seconds WARMUP_SETTLE_SECONDS]
+              [--repeats REPEATS] [--max-kv-fraction MAX_KV_FRACTION]
+              [--shuffle-seed SHUFFLE_SEED] [--timeout TIMEOUT] [--overwrite]
+pytest: error: argument --warmup-settle-seconds: expected a finite non-negative number
+.usage: pytest [-h] [--base-url BASE_URL] --model MODEL
+              [--output-dir OUTPUT_DIR]
+              [--data-parallel-rank DATA_PARALLEL_RANK]
+              [--batch-sizes BATCH_SIZES] [--context-lengths CONTEXT_LENGTHS]
+              [--output-tokens OUTPUT_TOKENS]
+              [--warmup-settle-seconds WARMUP_SETTLE_SECONDS]
+              [--repeats REPEATS] [--max-kv-fraction MAX_KV_FRACTION]
+              [--shuffle-seed SHUFFLE_SEED] [--timeout TIMEOUT] [--overwrite]
+pytest: error: argument --repeats: expected a positive integer
+.usage: pytest [-h] [--base-url BASE_URL] --model MODEL
+              [--output-dir OUTPUT_DIR]
+              [--data-parallel-rank DATA_PARALLEL_RANK]
+              [--batch-sizes BATCH_SIZES] [--context-lengths CONTEXT_LENGTHS]
+              [--output-tokens OUTPUT_TOKENS]
+              [--warmup-settle-seconds WARMUP_SETTLE_SECONDS]
+              [--repeats REPEATS] [--max-kv-fraction MAX_KV_FRACTION]
+              [--shuffle-seed SHUFFLE_SEED] [--timeout TIMEOUT] [--overwrite]
+pytest: error: argument --max-kv-fraction: expected a finite positive number
+.usage: pytest [-h] [--base-url BASE_URL] --model MODEL
+              [--output-dir OUTPUT_DIR]
+              [--data-parallel-rank DATA_PARALLEL_RANK]
+              [--batch-sizes BATCH_SIZES] [--context-lengths CONTEXT_LENGTHS]
+              [--output-tokens OUTPUT_TOKENS]
+              [--warmup-settle-seconds WARMUP_SETTLE_SECONDS]
+              [--repeats REPEATS] [--max-kv-fraction MAX_KV_FRACTION]
+              [--shuffle-seed SHUFFLE_SEED] [--timeout TIMEOUT] [--overwrite]
+pytest: error: argument --max-kv-fraction: expected a fraction in (0, 1]
+.usage: pytest [-h] [--base-url BASE_URL] --model MODEL
+              [--output-dir OUTPUT_DIR]
+              [--data-parallel-rank DATA_PARALLEL_RANK]
+              [--batch-sizes BATCH_SIZES] [--context-lengths CONTEXT_LENGTHS]
+              [--output-tokens OUTPUT_TOKENS]
+              [--warmup-settle-seconds WARMUP_SETTLE_SECONDS]
+              [--repeats REPEATS] [--max-kv-fraction MAX_KV_FRACTION]
+              [--shuffle-seed SHUFFLE_SEED] [--timeout TIMEOUT] [--overwrite]
+pytest: error: argument --timeout: expected a finite positive number
+.usage: pytest [-h] [--base-url BASE_URL] --model MODEL
+              [--output-dir OUTPUT_DIR]
+              [--data-parallel-rank DATA_PARALLEL_RANK]
+              [--batch-sizes BATCH_SIZES] [--context-lengths CONTEXT_LENGTHS]
+              [--output-tokens OUTPUT_TOKENS]
+              [--warmup-settle-seconds WARMUP_SETTLE_SECONDS]
+              [--repeats REPEATS] [--max-kv-fraction MAX_KV_FRACTION]
+              [--shuffle-seed SHUFFLE_SEED] [--timeout TIMEOUT] [--overwrite]
+pytest: error: argument --data-parallel-rank: expected a non-negative integer
+......
+tests/tools/test_sr_config_tool.py ....
+
+=============================== warnings summary ===============================
+../../../../zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/torch/jit/_script.py:365: 14 warnings
+  /data/zx-envs/agentinfer-vllm-0.31.0/lib/python3.12/site-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.
+    warnings.warn(
+
+tests/agentcache/mori/test_clean_joint_v8_engine.py::test_peek_is_read_only_and_host_warmth_erodes_within_epoch
+  /data/zx/agent-kvc/.worktrees/clean-joint-stage-b-v2/tests/agentcache/mori/test_clean_joint_v8_engine.py:762: DeprecationWarning: Pickle, copy, and deepcopy support will be removed from itertools in Python 3.14.
+    clock = tree.clock.__reduce__()
+
+tests/agentcache/mori/test_clean_joint_v8_engine.py::test_peek_is_read_only_and_host_warmth_erodes_within_epoch
+  /data/zx/agent-kvc/.worktrees/clean-joint-stage-b-v2/tests/agentcache/mori/test_clean_joint_v8_engine.py:766: DeprecationWarning: Pickle, copy, and deepcopy support will be removed from itertools in Python 3.14.
+    assert tree.clock.__reduce__() == clock
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+SKIPPED [1] tests/agentbench/test_terminalbench_offline.py:21: could not import 'harbor': No module named 'harbor'
+SKIPPED [2] tests/agentbench/agents/dsh/test_dsh_benchmark_integration.py:58: Pinned DSH is not installed
+SKIPPED [2] tests/agentbench/agents/dsh/test_dsh_benchmark_integration.py:146: Pinned DSH is not installed
+SKIPPED [1] tests/agentbench/agents/dsh/test_dsh_benchmark_integration.py:203: Pinned DSH is not installed
+SKIPPED [5] tests/agentbench/agents/dsh/test_dsh_benchmark_integration.py:220: Pinned DSH is not installed
+SKIPPED [1] tests/agentbench/agents/dsh/test_dsh_sandbox_integration.py:94: dsh is not installed
+SKIPPED [2] tests/agentbench/agents/zcode/test_zcode_integration.py:91: Set ZCODE_TEST_EXECUTABLE to the pinned ZCode launcher
+SKIPPED [2] tests/agentbench/agents/zcode/test_zcode_integration.py:145: Set ZCODE_TEST_EXECUTABLE to the pinned ZCode launcher
+SKIPPED [1] tests/agentbench/agents/zcode/test_zcode_integration.py:189: Set ZCODE_TEST_EXECUTABLE to the pinned ZCode launcher
+SKIPPED [2] tests/agentbench/agents/zcode/test_zcode_subagents.py:155: Set ZCODE_TEST_EXECUTABLE to the pinned ZCode launcher
+SKIPPED [2] tests/agentbench/agents/zcode/test_zcode_subagents.py:221: Set ZCODE_TEST_EXECUTABLE to the pinned ZCode launcher
+SKIPPED [1] tests/agentbench/agents/zcode/test_zcode_transport.py:60: Set ZCODE_TEST_EXECUTABLE to the pinned launcher
+SKIPPED [1] tests/agentbench/replay/test_tracelab.py:636: set REPLAY_LIVE_BASE_URL to run against a live vLLM server
+SKIPPED [1] tests/agentbench/test_isolation_boundary.py:190: requires Linux + AGENTBENCH_VLLM_URL + AGENTBENCH_VLLM_MODEL; run on L20; Claude also requires bwrap+socat
+SKIPPED [1] tests/agentbench/test_isolation_boundary.py:227: requires Linux + AGENTBENCH_VLLM_URL + AGENTBENCH_VLLM_MODEL; run on L20; Jiuwen also requires jiuwenbox-server
+SKIPPED [1] tests/agentbench/test_isolation_boundary.py:272: requires Linux + AGENTBENCH_VLLM_URL + AGENTBENCH_VLLM_MODEL; run on L20; Claude also requires bwrap+socat
+SKIPPED [1] tests/agentbench/test_isolation_config.py:86: symlink creation requires privilege on Windows; verified on L20 Linux
+SKIPPED [1] tests/e2e/acc/test_correctness.py:84: provide --correctness-run-dir to score existing artifacts
+SKIPPED [1] tests/e2e/acc/test_correctness.py:102: provide baseline and candidate correctness.json paths
+SKIPPED [2] tests/e2e/function/agentbench/jiuwenswarm/test_live_swebench.py:25: requires AGENTBENCH_VLLM_URL and AGENTBENCH_VLLM_MODEL
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:245: requires the WorkSwarm 0.2.8 environment
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:270: requires the WorkSwarm 0.2.8 environment
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:308: requires the WorkSwarm 0.2.8 environment
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:332: requires the WorkSwarm 0.2.8 environment
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:341: requires the WorkSwarm 0.2.8 environment
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:368: requires the WorkSwarm 0.2.8 environment
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:428: requires the WorkSwarm 0.2.8 environment
+SKIPPED [2] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:486: requires the WorkSwarm 0.2.8 environment
+SKIPPED [2] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:521: requires the WorkSwarm 0.2.8 environment
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:572: requires the WorkSwarm 0.2.8 environment
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:590: requires the WorkSwarm 0.2.8 environment
+SKIPPED [1] tests/e2e/function/agentbench/jiuwenswarm/test_native_runtime.py:650: requires the WorkSwarm 0.2.8 environment
+=== 2427 passed, 45 skipped, 32 deselected, 16 warnings in 399.70s (0:06:39) ===
