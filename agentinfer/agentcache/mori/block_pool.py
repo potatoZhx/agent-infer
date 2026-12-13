@@ -189,6 +189,40 @@ class MoriBlockPool(BlockPool):
         self._emit_block_removed_events(super()._remove_cached_block_hashes(block))
         index.invalid.discard(block.block_id)
 
+    def discard_detached_hashes_batch(self, index: HybridTierIndex, blocks: Iterable[KVCacheBlock]) -> None:
+        if self.enable_kv_cache_events or self.metrics_collector is not None:
+            for block in blocks:
+                self._discard_detached_hash(index, block)
+            return
+        cache = self.cached_block_hash_to_block._cache
+        pop_hash = self.cached_block_hash_to_block.pop
+        unexpected = self.cached_block_hash_to_block._unexpected_blocks_type
+        by_block = self.cached_block_hashes_by_block
+        slots = index.tree.slots[index.tier]
+        watchers = self._reuse_watchers
+        invalid = index.invalid
+        for block in blocks:
+            bid = block.block_id
+            assert not block.ref_cnt and bid not in watchers
+            assert bid not in slots
+            h = block.block_hash
+            if h is not None:
+                entry = cache.get(h)
+                if isinstance(entry, KVCacheBlock):
+                    if entry.block_id == bid:
+                        del cache[h]
+                elif isinstance(entry, dict):
+                    entry.pop(bid, None)
+                    if not entry:
+                        del cache[h]
+                elif entry is not None:
+                    unexpected(entry)
+            if bid in by_block:
+                for extra_h in by_block.pop(bid):
+                    pop_hash(extra_h, bid)
+            block.reset_hash()
+            invalid.discard(bid)
+
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
         index = self.hybrid_tier_index
         if index is None:

@@ -581,17 +581,40 @@ class _HybridEvictionBundle(NamedTuple):
     remote: tuple[tuple[int, int], ...]
 
 
+class _HybridSimpleRun(NamedTuple):
+    start: int
+    ids: tuple[int, ...]
+    stop: int
+
+
+def _expand_bundles(raw) -> list[_HybridEvictionBundle]:
+    out: list[_HybridEvictionBundle] = []
+    for item in raw:
+        if isinstance(item, _HybridSimpleRun):
+            start = item.start
+            for offset, bid in enumerate(item.ids):
+                ids = (bid,)
+                out.append(_HybridEvictionBundle(start + offset, ids, frozenset(ids), ()))
+        else:
+            out.append(item)
+    return out
+
+
 @dataclass(frozen=True, slots=True)
 class HybridEvictionPlan:
     tier: int
     pool: MoriBlockPool
     allocation: tuple[int, ...]
-    bundles: tuple[_HybridEvictionBundle, ...]
+    _bundles: tuple[_HybridEvictionBundle | _HybridSimpleRun, ...]
     price: float
     revision: tuple[int, int, int]
     generations: tuple[tuple[int, int], ...]
     protected: frozenset[int]
     repins: frozenset[int]
+
+    @property
+    def bundles(self) -> tuple[_HybridEvictionBundle, ...]:
+        return tuple(_expand_bundles(self._bundles))
 
 
 class HybridTierIndex:
@@ -696,16 +719,93 @@ class HybridTierIndex:
         slots = tree.slots[tier]
         replicas = tree.replicas[tier]
         invalid = self.invalid
-        watchers = self.pool._reuse_watchers
+        pool = self.pool
+        watchers = pool._reuse_watchers
+        by_block = pool.cached_block_hashes_by_block
+        unused = self.unused
+        ready_set = self.ready
+        unindexed = self.unindexed_hashed
+        watched = self.watched
+        bound_gens = self.bound_generations
+        gens = self.generations
+        repin = not ready
+        allowed_repins = self.allowed_repins
+        expected_synced = (
+            repin
+            and bool(allowed_repins)
+            and self.expected
+            == (
+                tree.revision,
+                tree.valuation_revision,
+                self.revision,
+            )
+        )
+        hot = tree._hot_cache[1] if not tier and tree._hot_cache is not None else ()
+        hard_hot = tree._hard_hot_cache[1] if not tier and tree._hard_hot_cache is not None else ()
+        rev_bumps = 0
+        pin_bumps = 0
+        last_expected = None
         dirty = {}
         delta_masks: dict[tuple[CompressedHybridNode, int], int] = {}
         accessed_edges: dict[CompressedHybridNode, None] = {}
         for block in blocks:
             bid = block.block_id
             if ready and bid in invalid and bid not in watchers:
-                self.pool.discard_hybrid_hash(block)
+                pool.discard_hybrid_hash(block)
                 continue
-            changed = self.classify(block, repin=not ready)
+            if (
+                not block.is_null
+                and not block.ref_cnt
+                and block.prev_free_block is not None
+                and block.next_free_block is not None
+            ):
+                if bid in watchers:
+                    new = watched
+                elif bid in slots and bound_gens.get(bid) == gens[bid] and bid not in invalid:
+                    new = ready_set
+                elif block.block_hash is not None or bid in by_block:
+                    new = unindexed
+                else:
+                    new = unused
+            else:
+                new = None
+            if bid in unused:
+                old = unused
+            elif bid in ready_set:
+                old = ready_set
+            elif bid in unindexed:
+                old = unindexed
+            elif bid in watched:
+                old = watched
+            else:
+                old = None
+            if new is old:
+                changed = False
+            else:
+                if old is ready_set:
+                    old.remove(bid)
+                elif old is not None:
+                    del old[bid]
+                if new is ready_set:
+                    new.add(bid)
+                elif new is not None:
+                    new[bid] = None
+                rev_bumps += 1
+                if expected_synced:
+                    if bid in allowed_repins:
+                        allowed_repins.remove(bid)
+                        last_expected = (tree.revision, tree.valuation_revision, self.revision + rev_bumps)
+                    else:
+                        expected_synced = False
+                changed = old is ready_set or new is ready_set
+                if changed:
+                    pin_bumps += 1
+                    if not tier:
+                        delta = 1 if new is ready_set else -1
+                        if bid in hot:
+                            tree._hot_ready += delta
+                        if bid in hard_hot:
+                            tree._hard_hot_ready += delta
             bindings = slots.get(bid, ())
             if changed and len(bindings) == 1:
                 binding = next(iter(bindings))
@@ -727,6 +827,12 @@ class HybridTierIndex:
                 if not ready:
                     accessed_edges.pop(edge, None)
                     accessed_edges[edge] = None
+        if rev_bumps:
+            self.revision += rev_bumps
+        if last_expected is not None:
+            self.expected = last_expected
+        if pin_bumps:
+            tree.pin_epoch += pin_bumps
         if delta_masks:
             ready_masks = self.ready_masks
             if ready:
@@ -845,18 +951,36 @@ class HybridTierIndex:
         protected = self.pool.hybrid_protected
         if protected and any(bid in protected for bid in ids):
             raise ValueError("Hybrid allocation protection changed")
-        while stop < len(plan.bundles) and plan.bundles[stop].start < end:
-            bundle = plan.bundles[stop]
-            if any(bid in protected or self.pool.blocks[bid].ref_cnt for bid in bundle.local) or any(
-                other.generations[bid] != gen or other.pool.blocks[bid].ref_cnt or bid in other.pool.hybrid_protected
-                for bid, gen in bundle.remote
+        raw_bundles = plan._bundles
+        remove_blocks = []
+        blocks_by_id = self.pool.blocks
+        while stop < len(raw_bundles) and raw_bundles[stop].start < end:
+            bundle = raw_bundles[stop]
+            if isinstance(bundle, _HybridSimpleRun):
+                lo = max(self.cursor, bundle.start) - bundle.start
+                hi = min(end, bundle.stop) - bundle.start
+                if lo < hi:
+                    remove_blocks.extend(blocks_by_id[bid] for bid in bundle.ids[lo:hi])
+                if end < bundle.stop:
+                    break
+                stop += 1
+                continue
+            if any(bid in protected or blocks_by_id[bid].ref_cnt for bid in bundle.local) or (
+                bundle.remote
+                and any(
+                    other.generations[bid] != gen
+                    or other.pool.blocks[bid].ref_cnt
+                    or bid in other.pool.hybrid_protected
+                    for bid, gen in bundle.remote
+                )
             ):
                 raise ValueError("Hybrid eviction dependency changed")
+            remove_blocks.append(blocks_by_id[bundle.ids[0]])
             stop += 1
-        if stop != self.bundle:
+        if remove_blocks:
             self.tree.remove_batch(
                 self.tier,
-                (self.pool.blocks[b.ids[0]] for b in plan.bundles[self.bundle : stop]),
+                remove_blocks,
                 allocating=frozenset(ids) if allocating else frozenset(),
             )
         self.bundle = stop
@@ -1480,6 +1604,10 @@ class HybridRadix:
         edge = next(edges)
         dirty = {}
         index = self.indexes[tier]
+        unused_idx = index.unused
+        ready_idx = index.ready
+        unindexed_idx = index.unindexed_hashed
+        watched_idx = index.watched
         replicas = self.replicas[tier]
         present_add: dict[tuple[CompressedHybridNode, int], int] = {}
         ready_add: dict[tuple[CompressedHybridNode, int], int] = {}
@@ -1506,7 +1634,9 @@ class HybridRadix:
             bid = block.block_id
             self._remember_binding(tier, block, binding)
             slots[offset] = block
-            changed = index.classify(block)
+            changed = (
+                not block.ref_cnt or bid in ready_idx or bid in unused_idx or bid in unindexed_idx or bid in watched_idx
+            ) and index.classify(block)
             if changed and len(self.slots[tier][bid]) > 1:
                 for ref in self.slots[tier][bid]:
                     if ref != binding:
@@ -2082,7 +2212,7 @@ class HybridRadix:
             tier,
             index.pool,
             tuple(search.selected),
-            tuple(search.bundles),
+            tuple(search._bundles),
             search.price,
             index.version,
             tuple((bid, index.generations[bid]) for bid in search.removed.union(search.selected)),
@@ -2484,10 +2614,34 @@ class HybridRadix:
     def _finish_removal(self, detached, trims, dirty, *, allocating=frozenset()):
         for tier, edges in enumerate(dirty):
             self._refresh_dirty_edges(tier, edges)
-        for tier, bid, generation in detached:
-            index = self.indexes[tier]
-            if index.generations[bid] == generation:
-                self._discard_detached(tier, index.pool.blocks[bid], allocating=allocating)
+        if allocating:
+            batch_discard = ([], [])
+            slots = self.slots
+            for tier, bid, generation in detached:
+                index = self.indexes[tier]
+                if index.generations[bid] != generation:
+                    continue
+                block = index.pool.blocks[bid]
+                if (
+                    bid in allocating
+                    and not block.ref_cnt
+                    and not block.is_null
+                    and bid not in slots[tier]
+                    and bid not in index.pool._reuse_watchers
+                ):
+                    if block.block_hash is not None or bid in index.pool.cached_block_hashes_by_block:
+                        batch_discard[tier].append(block)
+                    continue
+                self._discard_detached(tier, block, allocating=allocating)
+            for tier, blocks in enumerate(batch_discard):
+                if blocks:
+                    index = self.indexes[tier]
+                    index.pool.discard_detached_hashes_batch(index, blocks)
+        else:
+            for tier, bid, generation in detached:
+                index = self.indexes[tier]
+                if index.generations[bid] == generation:
+                    self._discard_detached(tier, index.pool.blocks[bid], allocating=allocating)
         # A leaf trim can merge its sibling into its parent. Only trim nodes
         # still connected to the tree.
         for edge in sorted(trims, key=lambda edge: edge.start, reverse=True):
@@ -2738,7 +2892,7 @@ class _HybridEvictionSearch:
         self._transfer = None
         self.selected = []
         self.selected_count = 0
-        self.bundles = []
+        self._bundles = []
         self.removed = set()
         self.removed_copies = set()
         self.dropped = set()
@@ -3682,9 +3836,13 @@ class _HybridEvictionSearch:
             lo = max(lo, (-other[4]) // stride)
         return lo
 
+    @property
+    def bundles(self) -> list[_HybridEvictionBundle]:
+        return _expand_bundles(self._bundles)
+
     def _record_batch_slot(self, start, bid):
         ids = (bid,)
-        self.bundles.append(_HybridEvictionBundle(start, ids, frozenset(ids), ()))
+        self._bundles.append(_HybridEvictionBundle(start, ids, frozenset(ids), ()))
         self.selected.append(bid)
         self.removed.add(bid)
 
@@ -3752,6 +3910,7 @@ class _HybridEvictionSearch:
         quote_only = self.quote_only
         check_guards = bool(protected or removed or blocked)
         selected, spent = self.selected_count, self.price
+        run_ids = []
         taken = {}
         group_items = tuple(groups.items())
         first_price = group_items[0][1][2] if group_items else price
@@ -3838,7 +3997,8 @@ class _HybridEvictionSearch:
                     if max_price is not None and total_price >= max_price:
                         break
                     if not quote_only:
-                        self._record_batch_slot(selected, bid)
+                        run_ids.append(bid)
+                        removed.add(bid)
                     selected += 1
                     spent = total_price
                     taken[g] = pos
@@ -3848,6 +4008,9 @@ class _HybridEvictionSearch:
                     continue
             break
 
+        if run_ids:
+            self._bundles.append(_HybridSimpleRun(self.selected_count, tuple(run_ids), selected))
+            self.selected.extend(run_ids)
         self.selected_count, self.price = selected, spent
         for g, pos in taken.items():
             mask = local[g] & ((1 << pos) - 1)
@@ -4038,7 +4201,7 @@ class _HybridEvictionSearch:
                         break
                     bundle_ids = tuple(bid for bid, _ in rem)
                     if not self.quote_only:
-                        self.bundles.append(_HybridEvictionBundle(selected, bundle_ids, frozenset(bundle_ids), ()))
+                        self._bundles.append(_HybridEvictionBundle(selected, bundle_ids, frozenset(bundle_ids), ()))
                         need = count - selected
                         self.selected.extend(bundle_ids[:need])
                     self.removed.update(bundle_ids)
@@ -4167,7 +4330,7 @@ class _HybridEvictionSearch:
                     ):
                         bundle_ids = tuple(bid for bid, _ in rem)
                         if not quote_only:
-                            self.bundles.append(_HybridEvictionBundle(selected, bundle_ids, frozenset(bundle_ids), ()))
+                            self._bundles.append(_HybridEvictionBundle(selected, bundle_ids, frozenset(bundle_ids), ()))
                             self.selected.extend(bundle_ids[: count - selected])
                         removed.update(bundle_ids)
                         selected += min(len(bundle_ids), count - selected)
@@ -4281,7 +4444,7 @@ class _HybridEvictionSearch:
                         swa_bids.sort()
                         bundle_ids = (full_bid, *swa_bids)
                         if not quote_only:
-                            self.bundles.append(_HybridEvictionBundle(selected, bundle_ids, frozenset(bundle_ids), ()))
+                            self._bundles.append(_HybridEvictionBundle(selected, bundle_ids, frozenset(bundle_ids), ()))
                             self.selected.extend(bundle_ids[: count - selected])
                         removed.update(bundle_ids)
                         selected += min(len(bundle_ids), count - selected)
@@ -4389,6 +4552,7 @@ class _HybridEvictionSearch:
         quote_only = self.quote_only
         check_guards = bool(protected or removed or blocked)
         selected, spent = self.selected_count, self.price
+        run_ids = []
         if not expired and not host_backed and not replicas:
             for block in reversed(blocks[lo - base : hi - base]):
                 if block is None or (bid := block.block_id) not in ready:
@@ -4401,7 +4565,8 @@ class _HybridEvictionSearch:
                 if max_price is not None and total_price >= max_price:
                     break
                 if not quote_only:
-                    self._record_batch_slot(selected, bid)
+                    run_ids.append(bid)
+                    removed.add(bid)
                 selected += 1
                 spent = total_price
                 length += 1
@@ -4430,7 +4595,8 @@ class _HybridEvictionSearch:
                 if max_price is not None and total_price >= max_price:
                     break
                 if not quote_only:
-                    self._record_batch_slot(selected, bid)
+                    run_ids.append(bid)
+                    removed.add(bid)
                 selected += 1
                 spent = total_price
                 if expired:
@@ -4439,6 +4605,9 @@ class _HybridEvictionSearch:
                 if selected == count:
                     break
         if length:
+            if run_ids:
+                self._bundles.append(_HybridSimpleRun(self.selected_count, tuple(run_ids), selected))
+                self.selected.extend(run_ids)
             self.selected_count, self.price = selected, spent
             if not expired:
                 taken = ((1 << length) - 1) << (hi - length)
@@ -4493,7 +4662,7 @@ class _HybridEvictionSearch:
                     other = self.tree.indexes[1 - tier]
                     local = frozenset(bid for side, _, bid in lost if side == tier)
                     remote = tuple({(bid, other.generations[bid]) for side, _, bid in lost if side != tier})
-                self.bundles.append(_HybridEvictionBundle(self.selected_count, ids, local, remote))
+                self._bundles.append(_HybridEvictionBundle(self.selected_count, ids, local, remote))
                 self.selected.extend(ids[:need])
                 self.selected_count = len(self.selected)
             self.price += price

@@ -4582,27 +4582,29 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
     hy3b.admission_miss = None
     assert w_aged_quote.request_id in owner3b.schedule().num_scheduled_tokens
 
-    # 4. Strict _hybrid_waiting_key cache ordering: holds_kv > HBM-hit > Host-warm > Cold (no cold jump).
+    # 4. Strict _hybrid_waiting_key cache ordering: holds_kv > HBM-hit > Host-warm > Aged-Cold (FIFO) > Young-Cold (SJF).
     tree3.v8.now = monotonic()
     k_warm = owner3._hybrid_waiting_key(
-        hybrid_request("w", 256, offset=8000), HybridPrefix(0, 128, 0), tree3.v8, use_mixed=True
+        hybrid_request("w", 256, offset=8000), HybridPrefix(0, 128, 0), tree3.v8, use_mixed=True, policy=pol3
     )
     k_cold_short = owner3._hybrid_waiting_key(
-        hybrid_request("c1", 64, offset=8100), HybridPrefix(0, 0, 0), tree3.v8, use_mixed=False
+        hybrid_request("c1", 64, offset=8100), HybridPrefix(0, 0, 0), tree3.v8, use_mixed=False, policy=pol3
     )
     k_cold_long = owner3._hybrid_waiting_key(
-        hybrid_request("c2", 256, offset=8200), HybridPrefix(0, 0, 0), tree3.v8, use_mixed=False
+        hybrid_request("c2", 256, offset=8200), HybridPrefix(0, 0, 0), tree3.v8, use_mixed=False, policy=pol3
     )
     k_cold_aged = hybrid_request("c3-aged", 512, offset=8250)
     pol3.state.enqueue(k_cold_aged.request_id, tree3.v8.now - 120.0, None)
-    k_cold_aged_key = owner3._hybrid_waiting_key(k_cold_aged, HybridPrefix(0, 0, 0), tree3.v8, use_mixed=False)
+    k_cold_aged_key = owner3._hybrid_waiting_key(
+        k_cold_aged, HybridPrefix(0, 0, 0), tree3.v8, use_mixed=False, policy=pol3
+    )
     k_hbm_short = owner3._hybrid_waiting_key(
-        hybrid_request("h1", 128, offset=8300), HybridPrefix(64, 64, 64), tree3.v8, use_mixed=False
+        hybrid_request("h1", 128, offset=8300), HybridPrefix(64, 64, 64), tree3.v8, use_mixed=False, policy=pol3
     )
     k_hbm_long = owner3._hybrid_waiting_key(
-        hybrid_request("h2", 256, offset=8400), HybridPrefix(64, 64, 64), tree3.v8, use_mixed=False
+        hybrid_request("h2", 256, offset=8400), HybridPrefix(64, 64, 64), tree3.v8, use_mixed=False, policy=pol3
     )
-    assert k_hbm_short < k_hbm_long < k_warm < k_cold_short < k_cold_long < k_cold_aged_key
+    assert k_hbm_short < k_hbm_long < k_warm < k_cold_aged_key < k_cold_short < k_cold_long
 
     # 5. Causal Q90 output reserve drops below static 4096 while policy=None matches prefill_output_reserve.
     long_req = hybrid_request("out", 64, offset=9000, output=4096)
@@ -5193,5 +5195,211 @@ def test_clean_joint_stage_b_gate_9h_phase2_joint_scheduling_and_cpu(monkeypatch
         patch19.setattr(hy19, "plan_eviction", spy_plan19)
         sched19 = o19.schedule().num_scheduled_tokens
     assert all(wid not in sched19 for wid in waiters19)
-    assert 1 <= len(quote_calls19) <= 2
+    assert 1 <= len(quote_calls19) <= 3
     assert idx19_v8.drain is None
+
+
+def test_v211_simple_run_coalescing_and_partial_allocation():
+    from agentinfer.agentcache.mori.hiradix import _HybridSimpleRun
+
+    manager, connector = hybrid_engine("gemma", capacity=128, host_pages=32, window=4)
+    policy = configure_owner(manager, connector).tree_cache.v8.v9
+    hybrid, pool = manager.hiradix.hybrid, manager.block_pool
+    request = hybrid_request("v211-run", 30 * 16 + 1, offset=100, output=16)
+    entries = [(0, pos) for pos in range(25)]
+    gate_6_seed(hybrid, request, 0, entries)
+    gate_6_seed(hybrid, request, 1, entries)
+    gate_6_tip(hybrid, request, units=25)
+    pool.get_new_blocks(len(hybrid.indexes[0].unused))
+
+    plan = hybrid.plan_eviction(0, 20, policy=policy)
+    assert plan is not None and len(plan.allocation) == 20
+    assert any(isinstance(b, _HybridSimpleRun) for b in plan._bundles)
+    assert len(plan._bundles) < len(plan.allocation)
+    assert len(plan.bundles) == len(plan.allocation)
+    assert all(len(b.ids) == 1 and not b.remote for b in plan.bundles)
+
+    hybrid.prepare(plan)
+    reused = []
+    for chunk in (7, 8, 5):
+        reused.extend(pool.get_new_blocks(chunk))
+    assert hybrid.indexes[0].prepared is None
+    assert tuple(b.block_id for b in reused) == plan.allocation
+    assert all(b.block_hash is None and b.ref_cnt == 1 and b.block_id not in hybrid.slots[0] for b in reused)
+
+
+@pytest.mark.parametrize("emit_events", [False, True])
+def test_v211_discard_detached_hashes_batch_parity(emit_events):
+    from vllm.distributed.kv_events import BlockRemoved
+
+    manager, _ = hybrid_engine("gemma", capacity=64, host_pages=16, window=4)
+    pool = manager.block_pool
+    pool.enable_kv_cache_events = emit_events
+    index = manager.hiradix.hybrid.indexes[0]
+    blocks = pool.get_new_blocks(6)
+    dup_hash = make_block_hash_with_group_id(sha256(b"v211-dup").digest(), 0)
+    extra_hash = make_block_hash_with_group_id(sha256(b"v211-extra").digest(), 0)
+    for i, blk in enumerate(blocks):
+        key = dup_hash if i < 2 else make_block_hash_with_group_id(sha256(f"v211-{i}".encode()).digest(), 0)
+        pool._insert_block_hash(key, blk, (i + 1) * 16)
+        if i == 2:
+            pool._insert_block_hash(extra_hash, blk, 48)
+        index.invalid.add(blk.block_id)
+    pool.free_blocks(blocks)
+    pool.discard_detached_hashes_batch(index, blocks)
+    assert not pool.cached_block_hash_to_block._cache
+    assert not pool.cached_block_hashes_by_block
+    assert all(blk.block_hash is None and blk.block_id not in index.invalid for blk in blocks)
+    if emit_events:
+        removed = [ev for ev in pool.kv_event_queue if isinstance(ev, BlockRemoved)]
+        assert len(removed) == len(blocks) + 1
+
+
+def test_v211_pin_changed_batch_parity():
+    manager, connector = hybrid_engine("gemma", capacity=96, host_pages=32, window=4)
+    owner = configure_owner(manager, connector)
+    tree = owner.tree_cache
+    hybrid, pool, index = tree.hybrid, manager.block_pool, tree.hybrid.indexes[0]
+    req = hybrid_request("v211-pin", 16 * 16 + 1, offset=200, output=16)
+    entries = swa_band_entries(hybrid, 12)
+    bound = gate_6_seed(hybrid, req, 0, entries)
+    ref = bind_program(tree, req, "v211-pin-prog")
+    hybrid.claim(ref, hybrid.insert(req.block_hashes, 12)[-1], 12)
+    blocks = list(bound.values())
+    now = monotonic()
+    tree.v8.now = now
+    for _ in range(5):
+        tree.v8.factors.global_factors.hazard.observe(0.5)
+    tree.v8.factors.set_program_factors(
+        ref,
+        SimpleNamespace(
+            acting_since=now - 0.1,
+            native_acting=True,
+            turns_observed=3,
+            hazard=tree.v8.factors.global_factors.hazard,
+            open_tool_gap=True,
+            last_tokens=192,
+            hold_s=6.0,
+        ),
+    )
+    tree.v8.changed(ref, tree.v8.factors.for_program(ref))
+    _ = hybrid.hot_slots(tree.v8)
+    _ = hybrid.hard_acting_hot_slots(tree.v8, tree.v8.v9)
+    assert hybrid._hot_ready == len(blocks)
+    assert hybrid._hard_hot_ready == len(blocks)
+
+    plan = hybrid.plan_eviction(0, len(blocks) // 2, protected=frozenset(), policy=tree.v8.v9)
+    assert plan is not None
+    hybrid.prepare(plan)
+    subset = blocks[:4]
+    index.allowed_repins = {b.block_id for b in subset}
+    rev_before = index.revision
+    pin_before = hybrid.pin_epoch
+
+    pool.touch(subset)
+    assert index.revision == rev_before + len(subset)
+    assert index.expected == index.version
+    assert hybrid.pin_epoch == pin_before + len(subset)
+    assert hybrid._hot_ready == len(blocks) - len(subset)
+    assert hybrid._hard_hot_ready == len(blocks) - len(subset)
+    assert all(b.block_id not in index.ready for b in subset)
+
+    pool.free_blocks(subset)
+    assert index.revision == rev_before + 2 * len(subset)
+    assert hybrid._hot_ready == len(blocks)
+    assert hybrid._hard_hot_ready == len(blocks)
+    assert all(b.block_id in index.ready for b in subset)
+
+
+def test_v211_tier3_aging_fifo_and_cold_quote_cap(monkeypatch):
+    manager, connector = hybrid_engine("qwen", capacity=160, host_pages=120)
+    owner = configure_owner(manager, connector)
+    hybrid, policy, idx_v8 = owner.tree_cache.hybrid, owner.tree_cache.v8.v9, owner.tree_cache.v8
+    policy.physical.page_bytes = connector.slot_bytes
+    for _ in range(5):
+        idx_v8.factors.global_factors.hazard.observe(0.5)
+        idx_v8.factors.global_factors.hazard.observe(25.0)
+    idx_v8.factors.global_factors.hazard.observe(600.0, returned=False)
+    now = monotonic()
+    idx_v8.now = now
+
+    runner = hybrid_request("v211-run", 784 * 2 + 1, offset=100, output=16)
+    start_hybrid_resident(owner, runner, runner.num_prompt_tokens)
+    holder = hybrid_request("v211-p4", 784 * 30 + 1, offset=1000)
+    ref = bind_program(owner.tree_cache, holder, "v211-p4-prog")
+    gate_6_seed(
+        hybrid, holder, 0, [(0, pos) for pos in range(30)] + [(g, 29) for g in hybrid.sparse_groups], checkpoint=30
+    )
+    hybrid.claim(ref, hybrid.insert(holder.block_hashes, 30)[-1], 30 * hybrid.stride)
+    prog = SimpleNamespace(
+        acting_since=now - 0.1,
+        native_acting=True,
+        turns_observed=3,
+        hazard=idx_v8.factors.global_factors.hazard,
+        open_tool_gap=True,
+        last_tokens=784 * 30,
+        hold_s=6.0,
+    )
+    idx_v8.factors.set_program_factors(ref, prog)
+    idx_v8.changed(ref, prog)
+    manager.block_pool.get_new_blocks(max(0, len(hybrid.indexes[0].unused) - 6))
+
+    # Young small cold waiters arrive later; aged 63k turn-0 cold waiter arrived earlier and must be quoted first.
+    aged = hybrid_request("v211-aged-63k", 784 * 20 + 1, offset=12000, output=2)
+    aged.arrival_time = now - idx_v8.config.swap_wait_s - 5.0
+    enqueue_hybrid_waiter(owner, aged)
+    policy.state.enqueue(aged.request_id, aged.arrival_time, None)
+    young = []
+    for k in range(5):
+        yw = hybrid_request(f"v211-young-{k}", 784 * (8 + k) + 1, offset=20000 + k * 500, output=2)
+        yw.arrival_time = now - 5.0 + k * 0.1
+        enqueue_hybrid_waiter(owner, yw)
+        policy.state.enqueue(yw.request_id, yw.arrival_time, None)
+        young.append(yw)
+
+    seen_quotes = []
+    orig_plan = hybrid.plan_eviction
+
+    def spy_plan(*args, **kwargs):
+        if kwargs.get("quote_only"):
+            seen_quotes.append(args[1])
+        return orig_plan(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hybrid, "plan_eviction", spy_plan)
+        scheduled = owner.schedule().num_scheduled_tokens
+    assert not scheduled
+    # First quote must belong to the aged request (highest demand=22) and cap at 3 quotes total.
+    assert 1 <= len(seen_quotes) <= 3
+    assert seen_quotes[0] == owner._hybrid_slots(aged, min(owner.max_model_len, aged.num_tokens + 2))
+    assert idx_v8.drain is None
+
+
+def test_v211_gemma_80k_restore_and_confirm_microbenchmark():
+    m, c = hybrid_engine("gemma", capacity=35000, host_pages=12000, window=64, max_len=90000)
+    hy, ctrl = m.hiradix.hybrid, c.scheduler_manager
+    src = hybrid_request("g211-src", 5000 * 16 + 1, offset=500, output=16)
+    finish_checkpoint(m, src)
+    drain_writes(ctrl)
+    m.free(src)
+
+    # Evict GPU copies of src so the entire 80k prefix is Host-only (exercising full 5000-block restore).
+    m.block_pool.evict_blocks(set(hy.indexes[0].ready))
+    req = hybrid_request("g211-restore", 5000 * 16 + 1, offset=500, output=16)
+    prefix = hy.lookup(req)
+    assert prefix.L == 0 and prefix.T == 5000 * 16
+    offer = m.hybrid_offer(req)
+    assert offer.mixed is not None
+
+    t0 = perf_counter_ns()
+    allocated = m.allocate_slots(
+        req,
+        0,
+        num_new_computed_tokens=0,
+        num_external_computed_tokens=offer.total,
+        hybrid_offer=offer,
+    )
+    restore_ms = (perf_counter_ns() - t0) / 1e6
+    assert allocated is not None
+    assert len(ctrl._reqs_to_load) == 1
+    assert restore_ms < 80.0

@@ -323,7 +323,6 @@ class MoriKVCacheManager(KVCacheManager):
             or kwargs.get("num_new_computed_tokens", 0) != offer.local
             or kwargs["num_external_computed_tokens"] != offer.total - offer.local
             or not hybrid.can_restore(request, offer.prefix)
-            or not self._valid_mixed_tables(request, offer.prefix, tables)
         ):
             return None
         sources = [

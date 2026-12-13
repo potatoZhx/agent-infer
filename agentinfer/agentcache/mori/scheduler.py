@@ -1634,7 +1634,7 @@ class MoriScheduler(Scheduler):
                     prefix = None if request.num_computed_tokens else hybrid.lookup(request)
                     use_mixed = prefix is not None and hybrid.can_restore(request, prefix)
                     keys[request] = self._hybrid_waiting_key(
-                        request, prefix, index, holding=holding, use_mixed=use_mixed
+                        request, prefix, index, holding=holding, use_mixed=use_mixed, policy=policy
                     )
                     if prefix is not None:
                         prefixes[request] = prefix, use_mixed
@@ -1763,7 +1763,7 @@ class MoriScheduler(Scheduler):
                                 hybrid.sync_waiting_tips((r, *match) for r, match in prefixes.items())
                                 synced_waiting = True
                             excluded = higher_hot | repins
-                            if (is_cold and cold_quote_rejects >= 2) or any(
+                            if (is_cold and cold_quote_rejects >= 3) or any(
                                 demand >= d0 and credit <= c0 and e0 <= excluded for d0, c0, e0 in rejected_quotes
                             ):
                                 wake_at = min(wake_at, now + 4.0)
@@ -1795,7 +1795,7 @@ class MoriScheduler(Scheduler):
                                     if gap <= dma:
                                         if host_free >= needed:
                                             needed_age = gap * running_n
-                                            wake_at = min(wake_at, max(now + 2.0, queued.queued_since + needed_age))
+                                            wake_at = min(wake_at, max(now + 1.0, queued.queued_since + needed_age))
                                         else:
                                             host_blocked = True
                                             wake_at = min(wake_at, now + 2.0)
@@ -1803,6 +1803,13 @@ class MoriScheduler(Scheduler):
                                         wake_at = min(wake_at, now + 4.0)
                                 else:
                                     wake_at = min(wake_at, now + 4.0)
+                                if (
+                                    is_cold
+                                    and queued is not None
+                                    and index is not None
+                                    and (promote_at := queued.queued_since + index.config.swap_wait_s) > now
+                                ):
+                                    wake_at = min(wake_at, promote_at)
                                 break
                         if prefix is not None and offer is None:
                             offer = manager.hybrid_offer(request)
@@ -1907,6 +1914,14 @@ class MoriScheduler(Scheduler):
         if use_mixed:
             rem = max(0, request.num_prompt_tokens - prefix.T)
             return (not drain_head, 2, 1, -turns, rem, -(prefix.T // page_size), request.arrival_time)
+        pol = policy if policy is not None else (index.v9 if index is not None else None)
+        if (
+            index is not None
+            and pol is not None
+            and (queued := pol.state.queued.get(request.request_id)) is not None
+            and (index.now - queued.queued_since) >= index.config.swap_wait_s
+        ):
+            return (not drain_head, 3, 0, request.arrival_time, -turns, request.num_prompt_tokens, request.arrival_time)
         return (not drain_head, 3, 1, -turns, request.num_prompt_tokens, 0, request.arrival_time)
 
     def _schedule_batch(self, chunked, decode, waiting, holding, throttle_prefills):
