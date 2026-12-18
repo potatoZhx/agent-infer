@@ -64,6 +64,9 @@ def _configure_kv(namespace: Namespace) -> None:
 
 def configure_embedded(namespace: Namespace, strategy: str = "mori") -> ServeProfile:
     agentcache, settings = _settings(namespace, strategy)
+    if "stage_b" in agentcache and (strategy != "clean_joint" or agentcache["stage_b"] != "v3"):
+        raise AgentInferServeError("agentcache.stage_b accepts only v3 with clean_joint")
+    bridge = "CleanJointV3" if "stage_b" in agentcache else "Mori"
     supported = {
         "interval_seconds",
         "scheduler_interval",
@@ -106,8 +109,8 @@ def configure_embedded(namespace: Namespace, strategy: str = "mori") -> ServePro
     config = _coerce_additional_config(namespace.additional_config)
     namespace.additional_config = {**config, "agentcache": agentcache}
     return ServeProfile(
-        async_scheduler_cls=f"{_MORI_BRIDGE}.MoriAsyncSchedulerBridge",
-        sync_scheduler_cls=f"{_MORI_BRIDGE}.MoriSyncSchedulerBridge",
+        async_scheduler_cls=f"{_MORI_BRIDGE}.{bridge}AsyncSchedulerBridge",
+        sync_scheduler_cls=f"{_MORI_BRIDGE}.{bridge}SyncSchedulerBridge",
         middlewares=(_MORI_MIDDLEWARE,),
         agentcache_config=agentcache,
     )

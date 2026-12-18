@@ -30,6 +30,10 @@ class MoriBlockPool(BlockPool):
         self._tier_index: _TierIndex | HybridTierIndex | None = None
         self._hiradix_owns_prefix_index = False
         self.hybrid_protected = frozenset()
+        # The owner thread sets this only around native resident mutations.
+        # DMA and deferred frees still change sharing, never resident ownership.
+        self.resident_pins = None
+        self.multi_ref: set[int] = set()
 
     @property
     def hybrid_tier_index(self) -> HybridTierIndex | None:
@@ -266,6 +270,8 @@ class MoriBlockPool(BlockPool):
                 if block.block_hash is not None or block.block_id in index.invalid:
                     self._discard_detached_hash(index, block)
                 block.ref_cnt = 1
+                if self.resident_pins is not None:
+                    self.resident_pins.add(block)
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
             index.identity_changed_batch(blocks)
@@ -367,6 +373,8 @@ class MoriBlockPool(BlockPool):
                     self.free_block_queue.remove(block)
                     pinned.append(block)
                 block.ref_cnt += 1
+                if self.resident_pins is not None:
+                    self.resident_pins.add(block)
                 if self.metrics_collector:
                     self.metrics_collector.on_block_accessed(block)
             index.pin_changed_batch(pinned, ready=False)
@@ -407,6 +415,8 @@ class MoriBlockPool(BlockPool):
                     continue
                 assert block.ref_cnt > 0
                 block.ref_cnt -= 1
+                if self.resident_pins is not None:
+                    self.resident_pins.remove(block)
                 if block.ref_cnt == 0:
                     released.append(block)
             if released:

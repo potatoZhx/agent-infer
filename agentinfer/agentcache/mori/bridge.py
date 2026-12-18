@@ -12,8 +12,9 @@ from agentinfer.agentcache.mori.admission import PROGRAM_STRATEGIES, MoriProgram
 from agentinfer.agentcache.mori.connector import configured_slot_bytes
 from agentinfer.agentcache.mori.ipc import install_core_utility, native_finished_requests
 from agentinfer.agentcache.mori.program_cache import HiRadixProgramCache
+from agentinfer.agentcache.mori.program_lifecycle import ProgramLifecycle
 from agentinfer.agentcache.mori.scheduler import MoriAsyncScheduler, MoriScheduler
-from agentinfer.agentcache.mori.timer import install_mori_timer
+from agentinfer.agentcache.mori.timer import install_invalid_add_handler, install_mori_timer
 
 
 class _MoriProgramAdmissionMixin:
@@ -111,3 +112,56 @@ class MoriSyncSchedulerBridge(_MoriProgramAdmissionMixin, MoriScheduler):
 
 class MoriAsyncSchedulerBridge(_MoriProgramAdmissionMixin, MoriAsyncScheduler):
     """Admit Programs and run MORI batches with native async output bookkeeping."""
+
+
+class _CleanJointV3Mixin:
+    def __init__(self, vllm_config, kv_cache_config, *args, **kwargs):
+        settings, backend_id, _, _ = admission_settings(vllm_config)
+        if settings.get("strategy") != "clean_joint" or settings.get("stage_b") != "v3":
+            raise ValueError("CleanJoint v3 requires an explicit stage_b=v3")
+        super().__init__(vllm_config, kv_cache_config, *args, **kwargs)
+        try:
+            attach_agentinfer_to_vllm_logging()
+            self.program_admission = self.lifecycle = ProgramLifecycle(self, backend_id)
+            install_core_utility()
+            install_invalid_add_handler()
+        except BaseException:
+            super().shutdown()
+            raise
+
+    def add_request(self, request):
+        self.lifecycle.on_request_add(request, monotonic())
+        try:
+            super().add_request(request)
+        except BaseException:
+            self.lifecycle.on_request_abort([request.request_id])
+            raise
+
+    def finish_requests(self, request_ids, finished_status):
+        ids = (
+            tuple(self.requests)
+            if request_ids is None
+            else (request_ids,)
+            if isinstance(request_ids, str)
+            else tuple(request_ids)
+        )
+        finished = super().finish_requests(ids, finished_status)
+        self.lifecycle.on_request_abort(ids)
+        return finished
+
+    def shutdown(self):
+        try:
+            self.finish_requests(None, RequestStatus.FINISHED_ABORTED)
+            for pid in tuple(self.lifecycle.programs):
+                self.lifecycle.release(pid)
+            self.tree_cache.placement.current_ref = None
+        finally:
+            super().shutdown()
+
+
+class CleanJointV3SyncSchedulerBridge(_CleanJointV3Mixin, MoriScheduler):
+    """Synchronous native scheduler with engine-local Program lifecycle."""
+
+
+class CleanJointV3AsyncSchedulerBridge(_CleanJointV3Mixin, MoriAsyncScheduler):
+    """Async output bookkeeping with engine-local Program lifecycle."""

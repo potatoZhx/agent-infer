@@ -57,9 +57,13 @@ class ScheduleBatch:
         for request in requests:
             if limit <= 0:
                 break
-            if request.num_output_placeholders and (
-                request.num_computed_tokens + 2 - request.num_output_placeholders
-                >= request.num_prompt_tokens + request.max_tokens
+            if (
+                not hasattr(owner, "lifecycle")
+                and request.num_output_placeholders
+                and (
+                    request.num_computed_tokens + 2 - request.num_output_placeholders
+                    >= request.num_prompt_tokens + request.max_tokens
+                )
             ):
                 continue
             if owner.current_step < request.next_decode_eligible_step:
@@ -166,7 +170,11 @@ class ScheduleBatch:
                 if scheduled <= 0:
                     return None
 
-        reserved = owner._inflight_prefill_reserved_blocks() if asynchronously else 0
+        lifecycle = getattr(owner, "lifecycle", None)
+        reserved = owner._inflight_prefill_reserved_blocks() if asynchronously and lifecycle is None else 0
+        child = lifecycle.children.get(request_id) if lifecycle else None
+        if child and not child.restored:
+            child.before = (local, computed) if cache_lookup else (computed, computed)
         blocks = manager.allocate_slots(
             request,
             scheduled,
@@ -175,7 +183,7 @@ class ScheduleBatch:
             num_lookahead_tokens=0 if asynchronously else owner.num_lookahead_tokens,
             num_external_computed_tokens=external,
             delay_cache_blocks=asynchronously,
-            full_sequence_must_fit=owner.scheduler_reserve_full_isl,
+            full_sequence_must_fit=owner.scheduler_reserve_full_isl and not (lifecycle and tree.hybrid),
             reserved_blocks=reserved,
             has_scheduled_reqs=bool(owner.running),
             **({"hybrid_offer": hybrid_offer} if hybrid_offer is not None else {}),
@@ -251,6 +259,8 @@ class ScheduleBatch:
                 tree.v8.factors.global_factors.dequeue(request_id)
                 if external and tree.v8.v9 is not None:
                     tree.v8.v9.state.restored[request_program(request)] = self.timestamp
+            elif lifecycle is not None:
+                lifecycle.on_first_step(request, self.timestamp, external=external)
             elif (admission := getattr(owner, "program_admission", None)) is not None:
                 admission.native_first_step(request)
             if trace is not None:

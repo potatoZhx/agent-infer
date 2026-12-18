@@ -53,12 +53,35 @@ class MoriTimer:
         self._arm(start + self._admission.config.interval_seconds)
 
 
+def install_invalid_add_handler() -> None:
+    from vllm.v1.engine import EngineCoreRequestType
+    from vllm.v1.engine.core import EngineCoreProc
+
+    handle = EngineCoreProc._handle_client_request
+    if getattr(handle, "_agentinfer_invalid_add", False):
+        return
+
+    @wraps(handle)
+    def handle_request(self, request_type, payload):
+        try:
+            return handle(self, request_type, payload)
+        except InvalidMoriAdmission:
+            if request_type != EngineCoreRequestType.ADD:
+                raise
+            request, _ = payload
+            self._send_abort_outputs_to_client([request.request_id], request.client_index)
+
+    vars(handle_request)["_agentinfer_invalid_add"] = True
+    EngineCoreProc._handle_client_request = handle_request
+
+
 def install_mori_timer() -> None:
     """Use vLLM's local wakeup queue so deadlines also run when the engine is idle."""
     from vllm.v1.engine import EngineCoreRequestType
     from vllm.v1.engine.core import EngineCoreProc
     from vllm.v1.request import RequestStatus
 
+    install_invalid_add_handler()
     run_busy_loop = EngineCoreProc.run_busy_loop
     if getattr(run_busy_loop, "_agentinfer_mori", False):
         return
@@ -73,18 +96,12 @@ def install_mori_timer() -> None:
                 timer.on_deadline()
                 send_retained_aborts(self, self.scheduler.program_admission)
             return None
-        try:
-            return handle(self, request_type, payload)
-        except InvalidMoriAdmission:
-            if request_type != EngineCoreRequestType.ADD:
-                raise
-            request, _ = payload
-            self._send_abort_outputs_to_client([request.request_id], request.client_index)
+        return handle(self, request_type, payload)
 
     @wraps(run_busy_loop)
     def run_with_timer(self, *args, **kwargs):
         admission = getattr(self.scheduler, "program_admission", None)
-        if admission is None:
+        if admission is None or not getattr(admission, "uses_periodic_timer", True):
             return run_busy_loop(self, *args, **kwargs)
 
         def wake() -> None:

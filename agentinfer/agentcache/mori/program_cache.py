@@ -62,44 +62,47 @@ class HiRadixProgramCache:
 
     def snapshot(self) -> dict:
         """Inspect physical page ownership on demand, outside the scheduling hot path."""
-        owners: dict[ProgramRef, dict[str, int]] = {}
-        tree = self.tree
-        if (hybrid := tree.hybrid) is not None:
-            bindings = {tier: defaultdict(set) for tier in ("hbm_pages", "dram_pages")}
-            refs_by_hash = defaultdict(set)
-            for tip in chain(hybrid.tips.values(), hybrid.waiting_tips):
-                ref = tip.program
-                if not isinstance(ref, ProgramRef) or not tree.placement.has_program(ref):
-                    continue
-                for tier, pages in enumerate(bindings.values()):
-                    for block in hybrid.owned_blocks(tip, tier):
-                        pages[ref].add(block.block_id)
-                        refs_by_hash[block.block_hash].add(ref)
-            for ref in bindings["hbm_pages"].keys() | bindings["dram_pages"].keys():
-                owners[ref] = {field: len(pages.get(ref, ())) for field, pages in bindings.items()}
-                owners[ref]["shared_pages"] = 0
-            for refs in refs_by_hash.values():
-                if len(refs) > 1:
-                    for ref in refs:
-                        owners[ref]["shared_pages"] += 1
-        for page in tree.pages.values():
-            if tree.v8 is not None:
-                bucket = tree.v8.by_node.get(page)
-                refs = [ref for ref in bucket.owners if tree.placement.has_program(ref)] if bucket else []
-                shared = len(refs) > 1
-            else:
-                refs = [page.program] if isinstance(page.program, ProgramRef) else []
-                shared = page.shared
-            for ref in refs:
-                row = owners.setdefault(ref, {"hbm_pages": 0, "dram_pages": 0, "shared_pages": 0})
-                row["hbm_pages"] += len(page.device)
-                row["dram_pages"] += len(page.host)
-                row["shared_pages"] += int(shared)
-        return {
-            "placements": self.tree.placement.placements(),
-            "owners": [
-                {"program_id": ref.program_id, "generation": ref.generation, **row}
-                for ref, row in sorted(owners.items())
-            ],
-            "page_size": self.tree.page_size,
-        }
+        return cache_snapshot(self.tree)
+
+
+def cache_snapshot(tree: HiRadix) -> dict:
+    """Read physical bindings without constructing a Program admission host."""
+    owners: dict[ProgramRef, dict[str, int]] = {}
+    if (hybrid := tree.hybrid) is not None:
+        bindings = {tier: defaultdict(set) for tier in ("hbm_pages", "dram_pages")}
+        refs_by_hash = defaultdict(set)
+        for tip in chain(hybrid.tips.values(), hybrid.waiting_tips):
+            ref = tip.program
+            if not isinstance(ref, ProgramRef) or not tree.placement.has_program(ref):
+                continue
+            for tier, pages in enumerate(bindings.values()):
+                for block in hybrid.owned_blocks(tip, tier):
+                    pages[ref].add(block.block_id)
+                    refs_by_hash[block.block_hash].add(ref)
+        for ref in bindings["hbm_pages"].keys() | bindings["dram_pages"].keys():
+            owners[ref] = {field: len(pages.get(ref, ())) for field, pages in bindings.items()}
+            owners[ref]["shared_pages"] = 0
+        for refs in refs_by_hash.values():
+            if len(refs) > 1:
+                for ref in refs:
+                    owners[ref]["shared_pages"] += 1
+    for page in tree.pages.values():
+        if tree.v8 is not None:
+            bucket = tree.v8.by_node.get(page)
+            refs = [ref for ref in bucket.owners if tree.placement.has_program(ref)] if bucket else []
+            shared = len(refs) > 1
+        else:
+            refs = [page.program] if isinstance(page.program, ProgramRef) else []
+            shared = page.shared
+        for ref in refs:
+            row = owners.setdefault(ref, {"hbm_pages": 0, "dram_pages": 0, "shared_pages": 0})
+            row["hbm_pages"] += len(page.device)
+            row["dram_pages"] += len(page.host)
+            row["shared_pages"] += int(shared)
+    return {
+        "placements": tree.placement.placements(),
+        "owners": [
+            {"program_id": ref.program_id, "generation": ref.generation, **row} for ref, row in sorted(owners.items())
+        ],
+        "page_size": tree.page_size,
+    }

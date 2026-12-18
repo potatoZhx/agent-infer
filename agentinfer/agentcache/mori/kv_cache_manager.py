@@ -17,6 +17,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, make_block_hash_with_group_id
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import get_mamba_prefill_checkpoint_position
 from vllm.v1.request import Request, RequestStatus
 
 from agentinfer.agentcache.mori.block_pool import MoriBlockPool
@@ -50,6 +51,114 @@ class HybridOffer:
         return self.native.blocks if self.mixed is None else self.mixed
 
 
+class ResidentPins:
+    """Incremental device ownership. An unscoped pin is an external fence.
+
+    Repeated references by one resident (e.g. an SWA lease) are released
+    together. Only blocks actually shared between residents need a last-owner
+    check. A deferred free immediately becomes an external fence.
+    """
+
+    def __init__(self, pool, counts):
+        self.pool = pool
+        self.counts = counts
+        self.active = None
+        self.owners = {}
+        self._singletons = {}
+        self.shared = {}
+        self.contested = {}
+        self.blocked = {}
+
+    def _refresh(self, bid, refs, owners):
+        external = len(owners) < refs
+        for rid in owners:
+            if refs >= 2:
+                self.shared[rid].add(bid)
+            else:
+                self.shared[rid].discard(bid)
+            if external:
+                self.blocked[rid].add(bid)
+            else:
+                self.blocked[rid].discard(bid)
+            if not external and self.counts[rid][bid] != refs:
+                self.contested[rid].add(bid)
+            else:
+                self.contested[rid].discard(bid)
+
+    def add(self, block):
+        bid, refs, rid = block.block_id, block.ref_cnt, self.active
+        if refs == 2:
+            self.pool.multi_ref.add(bid)
+        if rid is not None:
+            if rid not in self.counts:
+                self._singletons[rid] = (rid,)
+                self.counts[rid] = {}
+                self.shared[rid] = set()
+                self.contested[rid] = set()
+                self.blocked[rid] = set()
+            counts = self.counts[rid]
+            counts[bid] = counts.get(bid, 0) + 1
+            # Thousands of newly attached prefix blocks usually have the
+            # same single owner. Allocate a mutable list only on sharing.
+            owners = self.owners.get(bid)
+            if owners is None:
+                self.owners[bid] = self._singletons[rid]
+            elif isinstance(owners, tuple):
+                self.owners[bid] = [owners[0], rid]
+            else:
+                owners.append(rid)
+        if refs > 1 and bid in self.owners:
+            self._refresh(bid, refs, self.owners[bid])
+
+    def remove(self, block):
+        bid, refs = block.block_id, block.ref_cnt
+        if refs == 1:
+            self.pool.multi_ref.discard(bid)
+        if (rid := self.active) is not None:
+            counts = self.counts[rid]
+            counts[bid] -= 1
+            owners = self.owners[bid]
+            if isinstance(owners, tuple):
+                del self.owners[bid]
+            else:
+                owners.remove(rid)
+                if not owners:
+                    del self.owners[bid]
+            if not counts[bid]:
+                del counts[bid]
+                self.shared[rid].discard(bid)
+                self.contested[rid].discard(bid)
+                self.blocked[rid].discard(bid)
+        if bid in self.owners:
+            self._refresh(bid, refs, self.owners[bid])
+
+    def detach(self, rid):
+        # The physical pins stay in the pool until the reuse fence fires.
+        if (counts := self.counts.pop(rid, None)) is None:
+            return
+        for bid in counts:
+            if bid not in self.shared[rid]:
+                del self.owners[bid]
+                continue
+            remaining = [owner for owner in self.owners[bid] if owner != rid]
+            if remaining:
+                self.owners[bid] = remaining
+                self._refresh(bid, self.pool.blocks[bid].ref_cnt, remaining)
+            else:
+                del self.owners[bid]
+        del self._singletons[rid], self.shared[rid], self.contested[rid], self.blocked[rid]
+
+    def credit(self, rid, hits):
+        counts = self.counts.get(rid)
+        if not counts:
+            return 0, ()
+        # Private plus sole-owner multi-pins, less outstanding DMA fences.
+        blocked, contested = self.blocked[rid], self.contested[rid]
+        if hits:
+            contested = contested | ((counts.keys() & hits) - blocked)
+        return len(counts) - len(blocked) - len(contested), contested
+
+
 class MoriKVCacheManager(KVCacheManager):
     hiradix: HiRadix | None = None
     mori_batch_loads = False
@@ -68,6 +177,7 @@ class MoriKVCacheManager(KVCacheManager):
         self._hybrid_offers = OrderedDict()
         self._hybrid_checkpoint_retries: set[str] = set()
         self.hybrid_admission_quote = None
+        self._resident_block_counts: dict[str, dict[int, int]] = {}
         self._swa_leases = {}
         self._swa_milestones = {}
         self._swa_retirement = []
@@ -157,6 +267,9 @@ class MoriKVCacheManager(KVCacheManager):
             for rid in tuple(self._swa_leases):
                 self._release_swa_lease(rid)
             self._swa_milestones.clear()
+            self._resident_block_counts.clear()
+            self.block_pool.resident_pins = None
+            self.block_pool.multi_ref.clear()
             self._radix_depth.clear()
             self._replayed_prefill_tokens.clear()
             self._hiradix_block_table_updates.clear()
@@ -201,6 +314,187 @@ class MoriKVCacheManager(KVCacheManager):
         self._native_capacity_check = original
         self.coordinator.get_num_blocks_to_allocate = check_capacity
 
+    def offer_spans(self, offer):
+        """The SWA head is null padding. Iterate only the physical suffix."""
+        hybrid = self.hiradix.hybrid
+        tables = offer.device_tables
+        if hybrid.joint is None or hybrid.mamba:
+            return tables
+        return tuple(group[-hybrid.windows[g] :] if g in hybrid.windows else group for g, group in enumerate(tables))
+
+    def immediate_slots(self, request, tokens, lookahead, offer=None):
+        return sum(self.immediate_groups(request, tokens, lookahead, offer))
+
+    def immediate_groups(self, request, tokens, lookahead, offer=None):
+        """Mirror the native count, including CoW, without installing a Mamba checkpoint."""
+        hybrid = self.hiradix.hybrid
+        rid = request.request_id
+        if offer is not None and offer.mixed is not None:
+            # The restore transaction attaches a fresh destination per external page.
+            return [
+                sum(not b.is_null and (b.pool is not self.block_pool or not b.ref_cnt) for b in group)
+                for group in self.offer_spans(offer)
+            ]
+        hits = offer.native.blocks if offer else self.empty_kv_cache_blocks.blocks
+        start = request.num_computed_tokens + (offer.local if offer else 0)
+        end = start + tokens
+        # vLLM's align manager writes _checkpoints and materializes empty tables
+        # even on a sizing query. Restore both maps on all exits.
+        snapshots = [
+            (m, m._checkpoints.get(rid), rid in m.req_to_blocks) for m in hybrid.managers if hasattr(m, "_checkpoints")
+        ]
+        try:
+            prefill_end = (
+                max(request.num_prompt_tokens, request.num_tokens - 1)
+                if self.coordinator.retention_interval == 0
+                else 0
+            )
+            return [
+                m.get_num_blocks_to_allocate(
+                    rid, min(self.max_model_len, end + lookahead), group, start, start, end, prefill_end=prefill_end
+                )
+                for m, group in zip(hybrid.managers, hits, strict=True)
+            ]
+        finally:
+            for manager, checkpoint, attached in snapshots:
+                if checkpoint is None:
+                    manager._checkpoints.pop(rid, None)
+                else:
+                    manager._checkpoints[rid] = checkpoint
+                if not attached:
+                    manager.req_to_blocks.pop(rid, None)
+
+    def prefix_growth(self, request, prefix, tokens, lookahead):
+        """New slots beyond an aligned local prefix, before any re-pins."""
+        hybrid = self.hiradix.hybrid
+        rid = request.request_id
+        start = prefix.L
+        end = start + tokens
+        stop = min(self.max_model_len, end + lookahead)
+        growth = []
+        for g, manager in enumerate(hybrid.managers):
+            size = manager.block_size
+            if not hybrid.mamba or g == hybrid.full_group:
+                growth.append(cdiv(stop, size) - start // size)
+                continue
+            # Aligned Mamba attaches the final checkpoint only. Query the
+            # native checkpoint rule without allocating the preceding holes.
+            if start:
+                state = prefix.local.sparse_deps[g, start // size - 1][0]
+                if state.block_hash in manager.cached_blocks_this_step:
+                    return None
+            pos = get_mamba_prefill_checkpoint_position(end, hybrid.hash_size, manager.drop_eagle_checkpoint_block)
+            prefill_end = (
+                max(request.num_prompt_tokens, request.num_tokens - 1)
+                if self.coordinator.retention_interval == 0
+                else 0
+            )
+            exists = rid in manager.req_to_blocks
+            try:
+                checkpoint = pos > 0 and manager._needs_internal_checkpoint(rid, start, end, pos, prefill_end)
+            finally:
+                if not exists:
+                    manager.req_to_blocks.pop(rid, None)
+            speculative = manager.num_speculative_blocks
+            growth.append(min(cdiv(end, size) - start // size, 1 + int(checkpoint)) + speculative)
+        return growth
+
+    def hybrid_occupancy(self, rid):
+        """Distinct resident pages per group, including leases detached by SWA retirement."""
+        hybrid = self.hiradix.hybrid
+        counts = []
+        for g, manager in enumerate(hybrid.managers):
+            table = manager.req_to_blocks.get(rid, ())
+            if g == hybrid.full_group:
+                counts.append(len(table))
+            elif hybrid.mamba:
+                counts.append(sum(not b.is_null for b in table))
+            else:
+                first = bisect_left(table, True, key=lambda b: not b.is_null)
+                counts.append(len(table) - first + self.swa_detached_blocks(rid, g, table, first_live=first))
+        return counts
+
+    def enable_resident_tracking(self):
+        pool = self.block_pool
+        pool.resident_pins = ResidentPins(pool, self._resident_block_counts)
+
+    def resident_credit(self, rid, hits=frozenset()):
+        return self.block_pool.resident_pins.credit(rid, hits)
+
+    def _resident_allocate(self, request, *args, **kwargs):
+        pins = self.block_pool.resident_pins
+        if pins is None:
+            return super().allocate_slots(request, *args, **kwargs)
+        pins.active = request.request_id
+        try:
+            return super().allocate_slots(request, *args, **kwargs)
+        finally:
+            pins.active = None
+
+    def remove_skipped_blocks(self, request_id, processed_computed_tokens, num_prompt_tokens=None):
+        # Remote-load completion also retires slots outside allocate_slots.
+        pins = self.block_pool.resident_pins
+        if pins is not None:
+            pins.active = request_id
+        try:
+            super().remove_skipped_blocks(request_id, processed_computed_tokens, num_prompt_tokens)
+        finally:
+            if pins is not None:
+                pins.active = None
+
+    def _update_lease(self, rid, *, release=(), acquire=()):
+        pool = self.block_pool
+        pins = pool.resident_pins
+        if pins is not None:
+            pins.active = rid
+        try:
+            if release:
+                pool.free_blocks(release)
+            if acquire:
+                pool.touch(acquire)
+        finally:
+            if pins is not None:
+                pins.active = None
+
+    def hybrid_releasable(self, rid):
+        """Include duplicate lease references, excluding DMA-only pins from owner credits."""
+        pages = {}
+        for manager in self.hiradix.hybrid.managers:
+            for b in manager.req_to_blocks.get(rid, ()):
+                if not b.is_null:
+                    pages[b.block_id] = pages.get(b.block_id, 0) + 1
+        for lease in self._swa_leases.get(rid, {}).values():
+            for _, b in lease:
+                pages[b.block_id] = pages.get(b.block_id, 0) + 1
+        return pages
+
+    def completion_peak(self, request, frontier, *, chunk, overlap, matched=0):
+        """Peak live slots, not a second reservation of already allocated slots."""
+        hybrid = self.hiradix.hybrid
+        start = max(request.num_computed_tokens, matched)
+        remaining = max(0, request.num_tokens - start)
+        peaks = []
+        for g, manager in enumerate(hybrid.managers):
+            size = manager.block_size
+            end = cdiv(frontier, size)
+            if g == hybrid.full_group:
+                peaks.append(end)
+            elif hybrid.mamba:
+                peaks.append(min(end, 3 if overlap else 2))
+            else:
+                # The band can lag retirement by at most flush-1. One partial
+                # tail and up to two adjacent chunks may coexist across a fence.
+                leases = self._swa_leases.get(request.request_id, {}).get(g, ())
+                band = max(len(leases), hybrid.bands[g] + 3)
+                live = band + 1
+                in_flight = request.num_in_flight_tokens if overlap else 0
+                transient = min(remaining, chunk * (1 + int(overlap)))
+                if in_flight:
+                    transient = max(transient, in_flight + min(remaining, chunk))
+                window = band + cdiv(transient + start % size, size)
+                peaks.append(min(end, max(live, window)))
+        return peaks
+
     def _prepare_hybrid(self, count, repins=frozenset()):
         if not count:
             return True
@@ -238,8 +532,47 @@ class MoriKVCacheManager(KVCacheManager):
             return [0] * len(self.coordinator.single_type_managers)
         return super().get_num_common_prefix_blocks(running_request_id)
 
+    def _indexed_swa(self, request, prefix):
+        """A matched hash path has exactly one native table in this layout."""
+        hybrid = self.hiradix.hybrid
+        if (
+            hybrid.joint is None
+            or hybrid.mamba
+            or not self.prefix_cache_lookup_enabled(request)
+            or self.enable_kv_cache_events
+            or not prefix.path
+            or hybrid.stride != 1
+            or request.request_id in hybrid.restore_mismatches
+            or any(hybrid.replicas)
+            or any(index.invalid for index in hybrid.indexes)
+            or any(group.use_eagle for group in self.coordinator.attention_groups)
+        ):
+            return False
+        end = max(prefix.T, prefix.full_boundary) // hybrid.hash_size
+        if not end or end > len(request.block_hashes):
+            return False
+        for node in prefix.path:
+            stop = min(node.end, end)
+            if any(node.aliased_count) or node.keys[: stop - node.start] != request.block_hashes[node.start : stop]:
+                return False
+            if stop == end:
+                return True
+        return False
+
     def _valid_mixed_tables(self, request, prefix, tables):
         hybrid, pool, host = self.hiradix.hybrid, self.block_pool, self.hiradix.host.pool
+        # Only canonical, same-revision contiguous tables qualify. Untrusted
+        # inputs and divergent copies are validated block by block below.
+        cached = hybrid.cache.get(request.request_id)
+        if (
+            cached
+            and cached[0] == hybrid.revision
+            and cached[3] is prefix
+            and prefix.T > prefix.L
+            and self._indexed_swa(request, prefix)
+            and tables == hybrid._swa_tables(prefix, mixed=True, omit_nulls=False)
+        ):
+            return True
         has_host = False
         for g, group in enumerate(tables):
             manager = hybrid.managers[g]
@@ -273,7 +606,13 @@ class MoriKVCacheManager(KVCacheManager):
                 self._hybrid_offers.move_to_end(rid)
                 return offer
 
-        native, tokens, boundary = super().get_computed_blocks(request)
+        if self._indexed_swa(request, prefix):
+            local = hybrid._swa_tables(prefix, mixed=False, omit_nulls=False)
+            native = self.create_kv_cache_blocks(local)
+            tokens = prefix.L
+            boundary = prefix.full_boundary if prefix.full_boundary > tokens else 0
+        else:
+            native, tokens, boundary = super().get_computed_blocks(request)
         if revision != hybrid.revision:
             return HybridOffer(prefix, native, tokens, boundary, None, revision)
         local = hybrid.tables(prefix)
@@ -325,11 +664,15 @@ class MoriKVCacheManager(KVCacheManager):
             or not hybrid.can_restore(request, offer.prefix)
         ):
             return None
+        spans = self.offer_spans(offer)
         sources = [
-            (g, i, b, b.block_hash) for g, group in enumerate(tables) for i, b in enumerate(group) if b.pool is host
+            (g, i, b, b.block_hash)
+            for g, group in enumerate(spans)
+            for i, b in enumerate(group, len(tables[g]) - len(group))
+            if b.pool is host
         ]
         host_pages = [source for _, _, source, _ in sources]
-        local_pages = [b for group in tables for b in group if not b.is_null and b.pool is pool]
+        local_pages = [b for group in spans for b in group if not b.is_null and b.pool is pool]
         watermark = self.watermark_blocks if kwargs.get("has_scheduled_reqs") else 0
         reserved = kwargs.get("reserved_blocks", 0)
         preserved = (pool.hybrid_protected & hybrid.ready[0]) - {b.block_id for b in local_pages}
@@ -354,7 +697,7 @@ class MoriKVCacheManager(KVCacheManager):
             for (g, i, _, _), target in zip(sources, destinations, strict=True):
                 computed[g][i] = target
             self._observed_allocation = rid, reserved + watermark
-            result = super().allocate_slots(
+            result = self._resident_allocate(
                 request,
                 0,
                 num_new_computed_tokens=offer.total,
@@ -393,6 +736,8 @@ class MoriKVCacheManager(KVCacheManager):
                     else:
                         pool.free_blocks(reversed(destinations))
                         host.free_blocks(block for block, refs in reversed(host_refs) if block.ref_cnt > refs)
+                    if pool.resident_pins is not None:
+                        pool.resident_pins.detach(rid)
                     super().free(request)
             finally:
                 pool.free_blocks(block for block, refs in reversed(local_refs) if block.ref_cnt > refs)
@@ -409,7 +754,7 @@ class MoriKVCacheManager(KVCacheManager):
 
     def _release_swa_lease(self, rid):
         if (leases := self._swa_leases.pop(rid, None)) is not None:
-            self.block_pool.free_blocks(block for lease in leases.values() for _, block in lease)
+            self._update_lease(rid, release=(block for lease in leases.values() for _, block in lease))
 
     def swa_detached_blocks(self, rid, group, table, *, first_live=None):
         leases = self._swa_leases.get(rid)
@@ -536,11 +881,11 @@ class MoriKVCacheManager(KVCacheManager):
                 end = endpoint // stride
                 for g, lease in leases.items():
                     floor = max(0, end - hybrid.bands[g])
-                    if lease and lease[0][0] + 16 <= floor:
+                    if lease and lease[0][0] + (4 if hybrid.joint is not None else 16) <= floor:
                         evict = []
                         while lease and lease[0][0] < floor:
                             evict.append(lease.popleft()[1])
-                        self.block_pool.free_blocks(evict)
+                        self._update_lease(rid, release=evict)
             return
 
         tables = self.get_blocks(rid).blocks
@@ -598,10 +943,7 @@ class MoriKVCacheManager(KVCacheManager):
                     if (block := self._swa_block(request, tables, g, i)) is not None:
                         to_touch.append(block)
                         lease.append((i, block))
-            if to_free:
-                self.block_pool.free_blocks(to_free)
-            if to_touch:
-                self.block_pool.touch(to_touch)
+            self._update_lease(rid, release=to_free, acquire=to_touch)
 
     def _confirm_hybrid(self, request, processed, *, restored=False):
         tree = self.hiradix
@@ -695,7 +1037,7 @@ class MoriKVCacheManager(KVCacheManager):
                 reserved += self.watermark_blocks
             self._observed_allocation = (request.request_id, reserved)
             try:
-                return super().allocate_slots(request, num_new_tokens, *args, **kwargs)
+                return self._resident_allocate(request, num_new_tokens, *args, **kwargs)
             finally:
                 self._observed_allocation = None
                 self.block_pool.hybrid_tier_index.clear()
@@ -1077,6 +1419,9 @@ class MoriKVCacheManager(KVCacheManager):
             elif hybrid.mamba:
                 hybrid.finish_turn(request, completed=False)
             self._release_swa_lease(request.request_id)
+            if self.block_pool.resident_pins is not None:
+                self.block_pool.resident_pins.detach(request.request_id)
+                hybrid.admission_miss = None
             self._hybrid_offers.pop(request.request_id, None)
             self._hybrid_checkpoint_retries.discard(request.request_id)
             hybrid.confirmed.pop(request.request_id, None)

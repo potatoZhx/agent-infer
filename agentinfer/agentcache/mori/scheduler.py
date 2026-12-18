@@ -219,6 +219,7 @@ class MoriScheduler(Scheduler):
         if not isinstance(manager, MoriKVCacheManager):
             raise RuntimeError("MORI scheduler requires its own KV cache manager")
         self._overlap = async_enabled
+        self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
         try:
             self._initialize_hiradix()
             tree = self.tree_cache
@@ -346,6 +347,11 @@ class MoriScheduler(Scheduler):
         # both bound a single forward, including when one is overridden.
         return min(self.max_num_scheduled_tokens, self.scheduler_config.max_num_batched_tokens)
 
+    def _dense_reserve(self, request, *, residual=False):
+        if hasattr(self, "lifecycle"):
+            return self.lifecycle.policy.outputs.blind_cap(request, self.max_model_len, _MAX_NEW_TOKENS)
+        return prefill_output_reserve(request) if residual else min(request.max_tokens, _MAX_NEW_TOKENS)
+
     def _prefer_prefill(self, chunked, decode, waiting, holding, ranked=None):
         tree = self.tree_cache
         page = tree.page_size
@@ -353,10 +359,7 @@ class MoriScheduler(Scheduler):
         if not chunked and (not waiting and not holding or len(decode) >= self.max_num_active_reqs):
             return batch
 
-        reserve = sum(
-            min(max(request.max_tokens - request.num_output_tokens, 0), _MAX_NEW_TOKENS) * self.new_token_ratio
-            for request in decode
-        )
+        reserve = sum(self._dense_reserve(request, residual=True) * self.new_token_ratio for request in decode)
         current = self.kv_cache_manager.block_pool.get_num_free_blocks() * page
         available = current - reserve
         budget = self._prefill_step_budget()
@@ -374,7 +377,7 @@ class MoriScheduler(Scheduler):
                 current -= padded + page
                 available -= padded + page
                 if step == remaining:
-                    available -= min(request.max_tokens, _MAX_NEW_TOKENS)
+                    available -= self._dense_reserve(request)
 
         if ranked is None:
             ranked = self._order_waiting([request for request in waiting if self._ready(request)])
@@ -417,7 +420,7 @@ class MoriScheduler(Scheduler):
                 tree.stamp_prefill(request.block_hashes[prefix_pages - 1] if prefix_pages else None, program_id)
             remaining = request.num_tokens - prefix_tokens
             host_hit = len(host) * page
-            output = prefill_output_reserve(request)
+            output = self._dense_reserve(request, residual=True)
             if remaining + output >= available:
                 if self.policy_trace is not None:
                     self.policy_trace.blocked(request, "prefill_capacity")
@@ -475,7 +478,7 @@ class MoriScheduler(Scheduler):
             current -= charge
             available -= charge
             if extend <= allocated:
-                available -= min(request.max_tokens, _MAX_NEW_TOKENS)
+                available -= self._dense_reserve(request)
             if current <= 0 or available <= 0:
                 batch.full = True
                 break
@@ -556,7 +559,8 @@ class MoriScheduler(Scheduler):
             and request.num_computed_tokens < self.max_model_len - self.num_sampled_tokens_per_step
             and self.current_step >= request.next_decode_eligible_step
             and (
-                not request.num_output_placeholders
+                hasattr(self, "lifecycle")
+                or not request.num_output_placeholders
                 or request.num_computed_tokens + 2 - request.num_output_placeholders
                 < request.num_prompt_tokens + request.max_tokens
             )
@@ -1425,7 +1429,503 @@ class MoriScheduler(Scheduler):
             if v9 is not None:
                 v9.finish_step()
 
+    def _v3_need(self, request, *, attached=None, matched=0, chunk=1024):
+        policy = self.lifecycle.policy
+        manager = self.kv_cache_manager
+        reserve = policy.outputs.blind_cap(request, self.max_model_len, _MAX_NEW_TOKENS)
+        frontier = min(self.max_model_len, request.num_tokens + reserve + self.num_lookahead_tokens)
+        peaks = manager.completion_peak(request, frontier, chunk=chunk, overlap=self.defer_block_free, matched=matched)
+        if attached is None:
+            attached = manager.hybrid_occupancy(request.request_id)
+        return sum(max(0, target - used) for target, used in zip(peaks, attached, strict=True))
+
+    def _v3_safe_prefix(self, request, prefix, summary, tokens, residents, *, reserve=0, cache=None, gaps=None):
+        """Certify an unstarted prefix without constructing native tables."""
+        attached, external, pins = summary
+        if tokens:
+            growth = self.kv_cache_manager.prefix_growth(request, prefix, tokens, self.num_lookahead_tokens)
+            if growth is None:
+                return None
+        else:
+            growth = [0] * len(attached)
+        return self._v3_project(
+            request,
+            tokens,
+            residents,
+            reserve,
+            cache,
+            prefix.L if tokens else prefix.T,
+            attached,
+            growth,
+            sum(external),
+            pins.repins,
+            lambda: pins.ids(pins.pinned),
+            gaps,
+        )
+
+    def _v3_safe(self, request, offer, tokens, residents, *, reserve=0, cache=None):
+        """Revalidate the exact native allocation immediately before commit."""
+        manager = self.kv_cache_manager
+        pool = manager.block_pool
+        growth = manager.immediate_groups(request, tokens, self.num_lookahead_tokens, offer)
+        matched = request.num_computed_tokens
+        repins, pinned, external = set(), set(), 0
+        if offer:
+            matched = offer.total
+            attached = [0] * len(growth)
+            for i, group in enumerate(manager.offer_spans(offer)):
+                for b in group:
+                    if b.is_null:
+                        continue
+                    attached[i] += 1
+                    if b.pool is not pool:
+                        external += 1
+                        growth[i] -= 1
+                    elif not b.ref_cnt:
+                        repins.add(b.block_id)
+                        growth[i] -= 1
+                    else:
+                        pinned.add(b.block_id)
+        else:
+            attached = manager.hybrid_occupancy(request.request_id)
+        demand = self._v3_project(
+            request, tokens, residents, reserve, cache, matched, attached, growth, external, len(repins), lambda: pinned
+        )
+        return None if demand is None else (demand, frozenset(repins), external)
+
+    def _v3_project(
+        self,
+        request,
+        tokens,
+        residents,
+        reserve,
+        cache,
+        matched,
+        attached,
+        growth,
+        external,
+        repins,
+        pinned_hits,
+        gaps=None,
+    ):
+        manager = self.kv_cache_manager
+        pool = manager.block_pool
+        policy = self.lifecycle.policy
+        amount = sum(growth) + external + repins
+        work = pool.get_num_free_blocks() - amount - reserve
+        if self.running and request not in self.running:
+            work -= manager.watermark_blocks
+        if work < 0:
+            if gaps is not None:
+                gaps.append(-work)
+            return None
+        if any(n < 0 for n in growth):
+            return None
+        if self.defer_block_free and tokens and not manager.hiradix.hybrid.mamba:
+            next_chunk = min(tokens, max(0, request.num_tokens - matched - tokens))
+            if work < sum(
+                cdiv(matched + tokens + next_chunk, m.block_size) - cdiv(matched + tokens, m.block_size)
+                for i, m in enumerate(manager.hiradix.hybrid.managers)
+                if i in manager.hiradix.hybrid.windows
+            ):
+                return None
+        if cache is None:
+            cache = {}
+        needs = {}
+        for r in residents:
+            if r is not request:
+                if r not in cache:
+                    cache[r] = self._v3_need(r)
+                needs[r] = cache[r]
+        after = [n + delta for n, delta in zip(attached, growth, strict=True)]
+        needs[request] = self._v3_need(request, attached=after, matched=matched + tokens)
+        maximum = max(needs.values())
+        if work < min(needs.values()):
+            if gaps is not None:
+                gaps.append(min(needs.values()) - work)
+            return None
+        # A re-pin was free before this admission, so the candidate alone
+        # releases it. Only previously pinned hits can change resident credit.
+        hits = pinned_hits() if work < maximum else frozenset()
+
+        def release(r, released):
+            rid = r.request_id
+            counts = manager._resident_block_counts.get(rid, {})
+            credit, shared = manager.resident_credit(rid, hits)
+            if r is request:
+                credit += amount
+                for bid in hits:
+                    released[bid] = released.get(bid, 0) + 1
+                    credit += released[bid] == pool.blocks[bid].ref_cnt + 1
+            for bid in shared:
+                released[bid] = released.get(bid, 0) + counts[bid]
+                credit += released[bid] == pool.blocks[bid].ref_cnt + (bid in hits)
+            return credit
+
+        if not policy.certify_residents(work, needs, maximum, release):
+            return None
+        minimum = self._v3_need(request, attached=attached, matched=matched)
+        return max(amount - repins, minimum + external)
+
+    def _v3_candidates(self, waiting, holding, now):
+        if self.pause_state != PauseState.UNPAUSED:
+            return []
+        life, hybrid = self.lifecycle, self.tree_cache.hybrid
+        policy = life.policy
+        ranked = []
+        for req in chain(holding, waiting):
+            if (
+                not self._handle_blocked_waiting_request(req)
+                or req.num_stale_output_tokens
+                and not req.drop_stale_output
+            ):
+                continue
+            rid = req.request_id
+            child = life.children[rid]
+            prog = life.program(child.ref)
+            wait = max(0.0, now - child.queued_since)
+            local = total = req.num_computed_tokens
+            if not local:
+                prefix = hybrid.lookup(req)
+                local = prefix.L
+                total = prefix.T if hybrid.can_restore(req, prefix) else local
+            tier = 0 if req.num_computed_tokens or req in holding else 1 if local else 2 if total else 3
+            rem = max(0, req.num_tokens - total)
+            load = 0.0
+            if total > local:
+                _, external, _ = hybrid.restore_summary(prefix, use_mixed=True)
+                load = policy.physical.h2d(sum(external))
+            key = policy.key(
+                tier, req.num_prompt_tokens if tier == 3 else rem, prog.turns if prog else 0, wait, child.seq, load
+            )
+            ranked.append((key, req, wait, rem, total > local))
+        ranked.sort(key=lambda row: row[0])
+        return ranked
+
+    def _v3_chunks(self, request, limit, *, local=0, restore=False):
+        if restore:
+            yield 0
+            return
+        remaining = request.num_tokens - request.num_computed_tokens - local
+        if not self.scheduler_config.enable_chunked_prefill and remaining > limit:
+            return
+        previous = 0
+        for cap in (limit, 4096, 2048, 1024):
+            n = min(cap, limit, remaining)
+            if self.need_mamba_block_aligned_split:
+                n = self._mamba_block_aligned_split(request, n, local, 0)
+            if n > 0 and n != previous and (self.scheduler_config.enable_chunked_prefill or n == remaining):
+                yield n
+            previous = n
+
+    def _v3_pending_growth(self, request, scheduled):
+        """Outstanding physical prompt slots, excluding already attached slots."""
+        start = request.num_computed_tokens + scheduled
+        if start >= request.num_prompt_tokens:
+            return 0
+        manager = self.kv_cache_manager
+        peaks = manager.completion_peak(
+            request, request.num_prompt_tokens, chunk=1024, overlap=self.defer_block_free, matched=start
+        )
+        used = manager.hybrid_occupancy(request.request_id)
+        return sum(max(0, target - n) for target, n in zip(peaks, used, strict=True))
+
+    def _v3_prefills(self, selected, batch, chunked, waiting, holding, decode, limit, reserve):
+        life, tree = self.lifecycle, self.tree_cache
+        manager, policy, hybrid = self.kv_cache_manager, life.policy, tree.hybrid
+        pool, now = manager.block_pool, selected.timestamp
+        width = len(decode)
+        residents = set(self.running) | self._inflight_prefills
+        pending_growth_by_req = {
+            r.request_id: self._v3_pending_growth(r, 0) for r in set(chunked) | self._inflight_prefills | set(holding)
+        }
+        pending_chunk_growth = sum(pending_growth_by_req.values())
+        cacheable = not chunked and bool(waiting or holding) and bool(residents)
+        if cacheable:
+            miss_key = (
+                hybrid.admission_epoch,
+                hybrid.frontier_expand_epoch,
+                hybrid.valuation_revision,
+                policy.price_epoch,
+                len(residents),
+                hybrid.free_uncached(1) < 1,
+                pending_chunk_growth,
+                width,
+                tuple((r.request_id, r.status, r.num_computed_tokens) for r in chain(holding, waiting)),
+            )
+            room = pool.get_num_free_blocks() - reserve, hybrid.free_uncached(0), limit
+            if hybrid.admission_miss is not None:
+                saved_key, saved_room, wake = hybrid.admission_miss
+                if now < wake and miss_key == saved_key and all(a <= b for a, b in zip(room, saved_room, strict=True)):
+                    policy.counters["admission_miss_hits"] += 1
+                    return
+        hybrid.admission_miss = None
+        ranked = self._v3_candidates(waiting, holding, now)
+        wake_at = now + 4.0
+        short, later = [], []
+        for row in ranked:
+            key, req, wait, rem, restore = row
+            (short if restore or key[0] < 3 and rem <= 2048 else later).append(row)
+            if key[0] == 3 and wait < policy.swap_wait_s:
+                wake_at = min(wake_at, life.children[req.request_id].queued_since + policy.swap_wait_s)
+        aged = sorted((r for r in later if r[0][0] == 3 and r[2] >= policy.swap_wait_s), key=lambda r: -r[2])
+        rejected, cold_misses, gaps = [], [], []
+        quote_bounds = {}
+        leaders = set()
+        claims_cache = {}
+        next_complete = None
+        admitted = False
+
+        def try_one(row, available):
+            nonlocal next_complete, pending_chunk_growth, admitted
+            key, req, wait, _, restore = row
+            tier = key[0]
+            if not available and not restore:
+                return None
+            if (
+                req not in residents
+                and len(residents) + self.num_waiting_for_streaming_input >= self.max_num_active_reqs
+            ):
+                return None
+            if req.num_tokens + self.num_sampled_tokens_per_step > self.max_model_len:
+                self.failed_decodes.add(req.request_id)
+                return None
+            prefix = None
+            matched = req.num_computed_tokens
+            if not matched:
+                prefix = hybrid.lookup(req)
+                restore = hybrid.can_restore(req, prefix)
+                matched = prefix.T if restore else prefix.L
+                summary = hybrid.restore_summary(prefix, use_mixed=restore)
+                _, external, pins = summary
+            leader = None
+            if hybrid.mamba and prefix and matched:
+                leader = req.block_hashes[matched // hybrid.hash_size - 1]
+                if leader in leaders:
+                    return None
+            for n in self._v3_chunks(req, available, local=prefix.L if prefix else 0, restore=restore):
+                if prefix:
+                    demand = self._v3_safe_prefix(
+                        req, prefix, summary, n, residents, reserve=reserve, cache=claims_cache, gaps=gaps
+                    )
+                    if demand is not None:
+                        pages = sum(external)
+                        break
+                else:
+                    result = self._v3_safe(req, None, n, residents, reserve=reserve, cache=claims_cache)
+                    if result is not None:
+                        demand, repins, pages = result
+                        break
+            else:
+                return None
+            other_growth = pending_chunk_growth - pending_growth_by_req.get(req.request_id, 0)
+            demand += other_growth
+            needed = max(0, demand - hybrid.free_uncached(0))
+            credit = None
+            if needed and residents and req not in residents:
+                if next_complete is None:
+                    next_complete = policy.outputs.expected_min_residual([r.num_output_tokens for r in decode])
+                credit = policy.gain(
+                    req.num_output_tokens,
+                    width,
+                    needed,
+                    wait,
+                    next_complete=next_complete,
+                    tier=tier,
+                    host_full=hybrid.free_uncached(1) < max(1, pages),
+                    load=policy.physical.h2d(pages),
+                    cliff=policy.physical.prefill(matched),
+                )
+                if prefix:
+                    repins = pins.ids(pins.idle)
+                for threshold, price in quote_bounds.get(repins, ()):
+                    if demand >= threshold and credit <= price:
+                        gaps.append(demand - threshold + 1)
+                        policy.counters["quote_prefix_hits"] += 1
+                        return None
+                if any(demand >= d and credit <= c and excluded <= repins for d, c, excluded in rejected):
+                    gaps.append(1)
+                    return None
+                if (
+                    tier == 3
+                    and len(cold_misses) >= 3
+                    and (len(cold_misses) >= 6 or demand > min(cold_misses) * 3 // 4)
+                ):
+                    return None
+                quote = hybrid.plan_eviction(
+                    0,
+                    demand,
+                    repins=repins,
+                    policy=policy,
+                    max_price=credit,
+                    quote_only=True,
+                    max_priority=4,
+                    repin_masks=pins.masks if prefix else None,
+                )
+                if quote is None or quote.price >= credit:
+                    rejected.append((demand, credit, repins))
+                    if tier == 3:
+                        cold_misses.append(demand)
+                    if hybrid.quote_miss is not None:
+                        quote_bounds.setdefault(repins, []).append(hybrid.quote_miss)
+                        gaps.append(demand - hybrid.quote_miss[0] + 1)
+                    else:
+                        gaps.append(max(1, demand - pool.get_num_free_blocks()))
+                    return None
+            offer = None
+            if prefix:
+                offer = manager.hybrid_offer(req)
+                if offer.epoch != hybrid.revision or offer.local != prefix.L or offer.total != matched:
+                    return None
+                exact = self._v3_safe(req, offer, n, residents, reserve=reserve, cache=claims_cache)
+                if exact is None or exact[0] + other_growth != demand or exact[2] != pages:
+                    return None
+                if credit is not None and exact[1] != repins:
+                    return None
+            queue = self.kv_holding_waiting if req in holding else self.waiting
+            manager.hybrid_admission_quote = (policy, credit) if credit is not None else None
+            try:
+                accepted = selected._admit(queue, req, n, hybrid_offer=offer)
+            finally:
+                manager.hybrid_admission_quote = None
+                claims_cache.clear()
+            if accepted is None or not accepted and req.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
+                return None
+            if leader is not None and restore:
+                leaders.add(leader)
+            admitted = True
+            hybrid.admission_miss = None
+            residents.add(req)
+            growth = pending_growth_by_req[req.request_id] = self._v3_pending_growth(req, accepted)
+            pending_chunk_growth = other_growth + growth
+            (batch.holding if req in holding else batch.waiting).append(req)
+            batch.tokens += accepted
+            rejected.clear()
+            quote_bounds.clear()
+            cold_misses.clear()
+            return accepted
+
+        def attempt(row, available):
+            before = len(gaps)
+            accepted = try_one(row, available)
+            if accepted is None and len(gaps) == before:
+                gaps.append(1)
+            return accepted
+
+        chunked.sort(key=lambda r: -policy.chunk_wait.get(r.request_id, 0))
+        guaranteed = 0
+        if chunked and policy.chunk_wait.get(chunked[0].request_id, 0):
+            guaranteed = min(limit, max(1024, limit // 2), chunked[0].num_tokens - chunked[0].num_computed_tokens)
+        for row in short:
+            limit -= attempt(row, max(0, limit - guaranteed)) or 0
+        for req in chunked:
+            rid = req.request_id
+            before = pending_growth_by_req[rid]
+            for n in self._v3_chunks(req, limit):
+                if self._v3_safe(req, None, n, residents, reserve=reserve, cache=claims_cache) is None:
+                    continue
+                selected.running([req], n)
+                claims_cache.clear()
+                if rid in selected.tokens:
+                    limit -= selected.tokens[rid]
+                    batch.tokens += selected.tokens[rid]
+                    growth = pending_growth_by_req[rid] = self._v3_pending_growth(req, selected.tokens[rid])
+                    pending_chunk_growth += growth - before
+                    policy.chunk_wait.pop(rid, None)
+                    rejected.clear()
+                    quote_bounds.clear()
+                    break
+            else:
+                policy.chunk_wait[rid] = policy.chunk_wait.get(rid, 0) + 1
+        if limit:
+            promoted = None
+            for row in later:
+                if row[0][0] == 3 and aged:
+                    for head in aged:
+                        if (accepted := attempt(head, min(limit, 1024))) is not None:
+                            promoted = head
+                            limit -= accepted
+                            break
+                    aged = []
+                if not limit:
+                    break
+                if row is not promoted:
+                    limit -= attempt(row, limit) or 0
+
+        if cacheable and not admitted:
+            hybrid.admission_miss = miss_key, room, wake_at
+
+    def _schedule_joint_v3(self, chunked, decode, waiting, holding, throttle_prefills):
+        selected, batch = ScheduleBatch(self, throttle_prefills), PrefillBatch()
+        policy = self.lifecycle.policy
+        tree = self.tree_cache
+        model = policy.physical
+        now = selected.timestamp
+        policy.start(now, tree.device.pool.num_gpu_blocks - 1, tree.host.pool.num_gpu_blocks - 1)
+        width = len(decode)
+        eligible = (
+            width
+            and self.use_v2_model_runner
+            and self.pp_size == 1
+            and not selected.defer_prefills
+            and not policy.consecutive_decode_deferrals
+            and model.mixed
+            and model.pure
+            and model.decode
+        )
+        if selected.budget and not self.failed_decodes:
+            reserve = 0
+            oom = False
+            if not eligible:
+                _, oom = self._hybrid_residents(
+                    selected, decode, selected.remaining(selected.budget), frozenset(), peers=chunked
+                )
+            else:
+                reserve = sum(self.kv_cache_manager.immediate_slots(r, 1, self.num_lookahead_tokens) for r in decode)
+            if not oom and (chunked or waiting or holding):
+                limit = (
+                    0
+                    if selected.defer_prefills
+                    else max(
+                        0,
+                        min(
+                            8192,
+                            self.max_prefill_tokens,
+                            selected.remaining(selected.budget) - (width if eligible else 0),
+                        ),
+                    )
+                )
+                self._v3_prefills(selected, batch, chunked, waiting, holding, decode, limit, reserve)
+            if eligible:
+                added = sum(
+                    self.requests[rid].num_computed_tokens + n >= self.requests[rid].num_tokens
+                    for rid, n in selected.tokens.items()
+                )
+                age = max(now - policy.last_token.get(r.request_id, 0.0) for r in decode)
+                if model.split(width, batch.tokens, added, eligible=True, age=age, itl_cap=policy.itl_cap):
+                    policy.consecutive_decode_deferrals = 1
+                else:
+                    self._hybrid_residents(
+                        selected, decode, selected.remaining(selected.budget), frozenset(), peers=chunked
+                    )
+            else:
+                policy.consecutive_decode_deferrals = 0
+        actual = sum(r.request_id in selected.tokens for r in decode)
+        marginal = 0.0
+        if batch.tokens:
+            for rid, count in selected.tokens.items():
+                req = self.requests[rid]
+                start = req.num_computed_tokens
+                end = min(req.num_prompt_tokens, start + count)
+                if end > start:
+                    marginal += quadratic_prefill_cost(end) - quadratic_prefill_cost(start)
+        output = selected.finish()
+        policy.scheduled(output, monotonic(), actual, batch.tokens, marginal)
+        return output, batch
+
     def _hybrid_output_reserve(self, request: Request, policy) -> int:
+        if hasattr(self, "lifecycle"):
+            return self.lifecycle.policy.outputs.blind_cap(request, self.max_model_len, _MAX_NEW_TOKENS)
         if policy is None:
             return prefill_output_reserve(request)
         q90 = getattr(self, "_hybrid_output_q90", 1024)
@@ -1449,6 +1949,8 @@ class MoriScheduler(Scheduler):
         return blocks
 
     def _hybrid_outstanding(self, request, policy=None):
+        if hasattr(self, "lifecycle"):
+            return self._v3_need(request)
         manager = self.kv_cache_manager
         frontier = min(self.max_model_len, request.num_tokens + self._hybrid_output_reserve(request, policy))
         hybrid = self.tree_cache.hybrid
@@ -1464,17 +1966,73 @@ class MoriScheduler(Scheduler):
                 attached += manager.swa_detached_blocks(request.request_id, g, table, first_live=first_live)
         return max(0, self._hybrid_slots(request, frontier) - attached)
 
+    def _v3_decode_guard(self, selected, requests, limit):
+        """Do not let simultaneous decode growth consume the last safe completion.
+
+        An unchanged private slot cannot consume work. If all claims still fit
+        after the batch, any release order is safe. Otherwise check the growing
+        requests one at a time against the actual post-allocation tables.
+        """
+        manager = self.kv_cache_manager
+        growth = {}
+        for req in requests:
+            tokens = min(req.num_tokens + req.num_output_placeholders - req.num_computed_tokens, limit)
+            if tokens > 0 and self.current_step >= req.next_decode_eligible_step:
+                pages = manager.immediate_slots(req, tokens, self.num_lookahead_tokens)
+                if pages:
+                    growth[req] = tokens, pages
+        if not growth:
+            return None
+        work = manager.block_pool.get_num_free_blocks() - sum(pages for _, pages in growth.values())
+        residents = set(self.running) | self._inflight_prefills
+        needs = {r: self._v3_need(r) for r in residents}
+        if work >= max(needs.values(), default=0):
+            return None
+        start = limit
+        for r in sorted(requests, key=needs.get):
+            if limit <= 0:
+                break
+            if r in growth and self._v3_safe(r, None, growth[r][0], residents) is None:
+                continue
+            limit = selected.running([r], limit)
+        if start == limit:
+            # A streaming observation can raise Q99 after admission. If the
+            # envelope has grown beyond the old certificate, advance just the
+            # shortest causal residual and re-evaluate after the next token.
+            if self.deferred_frees:
+                return limit, True
+            outputs = self.lifecycle.policy.outputs
+            recovery = min(growth, key=lambda r: (outputs.residual(r.num_output_tokens), needs[r]))
+            left = selected.running([recovery], limit)
+            if left < limit:
+                self.lifecycle.policy.counters["growth_recoveries"] += 1
+                return left, True
+            return None
+        return limit, False
+
     def _hybrid_residents(self, selected, requests, limit, hot, *, peers=()) -> tuple[int, bool]:
         pool = self.tree_cache.device.pool
         pool.hybrid_protected = hot
+        if hasattr(self, "lifecycle") and requests:
+            guarded = self._v3_decode_guard(selected, requests, limit)
+            if guarded is not None:
+                return guarded
         oom: list[Request] = []
-        left = selected.running(requests, limit, oom=oom, stop_on_oom=True)
+        joint = hasattr(self, "lifecycle")
+        left = selected.running(requests, limit, oom=oom, stop_on_oom=not joint)
         if not oom:
             return left, False
+        if joint and (left < limit or selected.tokens):
+            # Free-queue length can include ancestors blocked by a live Mamba
+            # checkpoint. Let the other residents advance and release the
+            # dependency before treating a failed page request as a deadlock.
+            self.lifecycle.policy.counters["blocked_allocations"] += len(oom)
+            return left, True
 
         try:
             pool.hybrid_protected = frozenset()
             blocked_oom = False
+            recovered = False
             while left > 0:
                 unscheduled = [r for r in requests if r.request_id not in selected.tokens]
                 if not unscheduled:
@@ -1486,7 +2044,36 @@ class MoriScheduler(Scheduler):
                 blocked_oom = True
                 blocked_req = oom[0]
                 unscheduled_peers = [r for r in reversed(peers) if r.request_id not in selected.tokens]
-                if unscheduled_peers:
+                if hasattr(self, "lifecycle"):
+                    if self.deferred_frees or blocked_req.is_prefill_chunk:
+                        break
+                    candidates = [r for r in (*unscheduled_peers, *unscheduled) if self._request_blocks_can_be_freed(r)]
+                    if not candidates or len(self.running) <= 1:
+                        if (
+                            not recovered
+                            and len(self.running) == 1
+                            and candidates
+                            and not self._inflight_prefills
+                            and not self.kv_holding_waiting
+                            and not self.tree_cache.cache_controller._reqs_to_load
+                        ):
+                            self.lifecycle.policy.counters["safety_violations"] += 1
+                            self.failed_decodes.add(blocked_req.request_id)
+                        break
+
+                    def cost(r):
+                        child = self.lifecycle.children.get(r.request_id)
+                        backed = child and (child.restored or child.initial[1] > child.initial[0])
+                        return (
+                            not r.is_prefill_chunk,
+                            bool(backed) if r.is_prefill_chunk else not backed,
+                            r.num_output_tokens,
+                        )
+
+                    victim = min(candidates, key=cost)
+                    recovered = True
+                    self.lifecycle.policy.counters["safety_violations"] += 1
+                elif unscheduled_peers:
                     victim = unscheduled_peers[0]
                 elif len(self.running) <= 1:
                     if (
@@ -1517,6 +2104,8 @@ class MoriScheduler(Scheduler):
             pool.hybrid_protected = hot
 
     def _schedule_hybrid(self, chunked, decode, waiting, holding, throttle_prefills):
+        if hasattr(self, "lifecycle"):
+            return self._schedule_joint_v3(chunked, decode, waiting, holding, throttle_prefills)
         tree, selected, batch = self.tree_cache, ScheduleBatch(self, throttle_prefills), PrefillBatch()
         hybrid, index = tree.hybrid, tree.v8
         policy = index.v9 if index is not None else None
@@ -1970,6 +2559,9 @@ class MoriScheduler(Scheduler):
         return output, batch
 
     def schedule(self, throttle_prefills: bool = False):
+        lifecycle = getattr(self, "lifecycle", None)
+        if lifecycle:
+            started = thread_time_ns()
         tree = self.tree_cache
         trace = self.decision_trace
         before = trace.snapshot(self) if trace is not None else None
@@ -1999,7 +2591,9 @@ class MoriScheduler(Scheduler):
             # Complete native ACK handling before LPM and batch budgeting.
             for request in (*holding, *waiting):
                 if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-                    self._handle_blocked_waiting_request(request)
+                    failed = lifecycle and request.request_id in self.failed_recving_kv_req_ids
+                    if self._handle_blocked_waiting_request(request) and lifecycle:
+                        lifecycle.on_restore(request, monotonic(), success=not failed)
             tree.drain_exclusive_loads()
             if v8 is not None:
                 waiting, holding = list(self.waiting), list(self.kv_holding_waiting)
@@ -2033,7 +2627,7 @@ class MoriScheduler(Scheduler):
         has_forward = bool(output.num_scheduled_tokens)
         if self.failed_decodes:
             self.new_token_ratio = 0.0
-        elif not batch.tokens and output.preempted_req_ids:
+        elif not lifecycle and not batch.tokens and output.preempted_req_ids:
             survivors = [request for request in self.running if not request.is_prefill_chunk]
             generated = sum(request.num_output_tokens for request in survivors)
             maximum = sum(request.max_tokens for request in survivors)
@@ -2069,6 +2663,9 @@ class MoriScheduler(Scheduler):
                 prefill_tokens=batch.tokens,
                 after=trace.snapshot(self),
             )
+        if lifecycle:
+            lifecycle.policy.last_poll_at = monotonic()
+            lifecycle.policy.sched_cpu_ns.append(thread_time_ns() - started)
         return output
 
     def has_requests(self) -> bool:
@@ -2101,6 +2698,8 @@ class MoriScheduler(Scheduler):
             if (request := self.requests.get(request_id)) is not None and not request.is_finished()
         }
         outputs = super().update_from_output(scheduler_output, model_runner_output)
+        if hasattr(self, "lifecycle"):
+            self.lifecycle.on_step_completed(scheduler_output, model_runner_output, monotonic())
         if self.policy_trace is not None:
             self.policy_trace.completed(scheduler_output)
         self._finish_failed_decodes(outputs)

@@ -117,6 +117,8 @@ def install_core_utility() -> None:
 
     def diagnostics(self, action):
         admission = self.scheduler.program_admission
+        if action in ("programs", "metrics", "cache", "policy") and not getattr(admission, "uses_periodic_timer", True):
+            return getattr(admission, f"diagnostics_{action}")()
         if action == "programs":
             return {view.ref.program_id: view.state.value for view in admission.runtime.registry.views()}
         if action == "metrics":

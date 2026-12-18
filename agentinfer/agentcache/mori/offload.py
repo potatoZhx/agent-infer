@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
@@ -37,6 +38,11 @@ from vllm.v1.simple_kv_offload.manager import (
 from agentinfer.agentcache.mori.programs import request_program
 
 logger = init_logger("vllm.agentinfer.mori.offload")
+
+
+@dataclass
+class HybridLoadState(LoadRequestState):
+    submit_time: float | None = None
 
 
 class _TransferTree(Protocol):
@@ -138,11 +144,47 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         self._hybrid_worker_acks = {}
         self._hybrid_pending_keys = set()
         self.hybrid_d2h_blocks = 0
+        self.hybrid_completed_d2h_blocks = 0
         self._host_wb_fail_state = None
         self._host_p3_fail_state = None
 
     def _host_writeback_plan(self, request, needed: int, covered_tokens: int, first_tokens: int = 0):
         hybrid, pool = self.hybrid, self.cpu_block_pool
+        if (joint := hybrid.joint) is not None:
+            # P0-P3 never displace a live program's sole remaining copy.
+            protected = pool.hybrid_protected
+            structural = hybrid.revision, hybrid.valuation_revision, hybrid.indexes[1].revision, protected
+            miss = self._host_p3_fail_state
+            if miss is None or miss[:4] != structural or needed < miss[4]:
+                plan = hybrid.plan_eviction(1, needed, protected=protected, policy=joint, max_priority=3)
+                if plan is not None:
+                    return plan
+                self._host_p3_fail_state = (*structural, needed)
+
+            # Replacing a sole Host copy buys only the part of the return
+            # distribution beyond HBM residency.
+            model = joint.physical
+            ref = request_program(request)
+            recomp = max(0.0, model.prefill(covered_tokens) - model.prefill(first_tokens))
+            net = max(0.0, recomp - model.raw_h2d(needed))
+            d2h = model.transfer(needed, hybrid.tree.page_size, "d2h")
+            p_as = joint.survival.probability(ref, 0.0, joint.h_as)
+            p_hbm = joint.survival.probability(ref, 0.0, joint.h_hbm)
+            budget = max(0.0, p_as - p_hbm) * net - d2h
+            if budget <= 0:
+                return None
+            economic = hybrid.revision, hybrid.valuation_revision, joint.price_epoch, pool.get_num_free_blocks()
+            miss = self._host_wb_fail_state
+            if miss is not None and miss[:4] == economic and needed >= miss[4] and budget <= miss[5]:
+                return None
+            plan = hybrid.plan_eviction(1, needed, protected=protected, policy=joint, max_priority=4, max_price=budget)
+            if plan is not None and plan.price < budget:
+                self._host_wb_fail_state = None
+                return plan
+            # Keep each observed (size, budget) pair together. Combining
+            # extrema of incomparable misses could suppress a viable plan.
+            self._host_wb_fail_state = (*economic, needed, budget)
+            return None
         p3_state = (hybrid.revision, hybrid.valuation_revision, pool.get_num_free_blocks(), pool.hybrid_protected)
         plan = None
         if not (
@@ -199,7 +241,7 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
     def bind_hybrid_load(self, request, destinations, sources):
         # The restore transaction transfers its DMA leases with this registration.
         transfer = TransferMeta([b.block_id for b in destinations], [b.block_id for b in sources])
-        self._reqs_to_load[request.request_id] = LoadRequestState(request=request, transfer_meta=transfer)
+        self._reqs_to_load[request.request_id] = HybridLoadState(request=request, transfer_meta=transfer)
 
     def hybrid_load_ids(self, request_id):
         state = self._reqs_to_load.get(request_id)
@@ -246,7 +288,8 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         bound = len(source) + retained_free
         fail_key = (id(checkpoint), len(source), retained_free)
         if (
-            self._host_p3_fail_state is not None
+            hybrid.joint is None
+            and self._host_p3_fail_state is not None
             and self._host_p3_fail_state[:4] == p3_state
             and (len(source) >= self._host_p3_fail_state[4] or fail_key in self._host_p3_fail_state[5])
         ):
@@ -259,9 +302,13 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         try:
             pool.touch(retained)
             gpu.touch(source)
-            plan = hybrid.plan_eviction(1, len(source), protected=pool.hybrid_protected, max_priority=3)
+            if hybrid.joint is None:
+                plan = hybrid.plan_eviction(1, len(source), protected=pool.hybrid_protected, max_priority=3)
+            else:
+                first_tokens = hybrid.host_checkpoint_tokens(checkpoint)
+                plan = self._host_writeback_plan(request, len(source), checkpoint.covered_tokens, first_tokens)
             if plan is None:
-                p3_failed = True
+                p3_failed = hybrid.joint is None
                 return False
             self._host_p3_fail_state = None
             self._host_wb_fail_state = None
@@ -393,6 +440,8 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
         batch, gpu_ids = self._hybrid_tickets.pop(ticket, ((), ()))
         if gpu_ids and self.policy_trace is not None:
             self.policy_trace.ack_store(gpu_ids)
+        if not failed:
+            self.hybrid_completed_d2h_blocks += sum(len(chunk) for _, chunk in batch)
         for job, chunk_src in batch:
             self._gpu_block_pool.free_blocks(reversed(chunk_src))
             job.pending -= 1
@@ -618,6 +667,10 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
             tree.drain_exclusive_loads()
         metadata = super().build_connector_meta(scheduler_output)
         if self.hybrid is not None:
+            if self.hybrid.joint is not None and metadata.load_gpu_blocks:
+                submitted = monotonic()
+                for rid in metadata.load_event_to_reqs[metadata.load_event]:
+                    self._reqs_to_load[rid].submit_time = submitted
             self.flush_inline_writeback(metadata=metadata)
         if self.calibrate_copy is not None and metadata.load_gpu_blocks:
             self._issued_h2d[metadata.load_event] = len(metadata.load_gpu_blocks)
@@ -669,6 +722,29 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
             self._failed_hybrid_tickets.update(
                 set(getattr(meta, "failed_store_events", ())) & self._hybrid_tickets.keys()
             )
+            if (joint := self.hybrid.joint) is not None:
+                for (direction, _), (size, elapsed) in getattr(meta, "dma_samples", {}).items():
+                    joint.physical.observe_dma(direction, size, elapsed)
+                now = monotonic()
+                poll_window = 0.0 if joint.last_poll_at is None else max(0.0, now - joint.last_poll_at)
+                events = {}
+                for rid in connector_output.finished_recving - failed:
+                    state = self._reqs_to_load[rid]
+                    if not state.finished and not state.request.is_finished():
+                        if state.submit_time is not None:
+                            event = state.load_event
+                            pages = len(state.transfer_meta.cpu_block_ids)
+                            events[event] = state.submit_time, events.get(event, (None, 0))[1] + pages
+                        blocks = self.cpu_block_pool.blocks
+                        joint.restored(
+                            [
+                                (blocks[i].block_hash, blocks[i].block_hash_num_tokens)
+                                for i in state.transfer_meta.cpu_block_ids
+                            ],
+                            now,
+                        )
+                for submit, pages in events.values():
+                    joint.physical.observe_restore_wall(max(0.0, now - submit), pages, poll_window=poll_window)
             if (index := tree.v8) is not None and index.v9 is not None:
                 for (direction, _), (size, elapsed) in getattr(meta, "dma_samples", {}).items():
                     index.v9.physical.observe_dma(direction, size, elapsed)
