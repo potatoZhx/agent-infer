@@ -328,11 +328,8 @@ class ForwardModel(PhysicalSeconds):
                 self.restore_overhead_s = overhead
             else:
                 self.restore_overhead_s += 0.05 * (overhead - self.restore_overhead_s)
-            # Discount ordinary polling and asynchronous decode latency.
-            pad = poll_window
-            if steps_elapsed is None or steps_elapsed >= 2:
-                pad = max(pad, 2.0 * self.t_pure_decode(max(1, round(self.width))))
-            excess = min(raw, max(0.0, wall_s - pad - pages * raw) / pages)
+            # The measured poll window already accounts for decode latency.
+            excess = min(raw, max(0.0, wall_s - poll_window - pages * raw) / pages)
             self.q_pcie_1 += 0.05 * (excess - self.q_pcie_1)
             self.q_pcie_1 = max(0.0, min(raw, self.q_pcie_1))
             self.restore_samples += 1
@@ -515,6 +512,7 @@ class JointV3:
         next_complete=inf,
         tier=3,
         aged_cold=False,
+        emergency_cold=False,
         host_full=False,
         cliff=0.0,
         load=0.0,
@@ -523,7 +521,11 @@ class JointV3:
         model = self.physical
         horizon = self.h_hbm / model.t_pure_decode(width)
         saving = min(self.outputs.residual(observed), next_complete, horizon) * model.t0 / (width + 1)
-        relief = min((1.0 if aged_cold else 0.5) * model.raw_h2d(needed), wait / max(1, width))
+        if emergency_cold:
+            relief_cap = model.p3_transfer(needed) / (1.0 - self.q_restore) + 1.5 * model.delta_first(max(1, width))
+        else:
+            relief_cap = (1.0 if aged_cold else 0.5) * model.raw_h2d(needed)
+        relief = min(relief_cap, wait / max(1, width))
         if tier == 2 and host_full:
             delay = wait if defer is None else defer
             saving += min(0.5 * cliff, -expm1(-delay / self.h_as) * max(0.0, cliff - load))

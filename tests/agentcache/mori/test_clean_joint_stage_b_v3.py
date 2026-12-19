@@ -595,6 +595,55 @@ def test_aged_cold_credit_uses_raw_bandwidth_and_width():
     assert policy.gain(0, 8, 20, raw, aged_cold=True) - base == pytest.approx(raw / 8)
 
 
+@pytest.mark.parametrize("width", [0, 8])
+def test_emergency_relief_covers_p3_round_trip_and_first_demotion(width):
+    policy = JointV3(49 << 20)
+    policy.q_restore = 0.6
+    model = policy.physical
+    model.q_pcie_1 = model.raw_h2d(1) / 2
+    model.decode[max(1, width)] = 0.04
+    cap = model.p3_transfer(3) / (1 - policy.q_restore) + 1.5 * model.delta_first(max(1, width))
+    base = policy.gain(0, width, 3, 0)
+    assert policy.gain(0, width, 3, 160, emergency_cold=True) - base == pytest.approx(cap)
+    assert policy.gain(0, width, 3, cap / 2, emergency_cold=True) - base == pytest.approx(cap / 2 / max(1, width))
+
+
+@pytest.mark.parametrize(("age", "backed"), [(159.99, True), (160, True), (161, False)])
+def test_only_emergency_head_can_displace_backed_tip_under_pressure(monkeypatch, age, backed):
+    owner = engine()
+    h = owner.tree_cache.hybrid
+    policy = h.joint
+    resident = v2.hybrid_request("decode", 17, offset=110000)
+    v2.start_hybrid_resident(owner, resident, 17)
+    resident.append_output_token_ids(1)
+    # A near completion leaves little batching credit. Only the live tip is reclaimable.
+    monkeypatch.setattr(policy.outputs, "expected_min_residual", lambda _: 1)
+    src = seed(h, 0, 27, host=backed)
+    policy.survival.open[src._mori_program_ref] = -1
+    local = h.lookup(src).L
+    index = h.indexes[0]
+    index.pool.get_new_blocks(len(index.unused))
+    head = v2.hybrid_request("head", 5000, offset=70000)
+    other = v2.hybrid_request("other", 4500, offset=40000)
+    for req in (head, other):
+        add_request(owner, req, req.request_id)
+    step = ScheduleBatch(owner, False)
+    owner.lifecycle.children["head"].queued_since = step.timestamp - age
+    owner.lifecycle.children["other"].queued_since = step.timestamp - (age - 1)
+    with patch.object(policy, "gain", wraps=policy.gain) as gain:
+        owner._v3_prefills(step, PrefillBatch(), [], [head, other], [], [resident], 2048, 0)
+    assert [(c.args[3], c.kwargs["emergency_cold"]) for c in gain.call_args_list] == [
+        (pytest.approx(age), age >= 2 * policy.swap_wait_s),
+        (pytest.approx(age - 1), False),
+    ]
+    admitted = backed and age >= 2 * policy.swap_wait_s
+    assert set(step.tokens) == ({"head"} if admitted else set())
+    assert h.lookup(src).T == local > 0
+    assert (h.lookup(src).L < local) == admitted
+    assert policy.banker_drain_rid is None
+    assert owner.kv_cache_manager.hybrid_admission_quote is None
+
+
 @pytest.mark.parametrize(
     ("age", "running", "solo", "drain"),
     [(79, 3, True, False), (80, 3, True, False), (160, 2, True, False), (160, 3, False, False), (160, 3, True, True)],
@@ -948,7 +997,7 @@ def test_restore_clock_starts_at_submit(monkeypatch, failed):
     )
     model = owner.lifecycle.policy.physical
     assert model.restore_pages == (0 if failed else 3)
-    assert model.q_pcie_1 == 0
+    assert model.q_pcie_1 == pytest.approx(0 if failed else 0.05 * model.raw_h2d(1))
     if not failed:
         assert model.restore_overhead_s == pytest.approx(0.018 - model.raw_h2d(3))
 
@@ -1206,9 +1255,9 @@ def test_dma_events_preserve_bounded_non_dma_excess():
         model.observe_dma("h2d", 1 << 20, elapsed)
     assert not model.has_dma_samples
     model.observe_restore_wall(10 * raw, 10, steps_elapsed=1)
-    model.observe_restore_wall(0.02 + 10 * raw, 10, steps_elapsed=2)
+    model.observe_restore_wall(0.02 + 10 * raw, 10, poll_window=0.02, steps_elapsed=2)
     assert model.q_pcie_1 == pytest.approx(0)
-    model.observe_restore_wall(15 * raw, 10, steps_elapsed=1)
+    model.observe_restore_wall(15 * raw, 10, steps_elapsed=2)
     assert model.q_pcie_1 == pytest.approx(0.025 * raw)
     model.observe_dma("h2d", 1 << 20, 0.1)
     model.observe_dma("d2h", 1 << 20, 0.2)
@@ -1226,17 +1275,17 @@ def test_dma_events_preserve_bounded_non_dma_excess():
 
 
 @pytest.mark.parametrize(
-    ("pages", "raw", "decode", "wall"), [(3713, 26.4e-6, 0.025, 0.186), (68, 0.00095, 0.035, 0.44)]
+    ("pages", "raw", "poll", "wall"),
+    [(3713, 26.4e-6, 0.025, 0.186), (68, 0.00095, 0.035, 0.44), (68, 0.00095, 0.035, 0.08)],
 )
-def test_restore_excess_after_pipeline_padding(pages, raw, decode, wall):
+def test_restore_excess_discounts_only_poll_window(pages, raw, poll, wall):
     m = JointV3(1 << 20).physical
     m.observe_dma("d2h", m.page_bytes, 0.1)
     m.bw_h2d = m.page_bytes / raw
-    m.decode[2] = decode
     for _ in range(500):
-        m.observe_restore_wall(wall, pages, steps_elapsed=3)
+        m.observe_restore_wall(wall, pages, poll_window=poll, steps_elapsed=3)
     assert m.restore_overhead_s == pytest.approx(wall - pages * raw)
-    assert m.q_pcie_1 == pytest.approx(min(raw, (wall - 2 * decode) / pages - raw))
+    assert m.q_pcie_1 == pytest.approx(min(raw, max(0.0, (wall - poll) / pages - raw)))
     assert 0 <= m.q_pcie_1 <= m.raw_h2d(1)
 
 
