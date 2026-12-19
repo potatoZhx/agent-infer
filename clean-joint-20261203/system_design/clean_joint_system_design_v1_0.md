@@ -1,16 +1,21 @@
-# CleanJoint 联合请求调度与两级异构缓存：完整系统设计与架构审计规范（`v1.0`）
+# CleanJoint 联合请求调度与两级异构缓存：完整系统设计与架构审计规范（`v3.6`）
 
-- **Version**: `v1.0`（`R6.1` Tri-Party Converged — Exact `batching_gain`, Optimal Host-Slot Quote, Same-Plan `L_later` + Rejection Certificate, Fixed-Cohort Backfill `DrainWitness`, Adaptive Resident Batching）
-- **Date**: `2026-12-09`
+- **Version**: `v3.6`（Stage B 实测至 v3.6，保留 v3.5 / `9f88328`，追加回退 `fa39f03`）
+- **Date**: `2026-12-19`
+- **Stage B Worktree / Branch**: `/data/zx/agent-kvc/.worktrees/clean-joint-stage-b-v2` · `local/clean-joint-stage-b-v2`
+- **Original Version**: `v1.0`（`R6.1` Tri-Party Converged — Exact `batching_gain`, Optimal Host-Slot Quote, Same-Plan `L_later` + Rejection Certificate, Fixed-Cohort Backfill `DrainWitness`, Adaptive Resident Batching）
+- **Original Date**: `2026-12-09`
 - **Base V8.8 Anchor Commit**: `25fbab0`（[`agentinfer/scheduling/clean_joint/v8.py`](file:///data/zx/agent-kvc/.worktrees/clean-joint-v9-delta-j/agentinfer/scheduling/clean_joint/v8.py) Git blob `93dab54a56a658f744ab3c0e0e18a4a81969242b`，**逐字节锁定零改动**）
-- **Worktree / Branch**: [`/data/zx/agent-kvc/.worktrees/clean-joint-v9-delta-j`](file:///data/zx/agent-kvc/.worktrees/clean-joint-v9-delta-j) · `local/clean-joint-v9-delta-j`（最新已校验基线 `57a0d03`，正进入 `R6.1 Run 3`）
+- **Original Worktree / Branch**: [`/data/zx/agent-kvc/.worktrees/clean-joint-v9-delta-j`](file:///data/zx/agent-kvc/.worktrees/clean-joint-v9-delta-j) · `local/clean-joint-v9-delta-j`（当时已校验基线 `57a0d03`，正进入 `R6.1 Run 3`）
 - **Design Board**: `Gemini 4 Carbon (High)` × `Claude Opus 5.5 (High)` × `Codex Astra (gpt-6.2-astra)`
 - **Target Runtime & Models**: `vLLM 0.31.0+cu129`（`commit gdb9527a46`）· Stage A Dense（`SWE-bench 32/16`, `AgentX 64/32`）→ Stage B1 `gemma-3-12b-it`（SWA+Full）→ Stage B2 `Qwen3.8-27B`（GDN+Full）
-- **Companion Method Paper**: [CLEAN_JOINT_METHOD_PAPER.md](file:///data/zx/agent-kvc/results/clean-joint-20261203/paper/CLEAN_JOINT_METHOD_PAPER.md)
+- **Companion Method Paper**: [CLEAN_JOINT_METHOD_PAPER.md](../paper/CLEAN_JOINT_METHOD_PAPER.md)
 
 ---
 
-> **最新修订 `v3.3 — Stage B Phase 2 联合调度迭代（v2.4–v2.13）与最优轮次 v2.13 (5589521) 系统定型`（2026-12-13）**。在 `v2.3.8 (f6a3949)` 树权威缓存管理底座之上，完成 `v2.4 (cd86298)` $\to$ `v2.13 (5589521)` 共十轮独立迭代与 L20X 双模型实证对照：**`v2.13 (5589521)` 以总通过门栏 `6/8`、全周期最快 Makespan（Gemma `2,661.81 s` 胜 `MORI 11` `-343.52 s`，Qwen `5,170.45 s` 胜 `MORI 11` `-144.37 s`）与最高归一化综合得分获选当前最优轮次**（详尽演进台账、不变量列表、CPU/GPU 复现命令及未决 2 项微观 Gap 见新增 [第 11 节](#11-stage-b-phase-2-联合调度迭代v24v213-系统演进与最优配置归档v33代码-v24v213)）。
+> **最新修订 `v3.6`（2026-12-19）**。第 12 节核对 Stage B v3.0 至 v3.6 四轮双模型 L20X 实测、六臂门槛、物理槽、引擎开销与回退证据。保留 v3.5 作为研究基线。下一项待验证机制是引擎内的活跃程序工作集上限。第 1–11 节沿用历史版本原文及当时的实验状态。
+
+> **历史修订 `v3.3 — Stage B Phase 2 联合调度迭代（v2.4–v2.13）与最优轮次 v2.13 (5589521) 系统定型`（2026-12-13）**。在 `v2.3.8 (f6a3949)` 树权威缓存管理底座之上，完成 `v2.4 (cd86298)` $\to$ `v2.13 (5589521)` 共十轮独立迭代与 L20X 双模型实证对照：**`v2.13 (5589521)` 以总通过门栏 `6/8`、全周期最快 Makespan（Gemma `2,661.81 s` 胜 `MORI 11` `-343.52 s`，Qwen `5,170.45 s` 胜 `MORI 11` `-144.37 s`）与最高归一化综合得分获选当前最优轮次**（详尽演进台账、不变量列表、CPU/GPU 复现命令及未决 2 项微观 Gap 见新增 [第 11 节](#11-stage-b-phase-2-联合调度迭代v24v213-系统演进与最优配置归档v33代码-v24v213)）。
 
 > **历史修订 `v3.1 — Stage B v2.2 双模型实测对齐 & Dense/Hybrid 驱逐断裂审计`（2026-12-11，工作树 `local/clean-joint-stage-b-v2 @ 90889ba`）**。记录 Stage B 独立分支 `v2.0 (ef0cdec)` $\to$ `v2.1c (eae9b05)` $\to$ `v2.2 (90889ba)` 的完整工程实装、双模型 L20X 回放结果与 `MORI 11 (e13f421)` 深度对位审计：① `Gemma-3 Cell B`：`v2.1c (eae9b05)` 以 `2,939.05 s`（均值 JCT `1,162.92 s`，`50.86%` HBM / `82.96%` Total）全面胜出 `Vanilla / PT / MORI 11`；`v2.2 (90889ba)` 叠入的调度与热上限补丁造成 `Att06` 严重回退（在途 `5,622.7 s` 仅 `1,187/1,402`，HBM `16.48%`、SM `33.61%`）。② `Qwen3.8 64×32`：`v2.2 (90889ba)` 压低 makespan 至 `6,103.79 s`（`26.81%` HBM / `83.85%` Total），胜 Vanilla/PT/`MORI 04/05/08`，但落后同期 `MORI 11 (5,314.82 s, 70.72% HBM / 89.09% Total)` 达 `788.97 s`。源码审计锁定四大架构断层（核心为 Hybrid 退回 `MoriBlockPool` 盲目 FIFO/LRU、缺孤儿级联清理与 Mamba Last-2/补写，外加 `v2.2` 调度热补丁致 Gemma 回退）。**当前决定**：暂停调度修改，优先按第 9.4 节孤立重构 Hybrid 缓存管理底座以与 Stage A 重新统一。
 
@@ -53,6 +58,8 @@
 | `v2.1d` | 2026-12-11 | `72fc311` | 修复 Mamba `retention=0` 下 `_confirm_hybrid` 对对齐末块哈希发布；Qwen3.8 Probe `01` 通过，Att01 (`9,566.39 s`) 因 GPU 0 外进程抢卡无效并暴露 32 并发 DRAM 震荡。 |
 | **`v2.2 / v3.1 Audit`** | **2026-12-11** | **`90889ba`** | 加入 `acting_hot` `gpu_cap//2` 截断、2-tier `active_set_slots` 门控、4-tier 排队、`DrainWitness`、`_mamba_cliff`、H2D `Deferred` 限流与分块 GPU 写回释放。Qwen3.8 Probe `02` 通过、Att02 提升至 **`6,103.79 s`**（`83.85%` 总命中，`0` 抢占），但落后 `MORI 11 (5,314.82 s / 70.72% HBM)`；同时在 `Gemma-3 Att06` 引发严重回退（`1,187/1,402` 在途 `5,622.7 s`, `16.48%` HBM, `33.61%` SM）。确立 **§9 隔离重构规范**。 |
 | **`v3.2 · Phase 1 Converged`** | **2026-12-12** | **`v2.3.0 (623e581)` $\to$ `v2.3.8 (f6a3949)`** | **树权威混合缓存 Phase 1 全线收官（零调度改动）**：恢复 `HybridTierIndex` 权威分配、5 级防反转优先序与独占式 Host `P3a(GPU-pinned MRU) < P3b(unpinned hottest-first) < P4(Host-only)`、多组 SWA 尾批处理与 `quote_only=True`、主动写回 `max_priority=3` 防自毁守卫、`forget_program(..., drop_unowned=False)` 与 Mamba `retry_backups` 去重。CPU `2,427 passed`（Gate 9a–9g 全过）；**Gemma-3 Cell B (`v2.3.5 Att12`) 达 `2,814.46 s` (`90.01%` 命中)** 创全组纪录；**Qwen3.8 AgentX (`v2.3.8 Att05`) 达 `5,351.12 s` (`90.02%` 命中 / JCT `2,041.16 s`)** 全场最高命中率与最低平均 JCT。 |
+| `v3.3 · Phase 2` | 2026-12-13 | `5589521` | 第 11 节归档 v2.4–v2.13，v2.13 通过 6/8 项性能门槛。 |
+| **`v3.6 · Stage B 实卡收尾`** | **2026-12-19** | `12e746d` → `9f0c38f` → `9f88328` → `006c116` → `fa39f03` | 第 12 节记录四轮实测与追加回退。按两模型平均 JCT 选用 v3.5，保留 v3.6 的回退证据。 |
 
 ---
 
@@ -591,3 +598,273 @@ $$\text{bucket.dev\_backed} + \text{bucket.dev\_unbacked} \equiv \text{bucket.re
    - 联合摘要：[v213_dual_codex_summary.md](file:///data/zx/agent-kvc/results/clean-joint-20261203/stage_b_hybrid/v213_dual_codex_summary.md)（及镜像 `results/clean-joint-stage-b-v2.13/v213_dual_codex_summary.md`）
    - 分模型完整审计报告：[GEMMA3_CELLB_V2_ATTEMPT24_REPORT.md](file:///data/zx/agent-kvc/results/clean-joint-20261203/stage_b_hybrid/GEMMA3_CELLB_V2_ATTEMPT24_REPORT.md) · [QWEN38_64X32_V2_ATTEMPT16_REPORT.md](file:///data/zx/agent-kvc/results/clean-joint-20261203/stage_b_hybrid/QWEN38_64X32_V2_ATTEMPT16_REPORT.md)
    - 非全胜与限制说明：`v2.13` 未实现 `8/8`（Gemma `Preemptions = 3 > 2`，Qwen `Mean JCT = 2,038.37 s > 2,000 s`）；同时 Prometheus 导出未包含 `Completed D2H blocks` 与直接写入/空闲细分时序（采用独立 NVML 采样与零 SM Proxy 口径替代）。已按用户要求于本轮收敛暂停，暂不实施 `v2.14` 改动。
+
+---
+
+## 12. Stage B v3.0 → v3.6 真实 L20X 验证、工程演进与活跃程序并发约束（2026-12-19）
+
+### 12.1 版本链、选择依据与适用边界
+
+**保留 v3.5（`9f88328`）作为 v3 研究基线**。按下文六臂配对结果，它在两个模型上的 Mean JCT 均最低，Gemma 工期最短。Qwen 比 v2.13 多用 101.065 s。v3.5 通过 3/8 项历史性能门槛，v3.0 为 4/8，v2.13 为 6/8。选择依据是本组双模型平均完成时间与无抢占表现。若计入方法论文附录 G.2 的其他历史试验，[v2.10](../stage_b_hybrid/v210_dual_codex_summary.md) 的 Qwen Mean JCT 曾达到 1,987.81 s。
+
+本文档版本 v3.6 覆盖到第四次 GPU 回放。第 8 节旧标题中的 v3.0 是早期设计名称。本节 v3.0 特指下表的实测提交。以下每行的父提交为上一行，MORI 11 是独立对照 `e13f4214f41daaee251a311144a4682798f439de`。
+
+| 轮次 | 完整 Git revision | 回放及处置 |
+|---|---|---|
+| v2.13 | `5589521c314ac59f2bc755ad89ebfdb6571f4139` | Gemma Att24、Qwen Att16，冻结校验基准 |
+| v3.0 | `12e746dd817fcc81995d616194c6869cf1873d74` | 双模型 Att01，已合入 v3.1–v3.3 的 CPU 开发工作 |
+| v3.4 | `9f0c38f28b5f5d6c3e95d0d0bfaed70680249b2e` | Att02，校准恢复、冷队首和快返回 |
+| v3.5 | `9f88328f9165e2fbdcc3691c1e18de770018780e` | Att03，往返价格、备份保护、Host 优先 |
+| v3.6 | `006c116d79d56791cd387c9dcece60a81cb03f71` | Att04，紧急冷补偿与轮询扣减 |
+| revert-to-v3.5 | `fa39f03b7c1e1b95557479f4611817a7306c2fa0` | 追加逆向补丁，Git 树与 v3.5 完全一致，无新增实卡观测 |
+
+工作树 `/data/zx/agent-kvc/.worktrees/clean-joint-stage-b-v2`，本地分支 `local/clean-joint-stage-b-v2`。回退保留四次实验提交。报告中的“未推送”记录各轮当时状态。版本核对使用各轮 `verified.log:1-9`、[最终对照 JSON](../stage_b_hybrid/v36_dual_tools/comparison.json) 的 `revision` 与 §12.7 的 Git 命令。
+
+### 12.2 从程序准入到同一步的批处理与缓存决策
+
+v2.13 沿用 `MoriProgramAdmissionController` 和 `MoriTimer`。程序层处理逻辑请求、激活与周期事件，原生调度器另行处理实际可运行批。工具间隔从短突发切成长尾后，过强的热保护可能继续占用 HBM。v3 的 `CleanJointV3AsyncSchedulerBridge` 把 ADD、恢复、完成与 RELEASE 交给引擎线程的 `ProgramLifecycle`，`uses_periodic_timer=False`。等待兴趣从到达保留到真正执行或取消。这样下一次组批可以直接看到带着工具结果返回的请求，不必等外层周期。禁用外部定时器由执行路径核对，引擎内部仍有刷新和重试时点。
+
+| 决策 | v3.5 实装与边界 | `9f88328` 源码，相对 `agentinfer/agentcache/mori/` |
+|---|---|---|
+| 更新价格 | `JointV3` 只读已发生的事件。快分量和分段指数尾分别估算工具回归，等待 tip 取 1，工具期至多 0.99。分组 KM 用盲估 Q99 与条件最早完成时间，不读取请求的 `max_tokens` | `bridge.py:117-166`、`program_lifecycle.py:59-78,139-210,226-252`、`joint_v3.py:24-231,502-506` |
+| 确认容量 | `MoriKVCacheManager` 从分组峰值减去已附着量，计入 SWA 暂态、Mamba 轮转、在途请求与适用水位。按额外需求升序模拟完成。`MoriBlockPool` 的引用钩子只在最后一个引用释放时归还共享槽 | `kv_cache_manager.py:54-161,402-424,471-496`、`block_pool.py:272-274,375-377,417-419`、`scheduler.py:1496-1568,2009-2051` |
+| 组批 | `MoriScheduler` 先保障 Decode。Tier-0/1 先试要恢复或剩余 ≤ 2,048 token 的请求，再试分块续算、余下 Tier-0/1、160 s 紧急冷队首、Tier-2 Host、80 s 常规老化冷队首、其余 Tier-3。最老冷队首一次最多 1,024 token | `scheduler.py:1570-1619,1664-1686,1838-1953` |
+| 防止无谓排空 | 紧急队首试过分块且安全检查失败、独自可在水位线上完成、运行数 > 2 且无现行排空时才启动 Banker 排空。价格拒绝不触发。暂停后续 Tier-2/3，保留驻留者与热前缀推进 | `scheduler.py:1736-1749,1880-1896` |
+| 经济核价与提交 | `HybridRadix` 对 Full、SWA 和 Mamba 计算原子依赖闭包。HBM P3/P4 同序比较每槽损失，`_QuoteCursor` 仅在版本、排除集合与价格一致时复用。需要竞争时先检查 `gain() > quote.price`，再核 `HybridOffer` 和实际计划 | `hiradix.py:2532-2597,3332-3382,3731-3843,3911-3940`、`scheduler.py:1750-1828`、`kv_cache_manager.py:498-515` |
+| 异步搬运 | `MoriCPUOffloadConnector` 提供槽大小和双向计时，`MoriHiCacheController` 在提交写回前核查 Host 缺口，在恢复确认时反馈实际成本 | `connector.py:104-119,158-214,620-647`、`offload.py:152-189,669-676,729-757` |
+
+Lazy Banker 对当前盲估峰值给出存在安全完成顺序的证书。设 $B$ 为驻留请求数，$|\mathrm{multi\_ref}|$ 为共享引用条目数，检查复杂度为 $O(B\log B+|\mathrm{multi\_ref}|)$。流式输出可能抬高峰值，因此 Decode 扩容重新检查。生产搜索的 P4 下界精化预算默认为 16，实际计划要复核，候选选择可能近似。公式和运行示例见[方法论文 §3–6、附录 H](../paper/CLEAN_JOINT_METHOD_PAPER.md)。
+
+### 12.3 回放矩阵与性能门槛
+
+六臂按相同 trace、cohort 与 plan 配对，各模型各版本一次完整回放。历史基线使用其他日期或物理卡。比较用于描述观察到的差异，多项改动一起上线，无法单独归因。数值按[六臂报告](../stage_b_hybrid/V3_6_DUAL_GPU_REPORT.md)第 36–114 行展示到三位小数，计数精确至整数。[原始精度 CSV](../stage_b_hybrid/v36_dual_tools/comparison.csv)含各臂来源和差值，门槛用未舍入值。✓ 表示通过，× 表示未过。参考臂按同一门槛回算。
+
+JCT 从程序获得回放位置计到完成。Makespan 包含整个回放窗口。Replay SM 取窗口内 NVML 均值，In-flight SM 只取有请求在途的采样。HBM / Host 命中率共用前缀查询 token 分母，Total 按未舍入值合计。冷响应命中 token 数为零，共同冷集取六臂交集。TTFT 包含等待、搬运及首 token 计算，高分位用 exclusive。TPOT 取首 token 后平均耗时，p95 用 inclusive。低 KV 且积压表示 KV 使用率 < 70% 且至少 5 个请求等待的引擎样本占比。旧臂 D2H 缺测用 “—” 表示。Prefill 累计时间可与其他工作重叠。
+
+#### Gemma-3 12B IT · Cell B 40/20
+
+40 个程序，20 个并发位置，1,402 条成功响应。六臂共同冷集含 150 条。四项依次为 SM ≥ 90%、HBM ≥ 64%、抢占 ≤ 2、Makespan < 2,750 s。证据 `v36_dual_tools/comparison.csv:2-44`。
+
+| 指标 | MORI 11 | v2.13 | v3.0 | v3.4 | **v3.5** | v3.6 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mean JCT (s) | 1,191.849 | 1,036.088 | 1,025.507 | 1,014.039 | 1,004.663 | 1,024.107 |
+| Makespan (s) | 3,005.329 | 2,661.810 | 2,657.715 | 2,638.789 | 2,630.663 | 2,646.990 |
+| Replay SM (%) | 92.933 | 90.537 | 90.250 | 88.214 | 89.617 | 89.875 |
+| In-flight SM (%) | 95.077 | 92.123 | 92.622 | 91.660 | 92.990 | 93.255 |
+| HBM hit (%) | 58.377 | 64.551 | 60.002 | 44.073 | 58.435 | 56.872 |
+| Host hit (%) | 26.123 | 25.065 | 30.211 | 46.032 | 31.800 | 32.959 |
+| Total hit (%) | 84.500 | 89.616 | 90.213 | 90.105 | 90.234 | 89.831 |
+| 抢占 (次) | 0 | 3 | 0 | 0 | 0 | 0 |
+| H2D (槽) | 1,129,791 | 1,399,985 | 1,348,189 | 2,464,784 | 1,573,850 | 1,740,937 |
+| D2H (槽) | — | — | 1,196,975 | 1,207,450 | 1,194,850 | 1,137,087 |
+| 前缀查询 (token) | 103,498,962 | 103,498,962 | 103,498,962 | 103,498,962 | 103,498,962 | 103,498,962 |
+| HBM 命中 (token) | 60,419,536 | 66,809,136 | 62,101,472 | 45,615,344 | 60,479,200 | 58,861,456 |
+| Host 命中 (token) | 27,036,912 | 25,942,288 | 31,267,888 | 47,642,352 | 32,912,448 | 34,112,640 |
+| Prefill 计算 (token) | 16,042,514 | 10,747,538 | 10,129,602 | 10,241,266 | 10,107,314 | 10,524,866 |
+| Prefill 累计 (s) | 889.788 | 841.216 | 740.649 | 730.917 | 715.512 | 738.718 |
+| 引擎步数 | 130,675 | 111,417 | 116,293 | 110,107 | 115,398 | 113,703 |
+| 冷响应 (条) | 257 | 203 | 195 | 198 | 196 | 201 |
+| 冷 TTFT p99 (s) | 989.810 | 107.379 | 396.463 | 211.513 | 266.347 | 174.049 |
+| 冷 TTFT max (s) | 1,141.461 | 174.747 | 427.823 | 236.917 | 367.009 | 184.403 |
+| 共同冷集 TTFT p99 (s) | 1,032.430 | 135.921 | 411.163 | 223.830 | 314.084 | 179.140 |
+| 全体 TTFT p50 (s) | 0.429 | 0.449 | 0.895 | 1.554 | 0.816 | 0.953 |
+| 全体 TTFT p95 (s) | 38.080 | 57.293 | 20.172 | 22.700 | 24.410 | 23.114 |
+| 全体 TTFT p99 (s) | 343.972 | 88.601 | 183.970 | 106.049 | 144.459 | 162.825 |
+| 全体 TTFT max (s) | 1,141.461 | 174.747 | 427.823 | 236.917 | 367.009 | 184.403 |
+| TPOT p50 (ms) | 22.551 | 25.086 | 25.257 | 26.120 | 24.434 | 25.144 |
+| TPOT p95 (ms) | 64.174 | 51.134 | 60.962 | 61.992 | 59.629 | 58.603 |
+| 低 KV 且积压 (%) | 0.337 | 10.227 | 9.470 | 5.447 | 10.769 | 9.231 |
+| SM 样本数 | 1,496 | 1,278 | 1,329 | 1,319 | 1,315 | 1,322 |
+| SM 为 1–89% 的样本数 | 150 | 228 | 184 | 172 | 169 | 173 |
+| 最长采样间隔 (s) | 12.123 | 17.451 | 2.105 | 2.064 | 2.066 | 2.074 |
+| 门槛（按上文顺序） | ✓×✓× (2/4) | ✓✓×✓ (3/4) | ✓×✓✓ (3/4) | ××✓✓ (2/4) | ××✓✓ (2/4) | ××✓✓ (2/4) |
+
+#### Qwen3.8-27B · AgentX 64/32
+
+64 个程序，32 个并发位置，2,151 条成功响应。六臂共同冷集含 208 条。四项依次为 SM ≥ 95%、Total ≥ 90%、Mean JCT < 2,000 s、Makespan < 5,200 s。零抢占另属完整性要求。证据 `v36_dual_tools/comparison.csv:45-90`。
+
+| 指标 | MORI 11 | v2.13 | v3.0 | v3.4 | **v3.5** | v3.6 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mean JCT (s) | 2,105.104 | 2,038.367 | 2,058.865 | 2,116.327 | 2,006.165 | 2,279.632 |
+| Makespan (s) | 5,314.816 | 5,170.447 | 5,228.837 | 5,535.416 | 5,271.512 | 5,790.445 |
+| Replay SM (%) | 97.043 | 96.363 | 94.688 | 93.498 | 92.947 | 92.891 |
+| In-flight SM (%) | 99.636 | 98.517 | 99.069 | 97.024 | 98.621 | 95.771 |
+| HBM hit (%) | 70.716 | 75.226 | 67.347 | 63.263 | 63.901 | 63.100 |
+| Host hit (%) | 18.373 | 15.616 | 24.470 | 26.314 | 27.407 | 25.229 |
+| Total hit (%) | 89.088 | 90.842 | 91.817 | 89.577 | 91.308 | 88.329 |
+| 抢占 (次) | 0 | 0 | 0 | 0 | 0 | 0 |
+| H2D (槽) | 33,751 | 23,729 | 34,637 | 40,674 | 38,056 | 40,338 |
+| D2H (槽) | — | — | 43,729 | 75,436 | 43,352 | 84,609 |
+| 前缀查询 (token) | 158,974,815 | 158,974,815 | 158,974,815 | 158,974,815 | 158,974,815 | 158,974,815 |
+| HBM 命中 (token) | 112,420,112 | 119,589,792 | 107,065,392 | 100,572,304 | 101,586,800 | 100,313,584 |
+| Host 命中 (token) | 29,207,920 | 24,825,360 | 38,900,512 | 41,832,672 | 43,570,016 | 40,107,872 |
+| Prefill 计算 (token) | 17,346,783 | 14,559,663 | 13,008,911 | 16,569,839 | 13,817,999 | 18,553,359 |
+| Prefill 累计 (s) | 2,432.730 | 2,206.054 | 2,131.394 | 2,588.094 | 2,215.753 | 2,913.911 |
+| 引擎步数 | 115,223 | 129,730 | 140,340 | 126,757 | 129,514 | 125,147 |
+| 冷响应 (条) | 292 | 266 | 232 | 271 | 241 | 294 |
+| 其中非首轮冷响应 (条) | 228 | 202 | 168 | 207 | 177 | 230 |
+| 冷 TTFT p99 (s) | 2,134.565 | 1,572.895 | 1,944.987 | 860.138 | 1,120.751 | 374.877 |
+| 冷 TTFT max (s) | 2,647.261 | 2,239.295 | 2,053.893 | 901.108 | 1,159.960 | 417.145 |
+| 共同冷集 TTFT p99 (s) | 1,885.433 | 2,121.185 | 1,581.428 | 816.428 | 1,142.702 | 374.723 |
+| 全体 TTFT p50 (s) | 0.523 | 0.877 | 1.234 | 1.723 | 1.287 | 2.299 |
+| 全体 TTFT p95 (s) | 95.622 | 172.007 | 85.739 | 167.002 | 88.044 | 214.385 |
+| 全体 TTFT p99 (s) | 869.832 | 561.377 | 925.806 | 538.319 | 796.115 | 352.716 |
+| 全体 TTFT max (s) | 2,647.261 | 2,239.295 | 2,053.893 | 901.108 | 1,159.960 | 810.643 |
+| TPOT p50 (ms) | 41.401 | 37.436 | 34.406 | 45.114 | 37.739 | 46.932 |
+| TPOT p95 (ms) | 124.805 | 120.886 | 82.217 | 128.073 | 99.745 | 138.789 |
+| 低 KV 且积压 (%) | 1.344 | 41.879 | 71.795 | 28.386 | 59.881 | 33.392 |
+| SM 样本数 | 2,648 | 2,510 | 2,608 | 2,760 | 2,630 | 2,890 |
+| SM 为 1–89% 的样本数 | 13 | 108 | 57 | 162 | 85 | 252 |
+| 最长采样间隔 (s) | 16.480 | 17.344 | 12.350 | 15.447 | 10.484 | 9.879 |
+| 门槛（按上文顺序） | ✓××× (1/4) | ✓✓×✓ (3/4) | ×✓×× (1/4) | ×××× (0/4) | ×✓×× (1/4) | ×××× (0/4) |
+
+### 12.4 完整性、物理几何与调度计时
+
+每轮实卡完整性 Gemma 11/11、Qwen 13/13，每轮 3,553 条请求全部完成。各轮探针检查 Gemma 36/36、Qwen 50/50，冷、HBM、Host 恢复 token ID 一致。Gemma 每路径 32 个 ID，强制恢复命中 1,248 个 token、搬回 398 槽。Qwen 每分支 16 个 ID、命中 12,544 个 token、搬回 19 槽，两分支共 38 槽，另做 HBM 重复诊断。八次 v3 回放中崩溃、抢占、安全违规、未来读取均为 0。v3.5 的两模型另各过 15/15 项 v3 检查。探针门槛与回放性能分别验收。
+
+| L20X 回放 | token/槽 | tensor 数 | 字节/槽 | MiB/槽 | HBM 可用槽 | Host 槽 |
+|---|---:|---:|---:|---:|---:|---:|
+| Gemma-3 12B IT | 16 | 8 | 1,048,576 | 1 | 49,151 | 106,093 |
+| Qwen3.8-27B | 784 | 16 | 51,380,224 | 49 | 1,483 | 2,165 |
+
+Qwen 每槽为 **16 × 784 × 4 × 256 × 2 × 2 = 51,380,224 B = 49 MiB**。六个因子依次为张量数、每槽 token 数、KV 头数、头维度、K/V 两份和每元素字节数。旧 CPU 模拟模板沿用 48 MiB。所有实卡成本均按实际 49 MiB 核算。表中容量取完整回放，Gemma 强制恢复探针另用较小的 Host 池。
+
+| v3.5 终态 | H2D (GB/s) | D2H (GB/s) | `q_pcie_1` (µs/槽) | `q_restore` | P3 往返系数 (µs/槽) |
+|---|---:|---:|---:|---:|---:|
+| Gemma | 44.063430 | 36.201854 | 4.203585 | 0.445739 | 102.777 |
+| Qwen | 50.108356 | 47.378379 | 426.772995 | 0.460231 | 4,699.458 |
+
+双向 CUDA event 提供实际搬运耗时。终态系数由 `(raw_h2d + raw_d2h + q_pcie_1)/(1 - q_restore)` 求得，尚未乘返回概率或计首次降级。终态估计不代表全程均价。证据 [物理槽收据与计算](../stage_b_hybrid/v36_dual_tools/physical-costs.csv) 第 1–11 行、[v3.5 报告](../stage_b_hybrid/V3_5_DUAL_GPU_REPORT.md) 第 110–136 行和 `V3_6_DUAL_GPU_REPORT.md:223-238`。
+
+**引擎 CPU 热路径**。下表来自实卡回放的终态 `policy`，最近至多 100,000 个观测按最近秩统计。排队缩水是从到达至准入前两层总可执行前缀缩短的请求计数，P4 近似为 `p4_lb_approximations`。v3.4 Banker p99 约 4.9–9.3 µs，v3.5 是 9.177 / 1.303 µs。单项分位数不能相加或推断总 CPU 时间。见 `v36_dual_tools/comparison.json:87-106,218-237,349-368,476-495,758-777,891-910,1024-1043,1154-1173`。
+
+| 轮次 · 模型 | 调度 p50 (ms) | p95 (ms) | p99 (ms) | Banker 样本 | Banker p99 (µs) | 排队缩水 | P4 近似 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| v3.0 · Gemma | 0.319338 | 3.581021 | 29.796465 | 78,971 | 36.127 | 2 | 0 |
+| v3.0 · Qwen | 0.379287 | 8.119789 | 15.561027 | 100,000 | 1.128 | 33 | 946 |
+| v3.4 · Gemma | 0.348482 | 3.600316 | 37.780707 | 48,173 | 9.257 | 0 | 0 |
+| v3.4 · Qwen | 0.361891 | 7.681776 | 13.462471 | 100,000 | 4.856 | 92 | 45 |
+| v3.5 · Gemma | 0.317056 | 3.394965 | 26.304998 | 53,102 | 9.177 | 1 | 0 |
+| v3.5 · Qwen | 0.420183 | 7.319288 | 13.054685 | 100,000 | 1.303 | 38 | 2,218 |
+| v3.6 · Gemma | 0.337656 | 4.020124 | 30.875845 | 54,370 | 9.125 | 2 | 0 |
+| v3.6 · Qwen | 0.380262 | 7.962006 | 12.915903 | 100,000 | 5.477 | 110 | 3,424 |
+
+### 12.5 四轮工程复盘
+
+#### v3.0 · `12e746d` · Att01
+
+首个提交包括 v3.1 的增量共享引用与条件 KM，v3.2 的可续算报价和按槽平滑，v3.3 的线性 Prefill、分级 Host 预算和两模型首次降级收费。三者无独立 GPU 臂。CPU v3.3 曾用 8 s HBM 先验，实际提交为 20 s。见 `12e746d` 下 `joint_v3.py:326-336,381-384` 与 `/data/zx/agent-kvc/results/clean-joint-stage-b-v3.0/cpu_verification_report.md:160-172`。
+
+原始单槽 H2D 耗时记作 $x$，D2H 记作 $y$，额外恢复秒数记作 $e$，恢复比例记作 $q$。此轮 P3 系数 $(x+e)/(1-q)$ 只含单向搬运。额外样本扣掉轮询和纯拷贝后上限为 $5x$。两模型工期都低于 MORI 11，但 Gemma HBM 仍低于 64%，Qwen 冷 TTFT p99 达 1,944.987 s。v3.0 终态没有带宽导出，不能由额外时间倒推出完整 P3 价格。证据 `V3_0_DUAL_GPU_REPORT.md:3-24,153-184`、`V3_6_DUAL_GPU_REPORT.md:229-238`。
+
+#### v3.4 · `9f0c38f` · Att02
+
+为减少异步等待重复收费，收到有效 CUDA 样本后置 $e=0$。80 s 老化冷队首提前到 Host 之前，等待补偿上限由缺口的半份原始 H2D 提至一份，160 s 后可有条件排空。快权重限制到 $[0.65,0.95]$，快均值限制到 $[1.25,6]$ 秒。冷 TTFT p99 比 v3.0 降低 46.65% / 55.78%。Gemma 有 16,486,128 个 HBM 命中 token 流失，Host 收回 16,374,464 个，H2D 仍增加 82.82%。Qwen 仅收回部分前缀，多算 3,560,928 个 token。终态低价与搬运增加相符，不能据此还原每个驱逐决定。证据 `V3_4_DUAL_GPU_REPORT.md:3-26,112-116,188-194`。
+
+#### v3.5 · `9f88328` · Att03
+
+按 §12.4 的双向成本定价。单步恢复扣轮询窗口，跨至少两步或步数未知时扣轮询窗口与两个 Decode 步时间的较大者。$0\le e\le x$。成熟组按槽汇总，旧余额按 120 s 时间常数衰减，同一时刻同一兑现结果的拆组不变。首次从完全本地降级为依赖 Host 时，对工具期程序额外按当前返回概率乘 `delta_first` 收一次。该项取纯 Decode 时间与平滑恢复槽数的原始 H2D 时间中较大者，封顶 0.5 s。
+
+Host 将排队备份升至 P4，普通 `max_priority=3` 写回不能剥夺这份备份。未固定的非等待 P3 先按返回概率升序，再按访问时间升序，预算收费为零。可能丢掉 Host 独本时，只按两层视界的概率差计算新增备份价值，扣除恢复和写回成本。Tier-2 先于 80 s 冷队首，160 s 保留紧急检查，快权重下限放宽至 0.20。
+
+Gemma H2D 比 v3.4 减少 890,934 槽。Qwen 排队缩水从 92 降至 38，D2H 从 75,436 降至 43,352 槽，少算 2,751,840 个 token。冷 TTFT p99 分别增加 54.834 / 260.613 s。证据 `V3_5_DUAL_GPU_REPORT.md:11-32,110-136,247-251`、`joint_v3.py:301-342,465-500`。
+
+#### v3.6 · `006c116` · Att04
+
+若缺口为 $d$ 槽，紧急队首等待额度上限提高到 $d(x+y+e)/(1-q)+1.5\delta_{\rm first}$，仍受等待时长除以至少为 1 的批宽限制。所有恢复只扣轮询窗口和原始 H2D。Qwen 的终态 $q$ 触及 0.25 下限，P3 系数从 4,699.458 降至 3,816.333 µs。冷 TTFT p99 缩短 745.874 s，平均 JCT 反而增加 273.467 s，工期增加 518.934 s。Gemma 也多用 16.327 s。两项变动一起撤销，原提交、脚本与回放记录保留。证据 `V3_6_DUAL_GPU_REPORT.md:26-34,223-257,375-379`。
+
+### 12.6 架构发现与 v4 待验证假设
+
+**可完成的驻留批仍可能留下过大的跨轮工作集**。现有 `max_num_active_reqs` 限制同一时刻的请求，Banker 检查这些请求能否安全完成。工具期程序已离开计算批，却保留下一轮可能需要的 KV 与状态。v2.13 的硬热保护、Host 空间条件和取消 Tier-3 老化共同限制冷启动。v3 改用按请求计价和冷队首老化，尚无引擎内部的显式活跃程序工作集上限（Active-Program Working-Set Cap）。不能把 v2.13 的间接保护等同于已经实现的精确并集配额。参见 `5589521` 的 `scheduler.py:1645-1659,1706-1726,1750-1775,1907-1924` 和 `9f88328` 的 `scheduler.py:1633-1644,1694-1704,1750-1768`。
+
+Qwen 的 v3.4 → v3.5 → v3.6 老化冷准入为 83 → 58 → 140，非首轮冷响应为 207 → 177 → 230，D2H 为 75,436 → 43,352 → 84,609 槽。老化计数覆盖所有至少 80 s 的队首，不能分辨单独的 160 s 头或 Turn-0。v3.5 → v3.6 有 64 条请求从命中变全冷，11 条从全冷变命中，两轮都命中的请求也出现前缀净损失。待算 token 变化为 $4,664,800-743,232+813,792=4,735,360$。这支持“冷准入过多可能超出 HBM ∪ Host 的有效容量，导致写回和前缀损失”的解释。Gemma 主要是层间转移，不能用同一强度归因。证据 `v36_dual_tools/comparison.csv:45-90`、`V3_6_DUAL_GPU_REPORT.md:116-129,240-257`。
+
+**下一步只改变 Turn-0 并发控制**。以 v3.5 为参照，在新程序首轮准入前核算运行、排队、在途和工具期程序的可执行前缀并集。逻辑身份去重后另核两层物理占用，预留已有程序增长空间。记录首轮推迟、Host 独本置换、重算和最后两程序的完成差，防止过度保守。v3.5 的 HBM 命中比 v2.13 低 6.116 / 11.324 pp。Qwen 最后一个程序 `replay-000056` 在 5,271.512 s 完成，距倒数第二个 196.368 s。v3.6 虽将它的最长冷 TTFT 从 640.536 降到 321.527 s，程序却晚获得位置 448.326 s，尾部移到 `replay-000053`。没有从 TTFT 直接推断准入等待。v4 尚未实施或验证。证据 `V3_6_DUAL_GPU_REPORT.md:165-174,208-221`。
+
+### 12.7 归档索引与复核命令
+
+本地证据根目录为 `/data/zx/agent-kvc/results/clean-joint-20261203/stage_b_hybrid/`，归档分支 `clean-joint/artifacts-20261203` 的对应目录为 `clean-joint-20261203/stage_b_hybrid/`。下表报告含原始提交命令及日志索引。三个入口为 [Gemma 探针](../stage_b_hybrid/probe_gemma3_v3.py)、[Qwen 探针](../stage_b_hybrid/probe_qwen38_v3.py)、[回放脚本](../stage_b_hybrid/run_stage_b_v3.py)。本次收尾只做 CPU 测试和已有数据复核，没有重新提交 GPU 作业。
+
+| 轮次 | 报告与原命令行区间 | 比较与派生数据 | 完整性与释放 |
+|---|---|---|---|
+| 01 | [V3_0_DUAL_GPU_REPORT.md](../stage_b_hybrid/V3_0_DUAL_GPU_REPORT.md) 223–287 | [CSV](../stage_b_hybrid/v30_dual_tools/comparison.csv) | [audit.log](../stage_b_hybrid/v30_dual_tools/audit.log) · [verified.log](../stage_b_hybrid/v30_dual_tools/verified.log) |
+| 02 | [V3_4_DUAL_GPU_REPORT.md](../stage_b_hybrid/V3_4_DUAL_GPU_REPORT.md) 196–254 | [CSV](../stage_b_hybrid/v34_dual_tools/comparison.csv) · [JSON](../stage_b_hybrid/v34_dual_tools/comparison.json) | [audit.log](../stage_b_hybrid/v34_dual_tools/audit.log) · [verified.log](../stage_b_hybrid/v34_dual_tools/verified.log) |
+| 03 | [V3_5_DUAL_GPU_REPORT.md](../stage_b_hybrid/V3_5_DUAL_GPU_REPORT.md) 253–300 | [CSV](../stage_b_hybrid/v35_dual_tools/comparison.csv) · [JSON](../stage_b_hybrid/v35_dual_tools/comparison.json) · [间隔](../stage_b_hybrid/v35_dual_tools/comparison-gaps.csv) · [物理成本](../stage_b_hybrid/v35_dual_tools/physical-costs.csv) | [audit.log](../stage_b_hybrid/v35_dual_tools/audit.log) · [verified.log](../stage_b_hybrid/v35_dual_tools/verified.log) |
+| 04 | [V3_6_DUAL_GPU_REPORT.md](../stage_b_hybrid/V3_6_DUAL_GPU_REPORT.md) 381–449 | [CSV](../stage_b_hybrid/v36_dual_tools/comparison.csv) · [JSON](../stage_b_hybrid/v36_dual_tools/comparison.json) · [间隔](../stage_b_hybrid/v36_dual_tools/comparison-gaps.csv) · [物理成本](../stage_b_hybrid/v36_dual_tools/physical-costs.csv) | [audit.log](../stage_b_hybrid/v36_dual_tools/audit.log) · [verified.log](../stage_b_hybrid/v36_dual_tools/verified.log) |
+
+**本机原始记录**。编号 01、02、03、04 对应上表。以 03 为例，原始目录为 `gemma3-40x20-cellB-v3-clean_joint-03/` 和 `qwen38-64x32-v3-clean_joint-03/`，其中 `events.jsonl` 记录请求与作业时间，`terminal.metrics` 记录命中和计算计数，`physical.tsv` 记录 NVML，`engine.log` 记录队列和引擎，`v3-terminal-policy.json` 记录策略。探针结论在根目录 `probe-v3-gemma3-03.final-gate.log:1-9`、`probe-v3-qwen38-03.final-gate.log:1-10`。其余轮次只替换两位编号。跨轮尾部核对见 `v36_dual_tools/comparison-tails.csv:242-243,306-307` 和 `v36_dual_tools/comparison-stragglers.csv:1265-1265,1593-1593`。这些原始记录留在本机，轻量归档的 CSV 及 JSON 含来源路径。
+
+**代码、冻结文件和 CPU 测试**。回退树为 `5d9cf80b787e8370a8b86a2a1107755974340d00`。收尾在 vLLM 0.31.0 环境下通过 241/241 项聚焦测试，14 条 PyTorch 弃用警告。未运行全仓套件。原实测提交的 CPU 证据在 `/data/zx/agent-kvc/results/clean-joint-stage-b-v3.0/v3.5_cpu_check/checks.log:14-30,40-61`。下列命令在保留的回退工作树运行。
+
+```bash
+set -euo pipefail
+cd /data/zx/agent-kvc/.worktrees/clean-joint-stage-b-v2
+git log -n 6 --format='%h %s %b'
+git diff --exit-code 9f88328f9165e2fbdcc3691c1e18de770018780e HEAD
+test "$(git rev-parse HEAD^{tree})" = "$(git rev-parse 9f88328^{tree})"
+for f in agentinfer/scheduling/clean_joint/{v8,v9,config}.py agentinfer/agentcache/mori/{clean_joint_v9,admission}.py
+do
+  sha=$(git show "5589521:$f" | sha256sum | cut -d' ' -f1)
+  test "$sha" = "$(git show "HEAD:$f" | sha256sum | cut -d' ' -f1)"
+  printf '%s  %s\n' "$sha" "$f" | sha256sum --check
+done
+export PATH="/data/zx-envs/agentinfer-vllm-0.31.0/bin:$PATH"
+export CUDA_VISIBLE_DEVICES="" PYTHONPATH="$PWD" PYTHONDONTWRITEBYTECODE=1
+pytest tests/agentcache/mori/test_clean_joint_stage_b_v2.py tests/agentcache/mori/test_clean_joint_stage_b_v3.py
+```
+
+**只读数据复核**。下列命令核对六臂 CSV 与 JSON、按未舍入值复算门槛、读取原始策略与探针结果，并按实际槽大小核算终态 P3 系数。原报告中的生成脚本会写文件，复核已有回放无需调用它们。
+
+```bash
+set -euo pipefail
+cd /data/zx/agent-kvc/results/clean-joint-20261203/stage_b_hybrid
+for d in v3{0,4,5,6}_dual_tools
+do
+  grep 'integrity [0-9]' "$d/audit.log"
+  cat "$d/verified.log"
+done
+python3 -B - <<'PY'
+import csv, json, math, re
+from pathlib import Path
+d = Path("v36_dual_tools")
+data = json.loads((d / "comparison.json").read_text())
+rows = list(csv.DictReader((d / "comparison.csv").open()))
+assert len(rows) == 89
+for r in rows:
+    for arm, m in data[r["cell"]].items():
+        value = m[r["metric"]]
+        assert (value is None and not r[arm]) or float(r[arm]) == value
+for cell, arms in data.items():
+    gemma = cell.startswith("gemma")
+    assert len(arms) == 6
+    for arm, m in arms.items():
+        assert m["queries"] == m["hbm"] + m["external"] + m["prefill_tokens"]
+        assert m["requests"] == (1402 if gemma else 2151)
+        assert m["crash_count"] == 0
+        gates = ([m["replay_sm"] >= 90, m["hbm_pct"] >= 64,
+                  m["preemptions"] <= 2, m["makespan"] < 2750] if gemma else
+                 [m["replay_sm"] >= 95, m["total_pct"] >= 90,
+                  m["jct"] < 2000, m["makespan"] < 5200])
+        print(cell, arm, sum(gates), gates)
+        if not arm.startswith("v3."):
+            continue
+        run = Path(m["path"])
+        p = json.loads((run / "v3-terminal-policy.json").read_text())
+        assert p["future_oracle_reads"] == p["safety_violations"] == m["preemptions"] == 0
+        assert p["banker_ns"] == m["policy"]["banker_ns"]
+        assert p["completed_d2h_blocks"] == m["d2h"]
+        probe = "gemma3" if gemma else "qwen38"
+        log = Path(f"probe-v3-{probe}-{run.name[-2:]}.final-gate.log").read_text()
+        checks = json.loads(re.search(r"^checks=(.*?})", log, re.M)[1])
+        assert len(checks) == (36 if gemma else 50) and all(checks.values())
+for r in csv.DictReader((d / "physical-costs.csv").open()):
+    if not r["run"].endswith(("-03", "-04")) or r["run"].startswith("probe"):
+        continue
+    p = json.loads((Path(r["run"]) / "v3-terminal-policy.json").read_text())
+    s = int(r["slot_bytes"])
+    assert s == (1048576 if r["run"].startswith("gemma") else 51380224)
+    x, y = s / p["bw_h2d"], s / p["bw_d2h"]
+    assert 0 <= p["q_pcie_1"] <= x
+    assert math.isclose((x+y+p["q_pcie_1"])/(1-p["q_restore"]), float(r["p3_s"]))
+PY
+```

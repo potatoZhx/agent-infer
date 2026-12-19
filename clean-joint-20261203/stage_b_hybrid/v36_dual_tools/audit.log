@@ -1,0 +1,32 @@
+DMA gemma3-40x20-cellB-v3-clean_joint-04 {'has_dma_samples': True, 'bw_h2d': 39352184220.604836, 'bw_d2h': 35534953335.25768, 'q_pcie_1': 1.3448079655255206e-05, 'q_restore': 0.39593317933455446, 'restore_pages': 1740937, 'completed_d2h_blocks': 1137087}
+gemma3-40x20-cellB integrity 11 / 11 v3 checks {'all_HTTP_200': True, 'empty_programs': True, 'metrics_ok': True, 'cache_ok': True, 'prometheus': True, 'v3_active': True, 'async_bridge': True, 'periodic_timer_disabled': True, 'zero_oracle': True, 'zero_safety': True, 'exports': True, 'programs_empty': True, 'session_exit': True, 'operational': True, 'scheduler_samples': True}
+PASS Probe gate and physical GPU Probe 04 on GPU 4 (GPU-3e893502-9769-d3ff-450d-2033b31bb63e)
+PASS Exact blocking reservation 95 scheduler RUN samples, scheduler PID(s) [3341750], exit 0
+PASS Pinned revision and configuration HEAD 006c116d79d56791cd387c9dcece60a81cb03f71, empty porcelain before and after, 12 config fields checked against v2.13 Att24 with v3 config substituted
+PASS Request, slot, release and window integrity 1,402/1,402 requests, 40/40 programs, 92/92 releases, 0 invalid responses
+PASS Trace input pairing 8/8 complete baseline traces matched
+PASS Usable slots and geometry 49151 usable from 49152 total, same cache configuration in all three scrapes
+PASS Independent summary agreement 14/14 fields matched, unexpected fields []
+PASS Terminal counter reconciliation Scrape differences {}, trace cached 92,974,096, query-minus-trace tokens 2.0
+PASS Scheduler and process exits Child exits {'client': 0, 'observer': -2, 'engine': 0}, 0 AssertionError or ValueError lines, and 0 other fatal matches
+PASS GPU ownership coverage 569 polls, 47 health rows, foreign [], unresolved []
+PASS GPU release Empty compute/graphics and 0% SM at 2026-12-19T13:13:18.303+08:00, owned reservation PID 3341750 exit 0, reservation retired True
+win bars {'replay_sm': {'op': '≥', 'target': 90, 'value': 89.87518910741301, 'passed': False, 'verdict': 'MISS'}, 'hbm_pct': {'op': '≥', 'target': 64, 'value': 56.87154234455028, 'passed': False, 'verdict': 'MISS'}, 'preemptions': {'op': '≤', 'target': 2, 'value': 0.0, 'passed': True, 'verdict': 'PASS'}, 'makespan': {'op': '<', 'target': 2750, 'value': 2646.989627636969, 'passed': True, 'verdict': 'PASS'}}
+audit /data/zx/agent-kvc/results/clean-joint-20261203/stage_b_hybrid/gemma3-40x20-cellB-v3-clean_joint-04.audit-metrics.json
+DMA qwen38-64x32-v3-clean_joint-04 {'has_dma_samples': True, 'bw_h2d': 50478221991.303154, 'bw_d2h': 47380051073.712875, 'q_pcie_1': 0.0007599531710930254, 'q_restore': 0.25, 'restore_pages': 40338, 'completed_d2h_blocks': 84609}
+qwen38-64x32 integrity 13 / 13 v3 checks {'all_HTTP_200': True, 'empty_programs': True, 'metrics_ok': True, 'cache_ok': True, 'prometheus': True, 'v3_active': True, 'async_bridge': True, 'periodic_timer_disabled': True, 'zero_oracle': True, 'zero_safety': True, 'exports': True, 'programs_empty': True, 'session_exit': True, 'operational': True, 'scheduler_samples': True}
+PASS Probe gate and physical GPU Probe 04 on GPU 7 (GPU-0e488755-d8ed-b688-81e7-8e377dc10fd5)
+PASS Exact blocking reservation 201 scheduler RUN samples, scheduler PID(s) [3341760], exit 0
+PASS Pinned revision and configuration HEAD 006c116d79d56791cd387c9dcece60a81cb03f71, empty porcelain before and after, 12 config fields checked against v2.13 Att16 with v3 config substituted
+PASS Request, slot, release and window integrity 2,151/2,151 requests, 64/64 programs, 137/137 releases, 0 invalid responses
+PASS Trace input pairing 8/8 complete baseline traces matched
+PASS Usable slots and geometry 1483 usable from 1484 total, same cache configuration in all three scrapes
+PASS Independent summary agreement 14/14 fields matched, unexpected fields []
+PASS Terminal counter reconciliation Scrape differences {}, trace cached 140,421,456, query-minus-trace tokens 2.0
+PASS Scheduler and process exits Child exits {'client': 0, 'observer': -2, 'engine': 0}, 0 AssertionError or ValueError lines, and 0 other fatal matches
+PASS GPU ownership coverage 1,202 polls, 99 health rows, foreign [], unresolved []
+PASS GPU release Empty compute/graphics and 0% SM at 2026-12-19T14:06:15.449+08:00, owned reservation PID 3341760 exit 0, reservation retired True
+PASS Zero preemptions 0
+PASS Frozen trace turn join 2,151 successful requests joined, 2,087 later-turn requests
+win bars {'replay_sm': {'op': '≥', 'target': 95, 'value': 92.89100346020761, 'passed': False, 'verdict': 'MISS'}, 'total_pct': {'op': '≥', 'target': 90, 'value': 88.32937217130902, 'passed': False, 'verdict': 'MISS'}, 'jct': {'op': '<', 'target': 2000, 'value': 2279.6320734552573, 'passed': False, 'verdict': 'MISS'}, 'makespan': {'op': '<', 'target': 5200, 'value': 5790.44548580423, 'passed': False, 'verdict': 'MISS'}}
+audit /data/zx/agent-kvc/results/clean-joint-20261203/stage_b_hybrid/qwen38-64x32-v3-clean_joint-04.audit-metrics.json

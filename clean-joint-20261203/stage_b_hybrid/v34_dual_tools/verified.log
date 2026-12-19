@@ -1,0 +1,9 @@
+Clean worktree /data/zx/agent-kvc/.worktrees/clean-joint-stage-b-v2 at 9f0c38f28b5f5d6c3e95d0d0bfaed70680249b2e
+Git and pinned inputs verified. Cross-checking the four reservations.
+probe-v3-gemma3-02 PASS CST 2026-12-19T08:02:00.821270+08:00 2026-12-19T08:06:14.422000+08:00 GPU 4 elapsed_s 253.601 pids_absent [2798974, 2799077, 2800181, 2801692, 2802559] registry and owners empty bridge confirmed
+probe-v3-qwen38-02 PASS CST 2026-12-19T08:02:00.837624+08:00 2026-12-19T08:11:03.870000+08:00 GPU 7 elapsed_s 543.032 pids_absent [2798986, 2799079, 2799978, 2802976] registry and owners empty bridge confirmed
+gemma3-40x20-cellB-v3-clean_joint-02 PASS CST 2026-12-19T08:11:18.193172+08:00 2026-12-19T08:58:35.679000+08:00 GPU 4 elapsed_s 2837.486 pids_absent [2809547, 2809638, 2809640, 2810660, 2813074] registry and owners empty bridge confirmed
+qwen38-64x32-v3-clean_joint-02 PASS CST 2026-12-19T08:11:18.157894+08:00 2026-12-19T09:47:05.415000+08:00 GPU 7 elapsed_s 5747.257 pids_absent [2809524, 2809637, 2809639, 2810545, 2813296] registry and owners empty bridge confirmed
+Parallel launch gaps in seconds 0.016354 0.035278
+Five different loopback ports [41145, 41895, 53047, 55619, 57373]
+Both release gates preceded the first replay. No tracked process remains.
