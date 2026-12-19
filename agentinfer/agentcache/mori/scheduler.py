@@ -1762,7 +1762,6 @@ class MoriScheduler(Scheduler):
                     next_complete=next_complete,
                     tier=tier,
                     aged_cold=row is head,
-                    emergency_cold=row is head and emergency_head,
                     host_full=hybrid.free_uncached(1) < max(1, pages),
                     load=policy.physical.h2d(pages),
                     cliff=policy.physical.prefill(matched),
