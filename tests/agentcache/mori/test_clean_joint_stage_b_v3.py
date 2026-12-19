@@ -3,7 +3,7 @@
 
 from argparse import Namespace
 from bisect import bisect_right
-from math import inf, prod
+from math import exp, inf, prod
 from random import Random
 from time import monotonic
 from types import SimpleNamespace
@@ -302,11 +302,13 @@ def test_matured_cohorts_only():
     policy.restored(["a"], 1)
     assert policy.q_restore == 0.5
     policy.mature(21)
-    assert policy.q_restore == pytest.approx(0.5 + 0.5 / 65)
+    weight = 64 * exp(-20 / 120)
+    assert policy.q_restore == pytest.approx((weight + 1 + 16) / (2 * weight + 1 + 32))
     policy.now = 22
     policy.evicted({"b"})
     policy.mature(44)
-    assert policy.q_restore == pytest.approx((0.5 + 0.5 / 65) * 64 / 65)
+    decay = exp(-23 / 120)
+    assert policy.q_restore == pytest.approx(((weight + 1) * decay + 16) / ((2 * weight + 1) * decay + 33))
     assert policy.counters["p3_restored_cohorts"] == 1
 
 
@@ -314,6 +316,8 @@ class BruteJoint(v2.BruteHybridEvictionSearch):
     """Keep the independent exhaustive closures, repricing the backed part per slot."""
 
     def price_change(self, changes, cliff_cache=None):
+        if self.tier == 1:
+            return super().price_change(changes)
         *losses, backed = changes
         cliff = super().price_change((*losses, set()))
         groups = backed if isinstance(backed, tuple) else (backed,)
@@ -321,14 +325,14 @@ class BruteJoint(v2.BruteHybridEvictionSearch):
             max((self.tree._hit_probability(t, self.policy, self.policy.h_hbm) for t in group), default=0.0)
             for group in groups
         )
-        return cliff + hits * self.policy.physical.h2d(1) / (1 - self.policy.q_restore)
+        return cliff + hits * (self.policy.physical.p3_transfer(1) / (1 - self.policy.q_restore))
 
     def rank(self, *args, **kwargs):
         result = super().rank(*args, **kwargs)
         if result is None:
             return None
         key, price, ids, lost, dropped, changes = result
-        if key[0] in (3, 4):
+        if self.tier == 0 and key[0] in (3, 4):
             grouped = {}
             for side, ref, bid in lost:
                 if side == 0 and self.bind_loss(0, ref, lost) and not self.bind_loss(1, ref, lost):
@@ -401,7 +405,7 @@ def test_zero_lb_cap_and_mamba_generation_guard():
     index = h.indexes[0]
     index.pool.get_new_blocks(len(index.unused))
     plan = h.plan_eviction(0, 1)
-    assert plan.price == pytest.approx(h.joint.physical.h2d(1) * 2)
+    assert plan.price == pytest.approx(h.joint.physical.p3_transfer(1) * 2)
     index.generations[plan.allocation[0]] += 1
     with pytest.raises(ValueError, match="stale Hybrid eviction plan"):
         h.prepare(plan)
@@ -561,7 +565,8 @@ def test_waiting_tip_strictly_outranks_acting_and_burst_drift_is_bounded():
         assert policy.probability("waiting", 20) == 1.0
     for _ in range(100):
         model.observe("slow", 100, returned=True)
-    assert model.fast == 0.65
+    assert model.fast == 0.20
+    assert 1.25 <= model.mu_fast <= 6.0 and 1.25 <= model.means["slow"] <= 6.0
     for _ in range(200):
         model.observe("burst", 0.1, returned=True)
     assert model.fast == 0.95
@@ -576,6 +581,8 @@ def test_oldest_cold_gets_one_minimum_chunk_only():
     for rid, age in (("oldest", 100), ("old", 90)):
         owner.lifecycle.children[rid].queued_since -= age
     assert owner.schedule().num_scheduled_tokens == {"oldest": 1024, "short": 1024}
+    assert owner.lifecycle.policy.counters["aged_cold_attempts"] == 1
+    assert owner.lifecycle.policy.counters["aged_cold_admissions"] == 1
 
 
 def test_aged_cold_credit_uses_raw_bandwidth_and_width():
@@ -592,7 +599,7 @@ def test_aged_cold_credit_uses_raw_bandwidth_and_width():
     ("age", "running", "solo", "drain"),
     [(79, 3, True, False), (80, 3, True, False), (160, 2, True, False), (160, 3, False, False), (160, 3, True, True)],
 )
-def test_one_aged_cold_before_restore_and_banker_drain(monkeypatch, age, running, solo, drain):
+def test_aged_cold_restore_order_and_banker_drain(monkeypatch, age, running, solo, drain):
     owner = engine()
     manager, life = owner.kv_cache_manager, owner.lifecycle
     src = v2.hybrid_request("src", 4706)
@@ -628,8 +635,12 @@ def test_one_aged_cold_before_restore_and_banker_drain(monkeypatch, age, running
     monkeypatch.setattr(owner, "_v3_safe_prefix", check)
     owner._v3_prefills(step, PrefillBatch(), [], [head, host, other], [], list(owner.running), 8192, 0)
     assert life.policy.banker_drain_rid == ("head" if drain else None)
+    assert life.policy.counters["aged_cold_attempts"] == int(age >= 80)
+    assert life.policy.counters["aged_cold_admissions"] == 0
     if age < 80:
         assert order[:2] == [host, other]
+    elif age < 160:
+        assert order == [host, head, other]
     else:
         assert order == ([head] if drain else [head, host, other])
     if drain:
@@ -650,6 +661,7 @@ def test_one_aged_cold_before_restore_and_banker_drain(monkeypatch, age, running
         step = ScheduleBatch(owner, False)
         owner._v3_prefills(step, PrefillBatch(), [], [head, host, other], [], [], 8192, 0)
         assert life.policy.banker_drain_rid is None
+        assert life.policy.counters["aged_cold_admissions"] == 1
         assert "head" in step.tokens and host.status == RequestStatus.WAITING_FOR_REMOTE_KVS
 
 
@@ -843,11 +855,11 @@ def test_marginal_prefill_and_no_positive_pcie_feedback():
     before = joint.gain(0, 3, 20, 100)
     raw = m.raw_h2d(1)
     m.observe_restore_wall(100, 1)
-    assert m.q_pcie_1 == pytest.approx(0.25 * raw)
-    assert m.h2d(100) == pytest.approx(125 * raw)
+    assert m.q_pcie_1 == pytest.approx(0.05 * raw)
+    assert m.h2d(100) == pytest.approx(105 * raw)
     assert joint.gain(0, 3, 20, 100) == before
     m.observe_restore_wall(0, 1)
-    assert m.q_pcie_1 == pytest.approx(0.95 * 0.25 * raw)
+    assert m.q_pcie_1 == pytest.approx(0.95 * 0.05 * raw)
 
 
 def test_mixed_marginal_is_sum_at_each_native_offset():
@@ -936,7 +948,9 @@ def test_restore_clock_starts_at_submit(monkeypatch, failed):
     )
     model = owner.lifecycle.policy.physical
     assert model.restore_pages == (0 if failed else 3)
-    assert model.q_pcie_1 == pytest.approx(0 if failed else 0.05 * (0.006 - model.raw_h2d(1)))
+    assert model.q_pcie_1 == 0
+    if not failed:
+        assert model.restore_overhead_s == pytest.approx(0.018 - model.raw_h2d(3))
 
 
 def test_writeback_uses_available_host_space_even_with_zero_net(monkeypatch):
@@ -1184,24 +1198,46 @@ def test_idle_dispatch_and_outstanding_chunk_growth(monkeypatch):
         offer.assert_not_called()
 
 
-def test_dma_events_and_pipeline_depth_suppress_excess_only():
-    model = JointV3(1 << 20).physical
+def test_dma_events_preserve_bounded_non_dma_excess():
+    joint = JointV3(1 << 20)
+    model = joint.physical
     raw = model.raw_h2d(1)
     for elapsed in (None, 0, -1, inf, float("nan")):
         model.observe_dma("h2d", 1 << 20, elapsed)
     assert not model.has_dma_samples
-    for steps in (1, 2):
-        model.observe_restore_wall(1.0, 10, steps_elapsed=steps)
-        assert model.q_pcie_1 == 0
-    model.observe_restore_wall(1.0, 10, steps_elapsed=3)
-    assert model.q_pcie_1 == pytest.approx(0.25 * raw)
+    model.observe_restore_wall(10 * raw, 10, steps_elapsed=1)
+    model.observe_restore_wall(0.02 + 10 * raw, 10, steps_elapsed=2)
+    assert model.q_pcie_1 == pytest.approx(0)
+    model.observe_restore_wall(15 * raw, 10, steps_elapsed=1)
+    assert model.q_pcie_1 == pytest.approx(0.025 * raw)
     model.observe_dma("h2d", 1 << 20, 0.1)
-    assert model.has_dma_samples and model.q_pcie_1 == 0
+    model.observe_dma("d2h", 1 << 20, 0.2)
+    assert model.has_dma_samples and model.q_pcie_1 == pytest.approx(0.025 * raw)
     assert model.raw_h2d(1) != raw
+    assert model.raw_d2h(3) == pytest.approx(3 * (1 << 20) / joint.report(0)["bw_d2h"])
     model.observe_restore_wall(2.0, 20, steps_elapsed=10)
-    assert model.q_pcie_1 == 0 and model.h2d(20) == model.raw_h2d(20)
+    assert model.q_pcie_1 == pytest.approx(0.95 * 0.025 * raw + 0.05 * model.raw_h2d(1))
+    assert model.p3_transfer(3) == pytest.approx(model.h2d(3) + model.raw_d2h(3))
     assert (model.restore_samples, model.restore_pages, model.ema_restore_pages) == (4, 50, 10.5)
-    assert model.restore_overhead_s == pytest.approx(0.95 * (1 - 10 * raw) + 0.05 * (2 - model.raw_h2d(20)))
+    for _ in range(1000):
+        model.observe_restore_wall(5, 1)
+    model.observe_dma("h2d", 1 << 20, 0.001)
+    assert 0 < model.q_pcie_1 <= model.raw_h2d(1)
+
+
+@pytest.mark.parametrize(
+    ("pages", "raw", "decode", "wall"), [(3713, 26.4e-6, 0.025, 0.186), (68, 0.00095, 0.035, 0.44)]
+)
+def test_restore_excess_after_pipeline_padding(pages, raw, decode, wall):
+    m = JointV3(1 << 20).physical
+    m.observe_dma("d2h", m.page_bytes, 0.1)
+    m.bw_h2d = m.page_bytes / raw
+    m.decode[2] = decode
+    for _ in range(500):
+        m.observe_restore_wall(wall, pages, steps_elapsed=3)
+    assert m.restore_overhead_s == pytest.approx(wall - pages * raw)
+    assert m.q_pcie_1 == pytest.approx(min(raw, (wall - 2 * decode) / pages - raw))
+    assert 0 <= m.q_pcie_1 <= m.raw_h2d(1)
 
 
 def test_poll_window_current_step_and_overhead():
@@ -1213,10 +1249,10 @@ def test_poll_window_current_step_and_overhead():
     assert model.q_pcie_1 == pytest.approx(0)
     assert model.restore_overhead_s == pytest.approx(0.1)
     model.observe_restore_wall(0.2 + 9 * raw, 3, poll_window=0.2)
-    assert model.q_pcie_1 == pytest.approx(0.05 * 2 * raw)
+    assert model.q_pcie_1 == pytest.approx(0.05 * raw)
     assert model.restore_overhead_s == pytest.approx(0.095 + 0.05 * (0.2 + 6 * raw))
     model.observe_restore_wall(1, 1, poll_window=0)
-    assert model.q_pcie_1 == pytest.approx((0.95 * 0.1 + 0.25) * raw)
+    assert model.q_pcie_1 == pytest.approx((0.95 * 0.05 + 0.05) * raw)
     model.observe_restore_wall(2, 0)
     assert (model.restore_pages, model.restore_samples) == (21, 3)
 
@@ -1281,8 +1317,8 @@ def test_slot_weighted_maturation_and_clamping():
     assert p.q_restore == 0.5
     p.mature(21)
     scale = 49151 // 2
-    after_small = 0.5 * (scale / (scale + 1)) ** 100
-    assert p.q_restore == pytest.approx(after_small + 0.05 * (1 - after_small))
+    weight = scale * (exp(-21 / 120) + 0.05)
+    assert p.q_restore == pytest.approx((weight + 5000) / (2 * weight + 5100))
     assert p.counters["p3_matured_slots"] == 5100
     assert p.counters["p3_redeemed_slots"] == 5000
     assert not p._cohorts
@@ -1587,3 +1623,134 @@ def test_backed_commit_same_depth_and_competing_tails_against_brute():
         assert plan.price == pytest.approx(brute.price, abs=1e-12)
         h.prepare(plan)
         assert tuple(b.block_id for b in index.pool.get_new_blocks(size)) == plan.allocation
+
+
+def test_restore_ratio_invariant_to_cohort_splitting_and_recovers():
+    def sample(split):
+        p = JointV3(1 << 20)
+        p.start(0, 49151, 100000)
+        if split:
+            for i in range(4000):
+                p.evicted({i})
+        else:
+            p.evicted(set(range(4000)))
+        p.restored(range(4000), 1)
+        p.mature(21)
+        return p
+
+    p = sample(False)
+    assert p.q_restore == sample(True).q_restore
+    assert 0.5 < p.q_restore < 0.75
+    p.mature(1e6)
+    assert p._q_last == 21
+    # A burst of small misses should not dominate a much larger redemption.
+    p.start(1e6, 49151, 100000)
+    p.evicted(set(range(72000)))
+    for i in range(72000, 100000):
+        p.evicted({i})
+    p.restored([0], p.now + 1)
+    p.mature(p.now + 21)
+    assert p.q_restore == pytest.approx(0.72, abs=0.006)
+
+
+def test_d2h_update_invalidates_backed_frontier_and_quote_cursor():
+    h = engine("gemma", capacity=256, host_pages=256).tree_cache.hybrid
+    seed(h, 0, 8, host=True)
+    index = h.indexes[0]
+    index.pool.get_new_blocks(len(index.unused))
+    old = h.plan_eviction(0, 1, quote_only=True)
+    assert index.backed_frontier
+    epoch = index.backed_epoch
+    joint = h.joint
+    joint.physical.observe_dma("d2h", joint.physical.page_bytes, 1.0)
+    new = h.plan_eviction(0, 1, quote_only=True)
+    assert index.backed_epoch != epoch
+    assert index.backed_epoch == (
+        joint,
+        joint.price_epoch,
+        h.valuation_revision,
+        joint.q_restore,
+        joint.physical.p3_transfer(),
+    )
+    assert new.price > old.price
+    assert new.price == h.plan_eviction(0, 1).price == joint.physical.p3_transfer() / (1 - joint.q_restore)
+
+
+@pytest.mark.parametrize("kind", ["gemma", "qwen"])
+def test_host_waiter_protected_and_acting_backups_ordered_by_heat_then_lru(kind):
+    h = engine(kind, capacity=256, host_pages=256).tree_cache.hybrid
+    host = h.indexes[1]
+    edges = []
+    for i, (age, accessed) in enumerate(((0.2, 1), (120, 3), (120, 2), (150, 0))):
+        req = seed(h, i, 4, host=True)
+        ref = req._mori_program_ref
+        h.joint.survival.open[ref] = -age
+        edge = h.lookup(req).path[-1]
+        edge.accessed = accessed
+        edges.append(edge)
+        if i == 3:
+            h._add_tip(HybridTip(edge, edge.end, ref, waiting=True))
+    host.pool.get_new_blocks(len(host.unused))
+    ids = [{bid for bid in host.ready if any(getattr(b[0], "edge", b[0]) is e for b in h.slots[1][bid])} for e in edges]
+    n = sum(map(len, ids[:3]))
+    plan = h.plan_eviction(1, n, max_priority=3)
+    assert plan.price == 0
+    assert [next(i for i, group in enumerate(ids) if bid in group) for bid in plan.allocation] == [
+        i for i in (2, 1, 0) for _ in ids[i]
+    ]
+    assert h.plan_eviction(1, n + 1, max_priority=3) is None
+    plan = h.plan_eviction(1, n + 1, max_priority=4)
+    assert plan.allocation[-1] in ids[3]
+    assert plan.price == h.joint.physical.p3_transfer() / (1 - h.joint.q_restore)
+
+
+@pytest.mark.parametrize("kind", ["gemma", "qwen"])
+@pytest.mark.parametrize("trial", range(6))
+def test_joint_host_against_brute_with_pins_waiters_and_sole_copies(kind, trial):
+    rng = Random(trial)
+    h = engine(kind, capacity=384, host_pages=384, window=(3, 3, 4, 4, 5)).tree_cache.hybrid
+    gpu, host = h.indexes
+    h.joint.q_restore = rng.uniform(0.25, 0.75)
+    for i in range(5):
+        pages = rng.randrange(5, 10)
+        req = v2.hybrid_request(str(i), pages * h.tree.page_size + 1, offset=1 + i * 10000)
+        ref = v2.bind_program(h.tree, req, req.request_id)
+        h.joint.survival.open[ref] = -rng.uniform(0, 150)
+        entries = (
+            [(0, pos) for pos in range(pages)] + [(g, pages - 1) for g in h.sparse_groups]
+            if h.mamba
+            else v2.swa_band_entries(h, pages)
+        )
+        checkpoint = pages if h.mamba else None
+        v2.gate_6_seed(h, req, 1, entries, checkpoint=checkpoint)
+        if i != 4:
+            peer = v2.gate_6_seed(h, req, 0, entries, checkpoint=checkpoint)
+            gpu.pool.touch([block for block in peer.values() if rng.random() < 0.4])
+        edge = h.insert(req.block_hashes, pages * h.stride)[-1]
+        edge.accessed = rng.randrange(3)
+        h._add_tip(HybridTip(edge, edge.end, ref, waiting=i == 3))
+        if i == 2:
+            h._add_tip(HybridTip(edge, (pages - 2) * h.stride, ref, waiting=True))
+    host.pool.get_new_blocks(len(host.unused))
+    args = h, 1, frozenset(), frozenset(), h.joint
+    fast, brute = _HybridEvictionSearch(*args), BruteJoint(*args)
+    classes = set()
+    for bid in sorted(host.ready):
+        block = host.pool.blocks[bid]
+        (binding,) = h.slots[1][bid]
+        priority, sub, backed = brute._placement_priority((binding,))
+        classes.add((priority, sub, backed))
+        assert fast.rank(block)[:5] == brute.rank(block)[:5]
+        if backed:
+            assert fast._rank_backed(block, binding)[:5] == brute.rank(block)[:5]
+    assert {(3, 0, True), (3, 1, True), (4, 0, True), (4, 0, False)} <= classes
+    total = len(host.ready)
+    price = h.joint.physical.p3_transfer() / (1 - h.joint.q_restore)
+    for priority in (3, 4):
+        for count, budget in ((total, None), (total, 3.5 * price), (rng.randrange(2, total), 1.0)):
+            for quote in (False, True):
+                options = {"max_priority": priority, "quote_only": quote}
+                fast, brute = _HybridEvictionSearch(*args, **options), BruteJoint(*args, **options)
+                assert fast.run(count, budget) == brute.run(count, budget)
+                assert (fast.selected_count, fast.price) == (brute.selected_count, brute.price)
+                assert (fast.selected, fast.bundles) == (brute.selected, brute.bundles)

@@ -1663,21 +1663,24 @@ class MoriScheduler(Scheduler):
         hybrid.admission_miss = None
         ranked = self._v3_candidates(waiting, holding, now)
         wake_at = now + 4.0
-        short, later, lower = [], [], []
+        short, later, tier2, tier3 = [], [], [], []
         head = None
         for row in ranked:
             key, req, wait, rem, restore = row
             if key[0] < 2:
                 (short if restore or rem <= 2048 else later).append(row)
                 continue
-            lower.append(row)
-            if key[0] == 3:
+            if key[0] == 2:
+                tier2.append(row)
+            else:
+                tier3.append(row)
                 queued = life.children[req.request_id].queued_since
                 for delay in (policy.swap_wait_s, 2 * policy.swap_wait_s):
                     if queued + delay > now:
                         wake_at = min(wake_at, queued + delay)
                 if wait >= policy.swap_wait_s and (head is None or wait > head[2]):
                     head = row
+        emergency_head = head is not None and head[2] >= 2 * policy.swap_wait_s
         # A cancelled waiter or a newly available prefix retires the drain.
         if head is None or head[1].request_id != policy.banker_drain_rid:
             policy.banker_drain_rid = None
@@ -1736,7 +1739,7 @@ class MoriScheduler(Scheduler):
                 if (
                     row is head
                     and tried_chunk
-                    and wait >= 2 * policy.swap_wait_s
+                    and emergency_head
                     and len(self.running) > 2
                     and policy.banker_drain_rid is None
                     and self._v3_need(req) <= pool.num_gpu_blocks - 1 - manager.watermark_blocks
@@ -1833,10 +1836,16 @@ class MoriScheduler(Scheduler):
             return accepted
 
         def attempt(row, available):
+            if row is head:
+                policy.counters["aged_cold_attempts"] += 1
+                available = min(available, 1024)
             before = len(gaps)
             accepted = try_one(row, available)
             if accepted is None and len(gaps) == before:
                 gaps.append(1)
+            if row is head and accepted is not None:
+                policy.counters["aged_cold_admissions"] += 1
+                policy.banker_drain_rid = None
             return accepted
 
         chunked.sort(key=lambda r: -policy.chunk_wait.get(r.request_id, 0))
@@ -1868,16 +1877,19 @@ class MoriScheduler(Scheduler):
             if not limit:
                 break
             limit -= attempt(row, limit) or 0
-        if head is not None and limit:
-            policy.counters["aged_cold_attempts"] += 1
-            if (accepted := attempt(head, min(limit, 1024))) is not None:
-                limit -= accepted
-                policy.counters["aged_cold_admissions"] += 1
-                policy.banker_drain_rid = None
+        if emergency_head and limit:
+            limit -= attempt(head, limit) or 0
         if policy.banker_drain_rid is None:
-            for row in lower:
+            for row in tier2:
                 # A host restore can still be submitted with no token budget.
-                if row is not head and (limit or row[4]):
+                if limit or row[4]:
+                    limit -= attempt(row, limit) or 0
+            if head is not None and not emergency_head and limit:
+                limit -= attempt(head, limit) or 0
+            for row in tier3:
+                if not limit:
+                    break
+                if row is not head:
                     limit -= attempt(row, limit) or 0
 
         if cacheable and not admitted:

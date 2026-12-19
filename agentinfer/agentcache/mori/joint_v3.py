@@ -85,7 +85,7 @@ class BurstSurvival:
             weight = self.w_event(ref, gap)
             mu_p = self.means.get(ref, self.mu_fast)
             sample = max(0.05, gap)
-            self.fast = max(0.65, min(0.95, 0.98 * self.fast + 0.02 * weight))
+            self.fast = max(0.20, min(0.95, 0.98 * self.fast + 0.02 * weight))
             self.mu_fast = max(1.25, min(6.0, self.mu_fast + 0.02 * weight * (sample - self.mu_fast)))
             self.means[ref] = max(1.25, min(6.0, mu_p + 0.2 * weight * (sample - mu_p)))
             tail = 1 - weight
@@ -301,6 +301,12 @@ class ForwardModel(PhysicalSeconds):
     def raw_h2d(self, pages):
         return pages * (self.page_bytes / self.bw_h2d)
 
+    def raw_d2h(self, pages):
+        return pages * (self.page_bytes / self.bw_d2h)
+
+    def p3_transfer(self, pages=1):
+        return self.raw_h2d(pages) + self.raw_d2h(pages) + pages * self.q_pcie_1
+
     def delta_first(self, width):
         return min(0.5, max(self.t_pure_decode(max(1, width)), self.raw_h2d(self.ema_restore_pages)))
 
@@ -308,7 +314,7 @@ class ForwardModel(PhysicalSeconds):
         if byte_count and byte_count > 0 and cuda_ms is not None and isfinite(cuda_ms) and cuda_ms > 0:
             super().observe_dma(direction, byte_count, cuda_ms)
             self.has_dma_samples = True
-            self.q_pcie_1 = 0.0
+            self.q_pcie_1 = min(self.q_pcie_1, self.raw_h2d(1))
 
     def observe_restore_wall(self, wall_s, pages, *, poll_window=0.0, steps_elapsed=None):
         if pages > 0:
@@ -322,15 +328,13 @@ class ForwardModel(PhysicalSeconds):
                 self.restore_overhead_s = overhead
             else:
                 self.restore_overhead_s += 0.05 * (overhead - self.restore_overhead_s)
-            # CUDA events already measure transfer time. A CPU replay can
-            # additionally see two steps of ordinary pipeline latency.
-            if self.has_dma_samples:
-                self.q_pcie_1 = 0.0
-            else:
-                excess = 0.0
-                if steps_elapsed is None or steps_elapsed >= 3:
-                    excess = min(5 * raw, max(0.0, wall_s - poll_window - pages * raw) / pages)
-                self.q_pcie_1 += 0.05 * (excess - self.q_pcie_1)
+            # Discount ordinary polling and asynchronous decode latency.
+            pad = poll_window
+            if steps_elapsed is None or steps_elapsed >= 2:
+                pad = max(pad, 2.0 * self.t_pure_decode(max(1, round(self.width))))
+            excess = min(raw, max(0.0, wall_s - pad - pages * raw) / pages)
+            self.q_pcie_1 += 0.05 * (excess - self.q_pcie_1)
+            self.q_pcie_1 = max(0.0, min(raw, self.q_pcie_1))
             self.restore_samples += 1
             self.restore_pages += pages
 
@@ -395,6 +399,10 @@ class JointV3:
         self.h_hbm, self.h_as = 20.0, 180.0
         self.now = 0.0
         self.price_epoch = 0
+        self._q_tau = 120.0
+        self._q_last = None
+        self._q_matured = 128.0
+        self._q_redeemed = 64.0
         self.q_restore = 0.5
         self.refine_limit = refine_limit
         self.counters = Counter(
@@ -455,14 +463,27 @@ class JointV3:
         self.counters["restored_blocks"] += len(keys)
 
     def mature(self, now):
+        if self._q_last is None:
+            self._q_last = now
+            self._q_matured = 2.0 * self._restore_scale
+            self._q_redeemed = float(self._restore_scale)
+        if not self._expiry or self._expiry[0][0] > now:
+            return
+        dt = max(0.0, now - self._q_last)
+        if dt > 0:
+            decay = exp(-dt / self._q_tau)
+            self._q_matured *= decay
+            self._q_redeemed *= decay
+            self._q_last = now
+        # Aggregate physical slots before updating the ratio so splitting a
+        # cohort into smaller batches at the same time cannot change it.
+        matured = redeemed = 0
         while self._expiry and self._expiry[0][0] <= now:
             _, seq, keys = heappop(self._expiry)
             restored = seq in self._restored
             w = len(keys)
-            alpha = min(0.05, w / (w + self._restore_scale))
-            self.q_restore = max(0.25, min(0.75, self.q_restore + alpha * (restored - self.q_restore)))
-            self.counters["p3_matured_slots"] += w
-            self.counters["p3_redeemed_slots"] += w * restored
+            matured += w
+            redeemed += w * restored
             self.counters["p3_restored_cohorts"] += restored
             self._restored.discard(seq)
             for key in keys:
@@ -470,6 +491,13 @@ class JointV3:
                 group.discard(seq)
                 if not group:
                     del self._cohorts[key]
+        self.counters["p3_matured_slots"] += matured
+        self.counters["p3_redeemed_slots"] += redeemed
+        self._q_matured += matured
+        self._q_redeemed += redeemed
+        prior = max(32.0, 0.1 * self._restore_scale)
+        ratio = (self._q_redeemed + 0.5 * prior) / (self._q_matured + prior)
+        self.q_restore = max(0.25, min(0.75, ratio))
 
     def probability(self, ref, horizon):
         start = self.survival.open.get(ref)
@@ -563,6 +591,7 @@ class JointV3:
             "q_pcie_1": self.physical.q_pcie_1,
             "has_dma_samples": self.physical.has_dma_samples,
             "bw_h2d": self.physical.bw_h2d,
+            "bw_d2h": self.physical.bw_d2h,
             "restore_samples": self.physical.restore_samples,
             "restore_overhead_s": self.physical.restore_overhead_s,
             "restore_pages": self.physical.restore_pages,

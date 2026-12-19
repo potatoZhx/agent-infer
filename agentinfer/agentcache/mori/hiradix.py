@@ -2533,6 +2533,7 @@ class HybridRadix:
             model = policy.physical
             pricing_snapshot = (
                 model.bw_h2d,
+                model.bw_d2h,
                 model.q_pcie_1,
                 model.c_pf,
                 policy.q_restore,
@@ -3399,13 +3400,20 @@ class _HybridEvictionSearch:
         self.protected = protected | repins
         self.policy = policy
         self.unified = tier == 0 and policy is not None and policy is tree.joint
+        self.joint_host = tier == 1 and tree.joint is not None
         self._demoted = None
         self._not_local = set()
         if self.unified and (quote_only or admission):
             self._demoted = set()
         self._p4_lb_heap = []
         if self.unified:
-            epoch = policy, policy.price_epoch, tree.valuation_revision, policy.q_restore, policy.physical.h2d(1)
+            epoch = (
+                policy,
+                policy.price_epoch,
+                tree.valuation_revision,
+                policy.q_restore,
+                policy.physical.p3_transfer(1),
+            )
             if self.index.backed_epoch != epoch:
                 self.index.backed_epoch = epoch
                 self.index.backed_frontier.clear()
@@ -3544,6 +3552,9 @@ class _HybridEvictionSearch:
     def _binding_live(self, binding, edge, end):
         return any(self._tip_live(tip) for tip in self._binding_tips(binding, edge, end))
 
+    def _binding_waiting(self, binding, edge, end):
+        return any(tip.waiting and self._tip_live(tip) for tip in self._binding_tips(binding, edge, end))
+
     def _peer_pinned(self, binding) -> bool:
         return any(block.ref_cnt > 0 for block in self.copies(0, binding))
 
@@ -3555,6 +3566,8 @@ class _HybridEvictionSearch:
         if self.tier == 0:
             return (3 if backed else 4), 0, backed
         if backed:
+            if self.joint_host and any(self._binding_waiting(ref, *self._binding_owner(ref)) for ref in refs):
+                return 4, 0, True
             return 3, int(not all(self._peer_pinned(ref) for ref in refs)), True
         return 4, 0, False
 
@@ -3745,10 +3758,26 @@ class _HybridEvictionSearch:
     def _h2d_cost(self):
         if self._transfer is None:
             if self.unified:
-                self._transfer = self.policy.physical.h2d(1) / (1 - self.policy.q_restore)
+                self._transfer = self.policy.physical.p3_transfer(1) / (1 - self.policy.q_restore)
             else:
                 self._transfer = self.policy.physical.transfer(1, self.tree.tree.page_size, "h2d")
         return self._transfer
+
+    def _host_waiting_price(self, slots):
+        policy = self.tree.joint
+        return slots * policy.physical.p3_transfer(1) / (1 - policy.q_restore)
+
+    def _host_backed_order(self, priority, sub, tips, slots):
+        # The HBM peer is intact. Only a waiting backup spends writeback
+        # budget. Acting probabilities are dimensionless tie-breakers.
+        if priority == 4:
+            price = self._host_waiting_price(slots)
+            return price, price / slots
+        if not sub:
+            return 0.0, 0.0
+        horizon = self.tree.joint.h_as
+        heat = max((self._hit_prob(tip, horizon) for tip in tips if self._tip_live(tip)), default=0.0)
+        return 0.0, heat / slots
 
     def price_change(self, changes, cliff_cache=None):
         tree, policy = self.tree, self.policy
@@ -3757,6 +3786,9 @@ class _HybridEvictionSearch:
         full, swa, sparse, owners, backed = changes
         transfer = self._h2d_cost()
         price = 0.0
+        if self.joint_host:
+            # Mixed closures pay only for lost sole copies here.
+            backed = ()
         if isinstance(backed, tuple):
             price = sum(max((self._hit_prob(tip, policy.h_hbm) for tip in group), default=0.0) for group in backed)
         else:
@@ -3841,14 +3873,11 @@ class _HybridEvictionSearch:
             else:
                 changes = {}, {(edge, group): 1 << (pos - edge.start // tree.stride)}, {}, tips, set()
             if priority is None:
-                if not any(self._tip_live(tip) for tip in tips):
-                    priority, dead_sub = 1, int(remote_alive == tier)
-                elif tier == 0:
-                    priority, dead_sub = (3 if remote_alive else 4), 0
-                elif remote_alive:
-                    priority, dead_sub = 3, int(not self._peer_pinned(binding))
-                else:
-                    priority, dead_sub = 4, 0
+                priority, dead_sub, _ = self._placement_priority(refs, backed=remote_alive)
+            if self.joint_host and remote_alive and priority in (3, 4):
+                price, price_key = self._host_backed_order(priority, dead_sub, tips, 1)
+                key = priority, dead_sub, price_key, edge.accessed, -depth, bid
+                return key, price, (bid,), {(tier, binding, bid)}, set(), changes
             price = self.price_change(changes, cliff_cache) if priority >= 3 else 0.0
             host_backed = tier == 1 and priority == 3
             if self.unified and priority == 4:
@@ -3888,11 +3917,8 @@ class _HybridEvictionSearch:
                 if side == tier and self.bind_loss(tier, binding, lost) and not self.bind_loss(1 - tier, binding, lost):
                     by_slot[slot].update(self._binding_tips(binding, *self._binding_owner(binding)))
             changes = (*changes[:4], tuple(by_slot.values()))
-        price = self.price_change(changes, cliff_cache) if priority >= 3 else 0.0
         host_backed = tier == 1 and priority == 3
-        if self.unified and priority == 4:
-            priority = 3
-        access_sign = -1 if host_backed else 1
+        access_sign = -1 if host_backed and not self.joint_host else 1
         if len(refs) == 1:
             edge, depth = self._binding_owner(next(iter(refs)))
         else:
@@ -3902,7 +3928,14 @@ class _HybridEvictionSearch:
                 default=(tree.root, 0),
             )
         sub = dead_sub if priority == 1 or host_backed else 0
-        price_key = (-price / len(ids) if sub else 0.0) if host_backed else price / len(ids)
+        if self.joint_host and (host_backed or priority == 4 and all(self.copies(0, ref) for ref in refs)):
+            tips = (tip for ref in refs for tip in self._binding_tips(ref, *self._binding_owner(ref)))
+            price, price_key = self._host_backed_order(priority, sub, tips, len(ids))
+        else:
+            price = self.price_change(changes, cliff_cache) if priority >= 3 else 0.0
+            price_key = (-price / len(ids) if sub else 0.0) if host_backed else price / len(ids)
+        if self.unified and priority == 4:
+            priority = 3
         key = priority, sub, price_key, access_sign * edge.accessed, -depth, bid
         return key, price, ids, lost, dropped, changes
 
@@ -3910,6 +3943,12 @@ class _HybridEvictionSearch:
         # An intact peer copy prevents any dependent binding from entering the closure.
         edge, depth = self._binding_owner(binding)
         bid = block.block_id
+        if self.joint_host:
+            priority, sub, _ = self._placement_priority((binding,), backed=True)
+            tips = self._binding_tips(binding, edge, depth)
+            price, price_key = self._host_backed_order(priority, sub, tips, 1) if priority >= 3 else (0.0, 0.0)
+            key = priority, sub, price_key, edge.accessed, -depth, bid
+            return key, price, (bid,), {(1, binding, bid)}, set(), ({}, {}, {}, set(), set())
         priority, price = 1, 0.0
         for tip in self._binding_tips(binding, edge, depth):
             if self._tip_live(tip):
@@ -4243,7 +4282,8 @@ class _HybridEvictionSearch:
                     if (band := bands.get(group)) is not None:
                         # Tails at the same depth and band have the same owners and price.
                         previous = backed_swa.get(band)
-                        sub = int(tier == 1 and not self._peer_pinned(binding))
+                        waiting = self.joint_host and self._binding_waiting(binding, *self._binding_owner(binding))
+                        sub = int(tier == 1 and not waiting and not self._peer_pinned(binding))
                         if previous is None:
                             backed_swa[band] = sub, block, binding
                         else:
@@ -4857,8 +4897,7 @@ class _HybridEvictionSearch:
                 if row is None or row[0][:3] != key[:3]:
                     lo = max(lo, mask.bit_length())
                     continue
-                # Pinned peers share a sort key even when their actual prices differ.
-                group_price = 0.0 if host_backed and tree.joint is not None else row[1]
+                group_price = row[1]
             groups[g] = mask, blocks, group_price
             lo = max(lo, (mask & ~backed_ready & below).bit_length())
             if host_backed:
@@ -5701,9 +5740,6 @@ class _HybridEvictionSearch:
                 self._bundles.append(_HybridEvictionBundle(self.selected_count, ids, local, remote))
                 self.selected.extend(ids[:need])
                 self.selected_count = len(self.selected)
-            if tier and self.tree.joint is not None and key[0] == 3:
-                # P3a/b use heat for ordering only. HBM still holds the KV.
-                price = 0.0
             self.price += price
             self.removed.update(ids)
             self.removed_copies.update(lost)

@@ -2857,15 +2857,18 @@ class BruteHybridEvictionSearch(_HybridEvictionSearch):
 
     def _placement_priority(self, refs):
         backed = all(self.copies(1 - self.tier, binding) for binding in refs)
-        live = any(
-            tip.waiting or self.tree.tree.placement.has_program(tip.program)
+        live = [
+            tip
             for binding in refs
             for tip in self._binding_tips(binding, *self._binding_owner(binding))
-        )
+            if self.tree.tree.placement.has_program(tip.program) or (tip.waiting and self.tree.joint is None)
+        ]
         if not live:
             return 1, int(backed == self.tier), backed
         if not backed:
             return 4, 0, False
+        if self.tier == 1 and self.tree.joint is not None and any(tip.waiting for tip in live):
+            return 4, 0, True
         pinned = self.tier == 1 and all(any(block.ref_cnt for block in self.copies(0, ref)) for ref in refs)
         return 3, int(self.tier == 1 and not pinned), True
 
@@ -2889,18 +2892,31 @@ class BruteHybridEvictionSearch(_HybridEvictionSearch):
         }
         ids = (bid, *sorted(collateral))
         changes = self.changes(lost)
-        price = self.price_change(changes) if priority >= 3 else 0.0
+        joint = self.tree.joint if tier == 1 else None
+        priced = (*changes[:4], set()) if joint is not None else changes
+        price = self.price_change(priced) if priority >= 3 else 0.0
         host_backed = tier == 1 and priority == 3
         access, depth = min(
             (
-                (-edge.accessed if host_backed else edge.accessed, -depth)
+                (-edge.accessed if host_backed and joint is None else edge.accessed, -depth)
                 for edge, depth in map(self._binding_owner, refs)
             ),
             default=(self.tree.root.accessed, 0),
         )
-        if host_backed:
+        if joint is not None and host_backed:
+            sub, price = dead_sub, 0.0
+            heat = (
+                self.tree._hit_probability(tip, joint, joint.h_as)
+                for ref in refs
+                for tip in self._binding_tips(ref, *self._binding_owner(ref))
+                if self.tree.tree.placement.has_program(tip.program)
+            )
+            price_key = max(heat, default=0.0) / len(ids) if sub else 0.0
+        elif host_backed:
             sub, price_key = dead_sub, -price / len(ids) if dead_sub else 0.0
         else:
+            if joint is not None and priority == 4 and all(self.copies(0, ref) for ref in refs):
+                price = len(ids) * joint.physical.p3_transfer(1) / (1 - joint.q_restore)
             sub, price_key = dead_sub if priority == 1 else 0, price / len(ids)
         return (priority, sub, price_key, access, depth, bid), price, ids, lost, dropped, changes
 

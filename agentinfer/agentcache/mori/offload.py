@@ -160,7 +160,8 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
                 plan = hybrid.plan_eviction(1, needed, protected=protected, policy=joint, max_priority=3)
                 if plan is not None:
                     return plan
-                self._host_p3_fail_state = (*structural, needed)
+                smallest = min(needed, miss[4]) if miss is not None and miss[:4] == structural else needed
+                self._host_p3_fail_state = (*structural, smallest)
 
             # Replacing a sole Host copy buys only the part of the return
             # distribution beyond HBM residency.
