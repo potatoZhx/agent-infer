@@ -174,7 +174,7 @@ def test_censoring_and_burst_shift():
     for _ in range(12):
         model.observe("p", 0.3, returned=True)
     mean = model.means["p"]
-    assert mean == 1.0
+    assert mean == 1.25
     assert model.probability("p", 0.3, 8) > 0.8
     assert model.w_burst("p", 8) < 0.05
     assert model.w_event("p", 410) < 1e-10
@@ -552,6 +552,23 @@ def test_bounded_zero_lb_leaf_matches_exact_closure(kind):
     assert plan.price == pytest.approx(exact.price)
 
 
+def test_waiting_tip_strictly_outranks_acting_and_burst_drift_is_bounded():
+    policy = JointV3(1 << 20)
+    model = policy.survival
+    model.open["acting"] = 0
+    with patch.object(model, "probability", return_value=1.0):
+        assert policy.probability("acting", 20) == 0.99
+        assert policy.probability("waiting", 20) == 1.0
+    for _ in range(100):
+        model.observe("slow", 100, returned=True)
+    assert model.fast == 0.65
+    for _ in range(200):
+        model.observe("burst", 0.1, returned=True)
+    assert model.fast == 0.95
+    assert model.mu_fast == model.means["burst"] == 1.25
+    assert model.w_burst("burst", 10) < 0.01
+
+
 def test_oldest_cold_gets_one_minimum_chunk_only():
     owner = engine("gemma", capacity=16000, budget=2048)
     for rid, n, offset in (("oldest", 5000, 1000), ("old", 4096, 2000), ("short", 1024, 3000)):
@@ -559,6 +576,81 @@ def test_oldest_cold_gets_one_minimum_chunk_only():
     for rid, age in (("oldest", 100), ("old", 90)):
         owner.lifecycle.children[rid].queued_since -= age
     assert owner.schedule().num_scheduled_tokens == {"oldest": 1024, "short": 1024}
+
+
+def test_aged_cold_credit_uses_raw_bandwidth_and_width():
+    policy = JointV3(48 << 20)
+    policy.physical.q_pcie_1 = 1
+    raw = policy.physical.raw_h2d(20)
+    base = policy.gain(0, 8, 20, 0)
+    assert policy.gain(0, 8, 20, 80) - base == pytest.approx(0.5 * raw)
+    assert policy.gain(0, 8, 20, 80, aged_cold=True) - base == pytest.approx(raw)
+    assert policy.gain(0, 8, 20, raw, aged_cold=True) - base == pytest.approx(raw / 8)
+
+
+@pytest.mark.parametrize(
+    ("age", "running", "solo", "drain"),
+    [(79, 3, True, False), (80, 3, True, False), (160, 2, True, False), (160, 3, False, False), (160, 3, True, True)],
+)
+def test_one_aged_cold_before_restore_and_banker_drain(monkeypatch, age, running, solo, drain):
+    owner = engine()
+    manager, life = owner.kv_cache_manager, owner.lifecycle
+    src = v2.hybrid_request("src", 4706)
+    v2.finish_checkpoint(manager, src)
+    v2.drain_writes(owner.tree_cache.cache_controller)
+    ids = {b.block_id for group in manager.get_blocks("src").blocks for b in group if not b.is_null}
+    manager.free(src)
+    manager.block_pool.evict_blocks(ids)
+    for i in range(running):
+        req = v2.hybrid_request(f"d{i}", 17, offset=10000 + 100 * i)
+        v2.start_hybrid_resident(owner, req, 17)
+        req.append_output_token_ids(1)
+    head = v2.hybrid_request("head", 5000, offset=20000)
+    host = v2.hybrid_request("host", 4706)
+    other = v2.hybrid_request("other", 784, offset=30000)
+    for req in (head, host, other):
+        add_request(owner, req, req.request_id)
+    step = ScheduleBatch(owner, False)
+    life.children["head"].queued_since = step.timestamp - age
+    life.children["other"].queued_since = step.timestamp - age + 1
+    order = []
+    safe = owner._v3_safe_prefix
+
+    def check(req, *args, **kwargs):
+        order.append(req)
+        if req is not head:
+            return safe(req, *args, **kwargs)
+        return None
+
+    need = owner._v3_need
+    capacity = manager.block_pool.num_gpu_blocks - 1 - manager.watermark_blocks
+    monkeypatch.setattr(owner, "_v3_need", lambda r, **kw: capacity + int(not solo) if r is head else need(r, **kw))
+    monkeypatch.setattr(owner, "_v3_safe_prefix", check)
+    owner._v3_prefills(step, PrefillBatch(), [], [head, host, other], [], list(owner.running), 8192, 0)
+    assert life.policy.banker_drain_rid == ("head" if drain else None)
+    if age < 80:
+        assert order[:2] == [host, other]
+    else:
+        assert order == ([head] if drain else [head, host, other])
+    if drain:
+        # Even with the drain active, allow decode, a chunk and a long HBM hit.
+        chunk = v2.hybrid_request("chunk", 1569, offset=40000)
+        v2.start_hybrid_resident(owner, chunk, 784)
+        warm = v2.hybrid_request("warm", 4706, offset=50000)
+        src = v2.hybrid_request("local", 1570, offset=50000)
+        v2.finish_checkpoint(manager, src)
+        manager.free(src)
+        add_request(owner, warm, "warm")
+        order.clear()
+        out = owner.schedule()
+        assert order == [warm, head]
+        assert set(out.num_scheduled_tokens) == {"d0", "d1", "d2", "chunk", "warm"}
+        monkeypatch.setattr(owner, "_v3_need", need)
+        monkeypatch.setattr(owner, "_v3_safe_prefix", safe)
+        step = ScheduleBatch(owner, False)
+        owner._v3_prefills(step, PrefillBatch(), [], [head, host, other], [], [], 8192, 0)
+        assert life.policy.banker_drain_rid is None
+        assert "head" in step.tokens and host.status == RequestStatus.WAITING_FOR_REMOTE_KVS
 
 
 def test_decode_growth_preserves_only_safe_completion(monkeypatch):
@@ -836,6 +928,8 @@ def test_restore_clock_starts_at_submit(monkeypatch, failed):
     monkeypatch.setattr(offload, "monotonic", lambda: 100.0)
     assert len(v2.announce(c).load_gpu_blocks) == 3
     assert c._reqs_to_load["load"].submit_time == 100
+    assert c._reqs_to_load["load"].submit_step == owner.lifecycle.policy.current_step
+    owner.lifecycle.policy.current_step += 3
     monkeypatch.setattr(offload, "monotonic", lambda: 100.018)
     c.update_connector_output(
         KVConnectorOutput(finished_recving={"load"}, failed_recving={"load"} if failed else set())
@@ -1039,6 +1133,35 @@ def test_miss_cache_before_candidates_and_lifecycle(monkeypatch):
             assert h.admission_miss is None
 
 
+def test_cached_miss_wakes_for_drain_and_tracks_its_owner():
+    owner = engine()
+    policy = owner.lifecycle.policy
+    req = v2.hybrid_request("head", 4096)
+    add_request(owner, req, "head")
+    for i in range(3):
+        v2.start_hybrid_resident(owner, v2.hybrid_request(f"d{i}", 17, offset=5000 + i * 10), 17)
+    step = ScheduleBatch(owner, False)
+    owner.lifecycle.children["head"].queued_since = step.timestamp - 2 * policy.swap_wait_s + 0.5
+
+    def attempt():
+        owner._v3_prefills(step, PrefillBatch(), [], [req], [], list(owner.running), 8192, 0)
+
+    with patch.object(owner, "_v3_safe_prefix", return_value=None) as check:
+        attempt()
+        assert owner.tree_cache.hybrid.admission_miss[2] == step.timestamp + 0.5
+        attempt()
+        assert check.call_count == 1 and policy.banker_drain_rid is None
+        step.timestamp += 0.5
+        attempt()
+        assert check.call_count == 2 and policy.banker_drain_rid == "head"
+        attempt()
+        attempt()
+        assert check.call_count == 3
+        policy.banker_drain_rid = None
+        attempt()
+        assert check.call_count == 4
+
+
 def test_idle_dispatch_and_outstanding_chunk_growth(monkeypatch):
     owner = engine("gemma", capacity=8192, budget=1024)
     m = owner.kv_cache_manager
@@ -1059,6 +1182,26 @@ def test_idle_dispatch_and_outstanding_chunk_growth(monkeypatch):
         owner._v3_prefills(step, PrefillBatch(), [chunk], [r], [], [], 2048, 0)
         assert any(c.kwargs.get("quote_only") and c.args[1] > 10 for c in plan.call_args_list)
         offer.assert_not_called()
+
+
+def test_dma_events_and_pipeline_depth_suppress_excess_only():
+    model = JointV3(1 << 20).physical
+    raw = model.raw_h2d(1)
+    for elapsed in (None, 0, -1, inf, float("nan")):
+        model.observe_dma("h2d", 1 << 20, elapsed)
+    assert not model.has_dma_samples
+    for steps in (1, 2):
+        model.observe_restore_wall(1.0, 10, steps_elapsed=steps)
+        assert model.q_pcie_1 == 0
+    model.observe_restore_wall(1.0, 10, steps_elapsed=3)
+    assert model.q_pcie_1 == pytest.approx(0.25 * raw)
+    model.observe_dma("h2d", 1 << 20, 0.1)
+    assert model.has_dma_samples and model.q_pcie_1 == 0
+    assert model.raw_h2d(1) != raw
+    model.observe_restore_wall(2.0, 20, steps_elapsed=10)
+    assert model.q_pcie_1 == 0 and model.h2d(20) == model.raw_h2d(20)
+    assert (model.restore_samples, model.restore_pages, model.ema_restore_pages) == (4, 50, 10.5)
+    assert model.restore_overhead_s == pytest.approx(0.95 * (1 - 10 * raw) + 0.05 * (2 - model.raw_h2d(20)))
 
 
 def test_poll_window_current_step_and_overhead():
@@ -1109,6 +1252,7 @@ def test_load_event_aggregates_only_successful_live_requests(monkeypatch):
         states[str(i)] = SimpleNamespace(
             load_event=12 if i != 2 else 15,
             submit_time=42.0,
+            submit_step=policy.current_step - 2,
             transfer_meta=SimpleNamespace(cpu_block_ids=[1] * (i + 1)),
             request=SimpleNamespace(is_finished=lambda i=i: i == 4),
             finished=i == 3,
@@ -1122,6 +1266,7 @@ def test_load_event_aggregates_only_successful_live_requests(monkeypatch):
         for call in observe.call_args_list:
             assert call.args == pytest.approx((0.13, 3))
             assert call.kwargs["poll_window"] == pytest.approx(0.13)
+            assert call.kwargs["steps_elapsed"] == 2
     assert (model.restore_samples, model.restore_pages, model.q_pcie_1) == (2, 6, 0)
     assert model.ema_restore_pages == 3
 

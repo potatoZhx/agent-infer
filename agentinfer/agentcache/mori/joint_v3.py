@@ -8,7 +8,7 @@ from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from heapq import heappop, heappush
 from itertools import count
-from math import ceil, exp, expm1, inf, log1p
+from math import ceil, exp, expm1, inf, isfinite, log1p
 from time import thread_time_ns
 
 import numpy as np
@@ -85,9 +85,9 @@ class BurstSurvival:
             weight = self.w_event(ref, gap)
             mu_p = self.means.get(ref, self.mu_fast)
             sample = max(0.05, gap)
-            self.fast = max(0.25, min(0.95, 0.98 * self.fast + 0.02 * weight))
-            self.mu_fast = max(1.0, min(6.0, self.mu_fast + 0.02 * weight * (sample - self.mu_fast)))
-            self.means[ref] = max(1.0, min(6.0, mu_p + 0.2 * weight * (sample - mu_p)))
+            self.fast = max(0.65, min(0.95, 0.98 * self.fast + 0.02 * weight))
+            self.mu_fast = max(1.25, min(6.0, self.mu_fast + 0.02 * weight * (sample - self.mu_fast)))
+            self.means[ref] = max(1.25, min(6.0, mu_p + 0.2 * weight * (sample - mu_p)))
             tail = 1 - weight
             self.events[bisect_right(BINS, gap) - 1] += tail
         else:
@@ -237,6 +237,7 @@ class ForwardModel(PhysicalSeconds):
         self.decode, self.mixed, self.pure = {}, {}, {}
         self.c_pf = 1e-4
         self.q_pcie_1 = 0.0
+        self.has_dma_samples = False
         self.last_flux = None
         self.ema_restore_pages = 0.0
         self.restore_overhead_s = None
@@ -303,7 +304,13 @@ class ForwardModel(PhysicalSeconds):
     def delta_first(self, width):
         return min(0.5, max(self.t_pure_decode(max(1, width)), self.raw_h2d(self.ema_restore_pages)))
 
-    def observe_restore_wall(self, wall_s, pages, *, poll_window=0.0):
+    def observe_dma(self, direction, byte_count, cuda_ms):
+        if byte_count and byte_count > 0 and cuda_ms is not None and isfinite(cuda_ms) and cuda_ms > 0:
+            super().observe_dma(direction, byte_count, cuda_ms)
+            self.has_dma_samples = True
+            self.q_pcie_1 = 0.0
+
+    def observe_restore_wall(self, wall_s, pages, *, poll_window=0.0, steps_elapsed=None):
         if pages > 0:
             if self.restore_samples:
                 self.ema_restore_pages += 0.05 * (pages - self.ema_restore_pages)
@@ -315,8 +322,15 @@ class ForwardModel(PhysicalSeconds):
                 self.restore_overhead_s = overhead
             else:
                 self.restore_overhead_s += 0.05 * (overhead - self.restore_overhead_s)
-            excess = min(5 * raw, max(0.0, wall_s - poll_window - pages * raw) / pages)
-            self.q_pcie_1 += 0.05 * (excess - self.q_pcie_1)
+            # CUDA events already measure transfer time. A CPU replay can
+            # additionally see two steps of ordinary pipeline latency.
+            if self.has_dma_samples:
+                self.q_pcie_1 = 0.0
+            else:
+                excess = 0.0
+                if steps_elapsed is None or steps_elapsed >= 3:
+                    excess = min(5 * raw, max(0.0, wall_s - poll_window - pages * raw) / pages)
+                self.q_pcie_1 += 0.05 * (excess - self.q_pcie_1)
             self.restore_samples += 1
             self.restore_pages += pages
 
@@ -401,6 +415,8 @@ class JointV3:
         self.consecutive_decode_deferrals = 0
         self.itl_cap = 0.25
         self.swap_wait_s = 80.0
+        self.banker_drain_rid = None
+        self.current_step = 0
         self.chunk_wait = {}
         self.forward = {}
         self.last_token = {}
@@ -457,7 +473,9 @@ class JointV3:
 
     def probability(self, ref, horizon):
         start = self.survival.open.get(ref)
-        return 1.0 if start is None else self.survival.probability(ref, max(0.0, self.now - start), horizon)
+        if start is None:
+            return 1.0
+        return min(0.99, self.survival.probability(ref, max(0.0, self.now - start), horizon))
 
     def gain(
         self,
@@ -468,6 +486,7 @@ class JointV3:
         *,
         next_complete=inf,
         tier=3,
+        aged_cold=False,
         host_full=False,
         cliff=0.0,
         load=0.0,
@@ -476,7 +495,7 @@ class JointV3:
         model = self.physical
         horizon = self.h_hbm / model.t_pure_decode(width)
         saving = min(self.outputs.residual(observed), next_complete, horizon) * model.t0 / (width + 1)
-        relief = min(0.5 * model.raw_h2d(needed), wait / max(1, width))
+        relief = min((1.0 if aged_cold else 0.5) * model.raw_h2d(needed), wait / max(1, width))
         if tier == 2 and host_full:
             delay = wait if defer is None else defer
             saving += min(0.5 * cliff, -expm1(-delay / self.h_as) * max(0.0, cliff - load))
@@ -542,6 +561,8 @@ class JointV3:
             "h_hbm": self.h_hbm,
             "h_as": self.h_as,
             "q_pcie_1": self.physical.q_pcie_1,
+            "has_dma_samples": self.physical.has_dma_samples,
+            "bw_h2d": self.physical.bw_h2d,
             "restore_samples": self.physical.restore_samples,
             "restore_overhead_s": self.physical.restore_overhead_s,
             "restore_pages": self.physical.restore_pages,

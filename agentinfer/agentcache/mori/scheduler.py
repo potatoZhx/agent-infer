@@ -1647,6 +1647,7 @@ class MoriScheduler(Scheduler):
                 hybrid.frontier_expand_epoch,
                 hybrid.valuation_revision,
                 policy.price_epoch,
+                policy.banker_drain_rid,
                 len(residents),
                 hybrid.free_uncached(1) < 1,
                 pending_chunk_growth,
@@ -1662,13 +1663,24 @@ class MoriScheduler(Scheduler):
         hybrid.admission_miss = None
         ranked = self._v3_candidates(waiting, holding, now)
         wake_at = now + 4.0
-        short, later = [], []
+        short, later, lower = [], [], []
+        head = None
         for row in ranked:
             key, req, wait, rem, restore = row
-            (short if restore or key[0] < 3 and rem <= 2048 else later).append(row)
-            if key[0] == 3 and wait < policy.swap_wait_s:
-                wake_at = min(wake_at, life.children[req.request_id].queued_since + policy.swap_wait_s)
-        aged = sorted((r for r in later if r[0][0] == 3 and r[2] >= policy.swap_wait_s), key=lambda r: -r[2])
+            if key[0] < 2:
+                (short if restore or rem <= 2048 else later).append(row)
+                continue
+            lower.append(row)
+            if key[0] == 3:
+                queued = life.children[req.request_id].queued_since
+                for delay in (policy.swap_wait_s, 2 * policy.swap_wait_s):
+                    if queued + delay > now:
+                        wake_at = min(wake_at, queued + delay)
+                if wait >= policy.swap_wait_s and (head is None or wait > head[2]):
+                    head = row
+        # A cancelled waiter or a newly available prefix retires the drain.
+        if head is None or head[1].request_id != policy.banker_drain_rid:
+            policy.banker_drain_rid = None
         rejected, cold_misses, gaps = [], [], []
         quote_bounds = {}
         leaders = set()
@@ -1703,7 +1715,9 @@ class MoriScheduler(Scheduler):
                 leader = req.block_hashes[matched // hybrid.hash_size - 1]
                 if leader in leaders:
                     return None
+            tried_chunk = False
             for n in self._v3_chunks(req, available, local=prefix.L if prefix else 0, restore=restore):
+                tried_chunk = True
                 if prefix:
                     demand = self._v3_safe_prefix(
                         req, prefix, summary, n, residents, reserve=reserve, cache=claims_cache, gaps=gaps
@@ -1717,6 +1731,18 @@ class MoriScheduler(Scheduler):
                         demand, repins, pages = result
                         break
             else:
+                # Only a failed resident safety check can start a drain.
+                # No chunk, insufficient credit or a failed commit cannot.
+                if (
+                    row is head
+                    and tried_chunk
+                    and wait >= 2 * policy.swap_wait_s
+                    and len(self.running) > 2
+                    and policy.banker_drain_rid is None
+                    and self._v3_need(req) <= pool.num_gpu_blocks - 1 - manager.watermark_blocks
+                ):
+                    policy.banker_drain_rid = req.request_id
+                    policy.counters["banker_drains"] += 1
                 return None
             other_growth = pending_chunk_growth - pending_growth_by_req.get(req.request_id, 0)
             demand += other_growth
@@ -1732,6 +1758,7 @@ class MoriScheduler(Scheduler):
                     wait,
                     next_complete=next_complete,
                     tier=tier,
+                    aged_cold=row is head,
                     host_full=hybrid.free_uncached(1) < max(1, pages),
                     load=policy.physical.h2d(pages),
                     cliff=policy.physical.prefill(matched),
@@ -1837,19 +1864,20 @@ class MoriScheduler(Scheduler):
                     break
             else:
                 policy.chunk_wait[rid] = policy.chunk_wait.get(rid, 0) + 1
-        if limit:
-            promoted = None
-            for row in later:
-                if row[0][0] == 3 and aged:
-                    for head in aged:
-                        if (accepted := attempt(head, min(limit, 1024))) is not None:
-                            promoted = head
-                            limit -= accepted
-                            break
-                    aged = []
-                if not limit:
-                    break
-                if row is not promoted:
+        for row in later:
+            if not limit:
+                break
+            limit -= attempt(row, limit) or 0
+        if head is not None and limit:
+            policy.counters["aged_cold_attempts"] += 1
+            if (accepted := attempt(head, min(limit, 1024))) is not None:
+                limit -= accepted
+                policy.counters["aged_cold_admissions"] += 1
+                policy.banker_drain_rid = None
+        if policy.banker_drain_rid is None:
+            for row in lower:
+                # A host restore can still be submitted with no token budget.
+                if row is not head and (limit or row[4]):
                     limit -= attempt(row, limit) or 0
 
         if cacheable and not admitted:
@@ -2567,6 +2595,8 @@ class MoriScheduler(Scheduler):
         before = trace.snapshot(self) if trace is not None else None
         tree.epoch += 1
         self.current_step += 1
+        if lifecycle:
+            lifecycle.policy.current_step = self.current_step
         self.kv_cache_manager.new_step_starts()
         if self._full_prefill_running is not None and not self._full_prefill_running.issubset(self.running):
             self._full_prefill_running = None

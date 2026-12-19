@@ -43,6 +43,7 @@ logger = init_logger("vllm.agentinfer.mori.offload")
 @dataclass
 class HybridLoadState(LoadRequestState):
     submit_time: float | None = None
+    submit_step: int | None = None
 
 
 class _TransferTree(Protocol):
@@ -667,10 +668,12 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
             tree.drain_exclusive_loads()
         metadata = super().build_connector_meta(scheduler_output)
         if self.hybrid is not None:
-            if self.hybrid.joint is not None and metadata.load_gpu_blocks:
+            if (joint := self.hybrid.joint) is not None and metadata.load_gpu_blocks:
                 submitted = monotonic()
                 for rid in metadata.load_event_to_reqs[metadata.load_event]:
-                    self._reqs_to_load[rid].submit_time = submitted
+                    state = self._reqs_to_load[rid]
+                    state.submit_time = submitted
+                    state.submit_step = joint.current_step
             self.flush_inline_writeback(metadata=metadata)
         if self.calibrate_copy is not None and metadata.load_gpu_blocks:
             self._issued_h2d[metadata.load_event] = len(metadata.load_gpu_blocks)
@@ -734,7 +737,8 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
                         if state.submit_time is not None:
                             event = state.load_event
                             pages = len(state.transfer_meta.cpu_block_ids)
-                            events[event] = state.submit_time, events.get(event, (None, 0))[1] + pages
+                            pages += events[event][2] if event in events else 0
+                            events[event] = state.submit_time, state.submit_step, pages
                         blocks = self.cpu_block_pool.blocks
                         joint.restored(
                             [
@@ -743,8 +747,13 @@ class MoriHiCacheController(SimpleCPUOffloadScheduler):
                             ],
                             now,
                         )
-                for submit, pages in events.values():
-                    joint.physical.observe_restore_wall(max(0.0, now - submit), pages, poll_window=poll_window)
+                for submit, step, pages in events.values():
+                    joint.physical.observe_restore_wall(
+                        max(0.0, now - submit),
+                        pages,
+                        poll_window=poll_window,
+                        steps_elapsed=None if step is None else joint.current_step - step,
+                    )
             if (index := tree.v8) is not None and index.v9 is not None:
                 for (direction, _), (size, elapsed) in getattr(meta, "dma_samples", {}).items():
                     index.v9.physical.observe_dma(direction, size, elapsed)
